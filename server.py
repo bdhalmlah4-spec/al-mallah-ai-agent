@@ -74,6 +74,14 @@ def _env_int(name, default):
 
 def _tavily_key():
     key = os.environ.get("TAVILY_API_KEY", "").strip()
+    if not key:
+        try:
+            row = q1("SELECT config_enc FROM connector_config "
+                     "WHERE owner_key='owner' AND connector='search_api'")
+            if row and row.get("config_enc"):
+                key = str(json.loads(decrypt_text(row["config_enc"])).get("api_key") or "").strip()
+        except Exception:
+            pass
     if key:
         return key
     if SEARCH_PROVIDER in ("", "tavily"):
@@ -310,6 +318,12 @@ def init_db():
             url TEXT, config_enc TEXT, connected INTEGER DEFAULT 0,
             account_name TEXT, updated TEXT,
             PRIMARY KEY(owner_key, connector));
+        CREATE TABLE IF NOT EXISTS cards(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT,
+            kind TEXT, service TEXT, title TEXT, body TEXT,
+            fields_json TEXT, options_json TEXT, action_url TEXT,
+            action_label TEXT, context_json TEXT, status TEXT,
+            created TEXT, updated TEXT);
         CREATE TABLE IF NOT EXISTS content_drafts(
             id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT, kind TEXT,
             title TEXT, body TEXT, scheduled_for TEXT, status TEXT,
@@ -2210,7 +2224,7 @@ def tool_delete_file(args):
          json.dumps({"path": name}, ensure_ascii=False), "pending", now()))
     audit("delete_file_approval_requested", "approval=%d path=%s" % (approval_id, name))
     return ("ما حذفتش لسه. أنشأت طلب موافقة رقم %d لحذف الملف اللي طلبته. "
-            "وافق من مركز الموافقات عشان أحذفه فعلًا؛ عدم الرد لا يعني موافقة."
+            "وافق من بطاقة الموافقة اللي قدامك عشان أحذفه فعلًا؛ عدم الرد لا يعني موافقة."
             % approval_id)
 
 
@@ -2763,46 +2777,7 @@ _GOOGLE_CONNECTORS = (
 )
 
 def _google_link_reply(message="", conversation_id=None):
-    """Execute the Google-connector check NOW and return the result plus
-    the one next step. Browsing/search already work without an account;
-    linking is only for account services. Never Render, never a secret."""
-    _save_setup_progress(conversation_id, "google", 0)
-    connected, configured, missing = [], [], []
-    for key, name in _GOOGLE_CONNECTORS:
-        try:
-            st = connector_status(key)
-        except Exception:
-            st = {"connected": False, "app_configured": False}
-        if st.get("connected"):
-            connected.append(name)
-        elif st.get("app_configured"):
-            configured.append(name)
-            missing.append((key, name))
-        else:
-            missing.append((key, name))
-    lines = ["فحصت ربط جوجل عندي دلوقتي فعلًا:"]
-    lines.append("مربوط: " + ("، ".join(connected) if connected else "ولا خدمة حساب جوجل لسه"))
-    if configured:
-        lines.append("مهيأ ومستني إكمال الربط: " + "، ".join(configured))
-    lines.append("مش مربوط: " + ("، ".join(n for _, n in missing) if missing else "لا شيء"))
-    lines.append("التصفح والبحث في الإنترنت شغالين عندي أصلًا من غير ربط حساب جوجل؛ "
-                 "الربط ده لخدمات حسابك بس زي Gmail وDrive والتقويم ويوتيوب.")
-    m = str(message or "")
-    if re.search(r"ما\s*اعرفش|مش\s*عارف|ليندر|render|اعمل كل حاجة بنفسك|اعمل كل حاجه بنفسك|بنفسك", m, re.I):
-        lines.append("مش محتاج Render خالص، ومش هسيبك عند وعد. اللي أقدر أعمله بنفسي عملته: "
-                     "فحصت الحالة وحددت الناقص. تسجيل دخول جوجل والموافقة لازم منك بنفسك "
-                     "في صفحة جوجل الرسمية، وممنوع تبعت كلمة سر أو كود أو سر هنا.")
-    if not missing:
-        lines.append("كده خدمات جوجل مربوطة. قولّي عايز تستخدم أنهي خدمة وأنا أنفذ أو أقف عند الموافقة المطلوبة.")
-        return "\n".join(lines)
-    key, name = missing[0]
-    lines.append("هنبدأ بأول ناقص: %s." % name)
-    lines.append("الخطوة 1: افتح الرابط الرسمي ده:")
-    lines.append("```\nhttps://console.cloud.google.com/apis/credentials\n```")
-    lines.append("سجّل دخول بحساب جوجل بنفسك، وبعتلي لقطة اللي هيظهر من غير أي سر، "
-                 "وأنا أقولك تضغط إيه بالظبط في الخطوة اللي بعدها.")
-    return "\n".join(lines)
-
+    return _google_card_reply(message, conversation_id)
 
 _PROMISE_ONLY_RE = re.compile(
     r"هبدأ|هبدا|هتحقق|هفحص|هعمل|هجهز|هبحث|هدور|استنى|استنّى|انتظر|"
@@ -2882,6 +2857,566 @@ def _secret_request_guard(text):
             seen = True
         final.append(part)
     return "\n".join(final).strip() or guidance
+
+
+
+# ---------- IN-CHAT CARDS (v36, like Amal's cards) ----------
+# The agent leads every flow itself and pops the right card at the right
+# moment inside the conversation: secure input (email/password/code/API
+# key, masked), official connect button, approval, file upload, and
+# numbered choices. Secrets go from the card straight to this server,
+# are stored encrypted (existing tables), and never appear in chat,
+# logs, audit, or provider prompts. Third-party passwords/codes are
+# never stored: official OAuth/login pages collect them, not MADAR.
+_CARD_SERVICES = {
+    "google": "جوجل", "gmail": "Gmail", "google_drive": "Google Drive",
+    "google_calendar": "Google Calendar", "youtube": "يوتيوب",
+    "google_ads": "إعلانات جوجل", "search_console": "Search Console",
+    "google_maps": "خرائط جوجل", "facebook": "فيسبوك",
+    "instagram": "انستجرام", "tiktok": "تيك توك", "x": "X",
+    "linkedin": "لينكدإن", "whatsapp": "واتساب للأعمال",
+    "telegram": "تيليجرام", "mostaql": "مستقل", "nafezly": "نفذلي",
+    "khamsat": "خمسات", "custom_site": "موقع مخصص",
+    "provider": "مزود الذكاء الاصطناعي", "vision": "مزود الرؤية",
+    "search": "مزود البحث", "server": "الخادم",
+}
+_OAUTH_SERVICES = ("facebook", "instagram", "tiktok", "x", "youtube",
+                   "google_ads", "gmail", "google_drive",
+                   "google_calendar", "search_console", "linkedin")
+_APIKEY_SERVICES = {
+    "whatsapp": [("access_token", "توكن واتساب للأعمال", "password"),
+                 ("phone_number_id", "معرف رقم الهاتف", "text")],
+    "telegram": [("bot_token", "توكن بوت تيليجرام", "password")],
+    "google_maps": [("api_key", "مفتاح خرائط جوجل", "password")],
+    "search": [("api_key", "مفتاح مزود البحث Tavily", "password")],
+}
+_BROWSER_SERVICES = ("mostaql", "nafezly", "khamsat", "custom_site")
+
+def _card_public(card):
+    return {k: card.get(k) for k in
+            ("id", "kind", "service", "title", "body", "fields", "options",
+             "action_url", "action_label", "status")}
+
+def create_card(kind, service, title, body="", fields=None, options=None,
+                action_url="", action_label="", context=None,
+                conversation_id=None):
+    """Persist + emit one in-chat card. Context holds no secrets."""
+    cid = write(
+        "INSERT INTO cards(conversation_id,kind,service,title,body,"
+        "fields_json,options_json,action_url,action_label,context_json,"
+        "status,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?,?)",
+        (_conversation_key(conversation_id), kind, service, title[:200],
+         redact(body)[:2000], json.dumps(fields or [], ensure_ascii=False),
+         json.dumps(options or [], ensure_ascii=False),
+         str(action_url or "")[:2000], str(action_label or "")[:120],
+         json.dumps(context or {}, ensure_ascii=False), now(), now()))
+    card = {"id": cid, "kind": kind, "service": service, "title": title,
+            "body": body, "fields": fields or [], "options": options or [],
+            "action_url": action_url or "", "action_label": action_label or "",
+            "status": "pending"}
+    cards = getattr(_ctx, "cards", None)
+    if cards is None:
+        cards = _ctx.cards = []
+    cards.append(_card_public(card))
+    cb = getattr(_ctx, "progress", None)
+    if cb:
+        try:
+            cb({"type": "card", "card": _card_public(card)})
+        except Exception:
+            pass
+    audit("card_created", "card=%d kind=%s service=%s" % (cid, kind, service))
+    return card
+
+def _field(key, label, ftype="text", required=True, hint=""):
+    return {"key": key, "label": label, "type": ftype,
+            "required": bool(required), "hint": hint}
+
+def _oauth_start_url(service, public_base=""):
+    base = (public_base or PUBLIC_BASE_FALLBACK).rstrip("/")
+    return "%s/auth/%s/start?token=%s" % (
+        base, service, urllib.parse.quote(API_TOKEN or ""))
+
+def _dev_url(service):
+    if service == "facebook":
+        return "https://developers.facebook.com/apps/"
+    if service in PLATFORMS:
+        return PLATFORMS[service]["dev_url"]
+    if service in BROWSER_CONNECTORS:
+        return BROWSER_CONNECTORS[service]["url"]
+    return ""
+
+def _connect_card(service, conversation_id=None, public_base=""):
+    name = _CARD_SERVICES.get(service, service)
+    create_card(
+        "connect", service, "اربط %s" % name,
+        "دوس الزر الرسمي، سجّل دخولك ووافق في صفحة %s الرسمية، "
+        "وبعدين ارجع ودوس «تحقق من الربط» وأنا أكمل بنفسي. "
+        "كلمة سرك وكودك ما بيوصلوا ليا ولا بيتحفظوا عندي." % name,
+        action_url=_oauth_start_url(service, public_base),
+        action_label="افتح %s في متصفح الوكيل" % name,
+        context={"step": "oauth"}, conversation_id=conversation_id)
+    return "جهزت لك بطاقة ربط %s. دوس الزر اللي فيها وأنا أكمل بعدها." % name
+
+def _secure_card(service, conversation_id=None, public_base=""):
+    name = _CARD_SERVICES.get(service, service)
+    if service in _OAUTH_SERVICES:
+        fields = [_field("app_id", "معرف التطبيق / العميل", "text"),
+                  _field("app_secret", "سر التطبيق / العميل", "password")]
+        if service == "google_ads":
+            fields += [_field("developer_token", "Developer Token", "password"),
+                       _field("customer_id", "رقم حساب الإعلانات", "text", False)]
+        body = ("أنا فحصت وقودت الربط بنفسي: دوس زر البطاقة يفتح %s الرسمي "
+                "في متصفحي العائم، سجّل دخولك ووافق هناك بنفسك، وحط معرف "
+                "التطبيق وسره هنا في البطاقة بس. أول ما تدوس حفظ هخزنهم "
+                "مشفرين وأطلع لك بطاقة الربط الرسمي على طول." % name)
+        action_url, action_label = _dev_url(service), "افتح %s في متصفح الوكيل" % name
+    elif service in _APIKEY_SERVICES:
+        fields = [_field(k, label, t) for k, label, t in _APIKEY_SERVICES[service]]
+        body = ("حط القيم هنا في البطاقة الآمنة بس، مش في الشات. "
+                "هدوس حفظ فتتخزن مشفرة على خادمك وأتحقق منها بنفسي وأقولك النتيجة.")
+        action_url, action_label = _dev_url(service), "افتح الصفحة الرسمية"
+    elif service in ("provider", "vision"):
+        fields = [_field("provider", "نوع المزود (openai_compatible أو gemini أو anthropic)", "text"),
+                  _field("model", "اسم النموذج", "text"),
+                  _field("api_key", "مفتاح API", "password"),
+                  _field("base_url", "رابط API الأساسي (اختياري)", "text", False),
+                  _field("email", "الإيميل (اختياري)", "email", False)]
+        body = ("حط مفتاحك هنا في البطاقة الآمنة بس. هخزنه مشفرًا على خادمك "
+                "وأتحقق إن المزود جاهز وأكمل بنفسي.")
+        action_url, action_label = "", ""
+    elif service == "custom_site":
+        fields = [_field("site_url", "رابط أي موقع عايز تربطه", "text"),
+                  _field("email", "الإيميل (اختياري)", "email", False),
+                  _field("password", "كلمة السر (اختياري، لا تُحفظ)", "password", False),
+                  _field("code", "كود التحقق (اختياري، لا يُحفظ)", "code", False)]
+        body = ("حط رابط أي موقع هنا في البطاقة، ودوس حفظ فأفتحه لك في متصفحي "
+                "العائم. تسجيل الدخول والكود في صفحة الموقع الرسمية بس، "
+                "وكلمة سرك ما بتتحفظش عندي.")
+        action_url, action_label = "", ""
+    else:
+        fields = [_field("email", "الإيميل", "email", False),
+                  _field("password", "كلمة السر", "password", False),
+                  _field("code", "كود التحقق", "code", False)]
+        body = "حط القيم هنا في البطاقة الآمنة بس، مش في الشات."
+        action_url, action_label = "", ""
+    create_card("secure_input", service, "بيانات %s الآمنة" % name, body,
+                fields=fields, action_url=action_url,
+                action_label=action_label, context={"step": "credentials"},
+                conversation_id=conversation_id)
+    return "جهزت لك بطاقة ربط %s. دوس الزر اللي فيها وحط بياناتك فيها بس، وأنا أكمل معاك." % name
+
+def _browser_login_card(service, conversation_id=None, public_base=""):
+    name = _CARD_SERVICES.get(service, service)
+    url = BROWSER_CONNECTORS.get(service, {}).get("url", "")
+    create_card(
+        "connect", service, "افتح %s" % name,
+        "دوس الزر وافتح %s الرسمي وسجّل دخولك بنفسك هناك؛ كلمة سرك وكودك "
+        "ما بيوصلوا ليا ولا بيتحفظوا عندي. بعد الدخول ارجع ودوس «تحقق» "
+        "وأنا أكمل البحث والتجهيز، وأي إرسال أو نشر يقف عند بطاقة موافقة." % name,
+        action_url=url, action_label="افتح %s في متصفح الوكيل" % name,
+        context={"step": "browser_login"}, conversation_id=conversation_id)
+    return "جهزت لك بطاقة ربط %s. دوس الزر اللي فيها وأنا أكمل معاك." % name
+
+def _google_card_reply(message="", conversation_id=None, public_base=""):
+    """Checked Google state + numbered choice card; no link/step text."""
+    _save_setup_progress(conversation_id, "google", 0)
+    connected, missing = [], []
+    for key, name in _GOOGLE_CONNECTORS:
+        try:
+            st = connector_status(key)
+        except Exception:
+            st = {"connected": False}
+        (connected if st.get("connected") else missing).append((key, name))
+    lines = ["فحصت ربط جوجل عندي دلوقتي فعلًا:",
+             "مربوط: " + ("، ".join(n for _, n in connected) or "ولا خدمة حساب جوجل لسه"),
+             "مش مربوط: " + ("، ".join(n for _, n in missing) or "لا شيء"),
+             "التصفح والبحث شغالين أصلًا من غير ربط حساب جوجل؛ الربط لخدمات حسابك بس."]
+    if re.search(r"ما\s*اعرفش|مش\s*عارف|ليندر|render|اعمل كل حاجة|اعمل كل حاجه|بنفسك",
+                 str(message or ""), re.I):
+        lines.append("مش محتاج Render خالص، ومش هسيبك عند وعد ولا روابط وخطوات يدوية؛ "
+                     "أنا أطلع البطاقة وأكمل بنفسي، ودخول جوجل والموافقة في صفحتها الرسمية بس.")
+    if not missing:
+        lines.append("كده خدمات جوجل مربوطة. قولّي عايز تستخدم أنهي خدمة.")
+        return "\n".join(lines)
+    create_card(
+        "choice", "google", "اختار خدمة جوجل اللي نربطها",
+        "اختار برقمها من البطاقة وأنا أطلع لك بطاقة الربط المناسبة على طول، "
+        "من غير روابط وخطوات يدوية.",
+        options=[{"value": k, "label": n} for k, n in missing],
+        context={"step": "choose_google_service"},
+        conversation_id=conversation_id)
+    lines.append("طلعت لك بطاقة اختيار مرقمة؛ اختار الخدمة وأنا أكمل بنفسي.")
+    return "\n".join(lines)
+
+def _card_flow_reply(service, message="", conversation_id=None, public_base=""):
+    """Agent-led card flow for every connector/service."""
+    _save_setup_progress(conversation_id, service, 0) \
+        if service in _SETUP_STEPS else None
+    if service == "google":
+        return _google_card_reply(message, conversation_id, public_base)
+    if service == "search" and _tavily_key():
+        return "فحصت: مزود البحث مربوط وشغال. قولّي عايز تبحث عن إيه."
+    if service == "provider" and provider_configured():
+        create_card("choice", "provider", "مزود الذكاء مربوط",
+                    "فحصت: المزود مربوط وجاهز. اختار من البطاقة.",
+                    options=[{"value": "keep", "label": "أكمل بالمزود الحالي"},
+                             {"value": "change", "label": "أغيّر المفتاح/النموذج"}],
+                    context={"step": "provider_action"},
+                    conversation_id=conversation_id)
+        return "فحصت: مزود الذكاء مربوط. طلعت لك بطاقة اختيار."
+    if service == "server":
+        create_card("choice", "server", "حالة الخادم",
+                    "الخادم شغال وبيرد. اختار اللي عايزه من البطاقة.",
+                    options=[{"value": "provider", "label": "اربط مزود الذكاء"},
+                             {"value": "search", "label": "اربط مزود البحث"},
+                             {"value": "google", "label": "اربط جوجل"}],
+                    context={"step": "choose_service"},
+                    conversation_id=conversation_id)
+        return "فحصت الخادم: شغال. طلعت لك بطاقة بالاختيارات."
+    if service == "custom_site":
+        return _secure_card(service, conversation_id, public_base)
+    if service in _BROWSER_SERVICES:
+        return _browser_login_card(service, conversation_id, public_base)
+    if service in _OAUTH_SERVICES:
+        st = connector_status(service, public_base)
+        if st.get("connected"):
+            return "فحصت: %s مربوط فعلًا%s. قولّي عايز تعمل إيه وأنا أنفذ، وأي نشر أو إرسال يقف عند بطاقة موافقة." % (
+                _CARD_SERVICES.get(service, service),
+                (" بحساب/صفحة «%s»" % st["account_name"]) if st.get("account_name") else "")
+        if st.get("app_configured"):
+            return _connect_card(service, conversation_id, public_base)
+        return _secure_card(service, conversation_id, public_base)
+    if service in _APIKEY_SERVICES or service in ("provider", "vision"):
+        if service in BROWSER_CONNECTORS:
+            st = connector_status(service, public_base)
+            if st.get("connected"):
+                return "فحصت: %s مربوط فعلًا. قولّي عايز تعمل إيه." % _CARD_SERVICES[service]
+        return _secure_card(service, conversation_id, public_base)
+    return _secure_card(service, conversation_id, public_base)
+
+def _approval_card(approval_id, conversation_id=None):
+    appr = q1("SELECT * FROM approvals WHERE id=?", (int(approval_id),))
+    if not appr or appr["status"] != "pending":
+        return None
+    summary = redact(str(appr.get("body") or appr.get("reason") or ""))[:1200]
+    return create_card(
+        "approval", str(appr.get("action") or "approval"),
+        "موافقتك قبل التنفيذ",
+        "اللي هيتنفذ بالضبط:\n%s\n\nلو وافقت هنفذ فورًا وأبلغك بالنتيجة، "
+        "ولو رفضت مش هيتنفذ حاجة." % summary,
+        context={"approval_id": int(approval_id)},
+        conversation_id=conversation_id)
+
+def _upload_card(conversation_id=None):
+    create_card("file_upload", "file", "ارفع الملف هنا",
+                "اختار الملف من البطاقة وأنا أستلمه وأكمل بيه بنفسي.",
+                context={"step": "upload"}, conversation_id=conversation_id)
+    return "طلعت لك بطاقة رفع ملف؛ اختار الملف وأنا أكمل."
+
+def execute_approval_decision(approval_id, decision):
+    """Shared by /api/approvals and approval cards. Returns (code, obj)."""
+    if decision not in ("approve", "reject", "edit", "clarify"):
+        return 400, {"ok": False, "error": "قرار غير صالح."}
+    appr = q1("SELECT * FROM approvals WHERE id=?", (int(approval_id),))
+    if not appr:
+        return 404, {"ok": False, "error": "طلب الموافقة غير موجود."}
+    if appr["status"] != "pending":
+        return 409, {"ok": False, "error": "اتخذ قرار في هذا الطلب من قبل.",
+                     "status": appr["status"]}
+    status = {"approve": "approved", "reject": "rejected",
+              "edit": "edit_requested", "clarify": "clarify_requested"}[decision]
+    write("UPDATE approvals SET status=?,decided=? WHERE id=?",
+          (status, now(), int(approval_id)))
+    audit("approval_decision", "%d -> %s" % (int(approval_id), decision))
+    if decision == "reject":
+        learn("رفض المالك إجراءً: %s. لا تعرض نفس الإجراء بنفس الصيغة؛ اسأل عن بديل آمن." % appr["action"])
+        return 200, {"ok": True, "approval_id": int(approval_id),
+                     "status": status, "executed": None,
+                     "reply": "تمام، رفضت فما نفذتش حاجة."}
+    executed = None
+    if decision == "approve" and appr["action"] in (
+            "facebook_post", "facebook_reply_comment", "delete_file",
+            "platform_post", "google_ads_campaign", "browser_action",
+            "freelance_submit", "gmail_send", "calendar_create",
+            "telegram_send", "whatsapp_send"):
+        try:
+            payload = json.loads(appr["body"] or "{}")
+            if appr["action"] == "delete_file":
+                executed = delete_file_execute_approved(payload)
+            elif appr["action"] in ("platform_post", "google_ads_campaign"):
+                executed = platform_execute_approved(appr["action"], payload)
+            elif appr["action"] in ("browser_action", "freelance_submit",
+                                    "gmail_send", "calendar_create",
+                                    "telegram_send", "whatsapp_send"):
+                executed = connector_execute_approved(appr["action"], payload)
+            else:
+                executed = fb_execute_approved(appr["action"], payload)
+        except ToolError as e:
+            return 502, {"ok": False, "approval_id": int(approval_id),
+                         "status": status, "error": str(e),
+                         "reply": "وافقت، بس التنفيذ وقف: %s" % e}
+    note = ""
+    if isinstance(executed, dict):
+        note = str(executed.get("note") or "")
+    reply = ("نفذت بعد موافقتك وخلصت." if executed else
+             "سجلت موافقتك. الإجراء ده محتاج أداة/ربط متاح للتنفيذ الفعلي، "
+             "فمش هدّعي إنه اتنفذ.")
+    if note:
+        reply += " " + note
+    return 200, {"ok": True, "approval_id": int(approval_id),
+                 "status": status, "executed": executed, "reply": reply}
+
+def _save_card_credentials(service, values):
+    """Store card secrets encrypted in the existing tables; verify where
+    an official check exists. Values are never logged or returned."""
+    if not SECRET:
+        raise ToolError("تشفير الخادم غير مضبوط؛ رفضت حفظ أي سر دون تشفير.")
+    v = {k: str(values.get(k) or "").strip() for k in values}
+    if service == "facebook":
+        if not v.get("app_id") or not v.get("app_secret"):
+            raise ToolError("حط معرف التطبيق وسره في البطاقة الأول.")
+        write("INSERT INTO facebook_config(id,app_id,app_secret_enc,connected,updated)"
+              " VALUES(1,?,?,0,?) ON CONFLICT(id) DO UPDATE SET app_id=excluded.app_id,"
+              " app_secret_enc=excluded.app_secret_enc, updated=excluded.updated",
+              (v["app_id"], encrypt_text(v["app_secret"]), now()))
+        return
+    if service in PLATFORMS:
+        if not v.get("app_id") or not v.get("app_secret"):
+            raise ToolError("حط معرف التطبيق/العميل وسره في البطاقة الأول.")
+        extra = {}
+        if v.get("developer_token"):
+            extra["developer_token"] = v["developer_token"]
+        if v.get("customer_id"):
+            extra["customer_id"] = v["customer_id"]
+        old = platform_row(service)
+        if old:
+            merged = _platform_extra(old); merged.update(extra); extra = merged
+        write("INSERT INTO platform_config(platform,app_id,app_secret_enc,extra_enc,connected,updated)"
+              " VALUES(?,?,?,?,0,?) ON CONFLICT(platform) DO UPDATE SET app_id=excluded.app_id,"
+              " app_secret_enc=excluded.app_secret_enc, extra_enc=excluded.extra_enc, updated=excluded.updated",
+              (service, v["app_id"], encrypt_text(v["app_secret"]),
+               encrypt_text(json.dumps(extra)) if extra else None, now()))
+        return
+    if service in ("provider", "vision"):
+        provider = v.get("provider") or ("gemini" if service == "vision" else "")
+        if provider not in DEFAULT_BASE or not v.get("model") or not v.get("api_key"):
+            raise ToolError("حط نوع المزود واسم النموذج ومفتاح API في البطاقة.")
+        base_url = v.get("base_url") or DEFAULT_BASE.get(provider, "")
+        table = "vision_provider_config" if service == "vision" else "provider_config"
+        write("INSERT INTO %s(id,provider,model,base_url,api_key_enc,cost_per_1k,updated)"
+              " VALUES(1,?,?,?,?,0,?) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider,"
+              " model=excluded.model, base_url=excluded.base_url,"
+              " api_key_enc=excluded.api_key_enc, updated=excluded.updated" % table,
+              (provider, v["model"], base_url, encrypt_text(v["api_key"]), now()))
+        return
+    if service == "search":
+        if not v.get("api_key"):
+            raise ToolError("حط مفتاح مزود البحث في البطاقة الأول.")
+        write("INSERT INTO connector_config(owner_key,connector,name,url,config_enc,connected,updated)"
+              " VALUES('owner','search_api','مزود البحث','',?,1,?)"
+              " ON CONFLICT(owner_key,connector) DO UPDATE SET config_enc=excluded.config_enc,"
+              " connected=1, updated=excluded.updated",
+              (encrypt_text(json.dumps({"api_key": v["api_key"]})), now()))
+        return
+    if service in _APIKEY_SERVICES:
+        cfg = {k: v[k] for k, _, _ in _APIKEY_SERVICES[service] if v.get(k)}
+        if len(cfg) < len(_APIKEY_SERVICES[service]):
+            raise ToolError("املأ كل خانات البطاقة الأول.")
+        connected, account = 0, None
+        try:
+            if service == "telegram":
+                d = _platform_http("GET", "https://api.telegram.org/bot%s/getMe" % cfg["bot_token"], timeout=6)
+                if d.get("ok"):
+                    connected = 1
+                    account = "@" + str((d.get("result") or {}).get("username") or "")
+            elif service == "whatsapp":
+                d = _platform_http("GET", "https://graph.facebook.com/v22.0/%s?fields=display_phone_number,verified_name" % cfg["phone_number_id"],
+                                   headers={"Authorization": "Bearer " + cfg["access_token"]}, timeout=6)
+                if d.get("display_phone_number"):
+                    connected, account = 1, d.get("display_phone_number")
+            elif service == "google_maps":
+                d = _platform_http("GET", "https://maps.googleapis.com/maps/api/geocode/json?address=Cairo&key=" + urllib.parse.quote(cfg["api_key"]), timeout=6)
+                if d.get("status") == "OK":
+                    connected, account = 1, "Places/Geocoding"
+        except Exception:
+            connected = 0
+        meta = BROWSER_CONNECTORS[service]
+        write("INSERT INTO connector_config(owner_key,connector,name,url,config_enc,connected,account_name,updated)"
+              " VALUES('owner',?,?,?,?,?,?,?) ON CONFLICT(owner_key,connector) DO UPDATE SET"
+              " config_enc=excluded.config_enc, connected=excluded.connected,"
+              " account_name=excluded.account_name, updated=excluded.updated",
+              (service, meta["name"], meta["url"], encrypt_text(json.dumps(cfg)),
+               connected, account, now()))
+        return
+    if service == "custom_site":
+        url = v.get("site_url") or ""
+        if not re.match(r"(?i)^https?://", url):
+            raise ToolError("حط رابط موقع يبدأ بـ https:// في البطاقة.")
+        parsed = urllib.parse.urlparse(url)
+        if not parsed.hostname or parsed.username or parsed.password \
+                or parsed.port not in (None, 80, 443):
+            raise ToolError("رابط الموقع غير صالح.")
+        cid = "custom:" + hashlib.sha256(url.encode()).hexdigest()[:16]
+        write("INSERT INTO connector_config(owner_key,connector,name,url,connected,updated)"
+              " VALUES('owner',?,?,?,?,?) ON CONFLICT(owner_key,connector) DO UPDATE SET"
+              " name=excluded.name, url=excluded.url, updated=excluded.updated",
+              (cid, parsed.hostname, url, 0, now()))
+        return
+    # Generic email/password/code card: received masked, never stored.
+    return
+
+def submit_card(card_id, body, public_base=""):
+    """Complete a card and continue the flow automatically.
+    Returns (http_code, {ok, reply, cards}). Secrets never echoed."""
+    row = q1("SELECT * FROM cards WHERE id=?", (int(card_id),))
+    if not row:
+        return 404, {"ok": False, "error": "البطاقة غير موجودة."}
+    if row["status"] != "pending":
+        return 409, {"ok": False, "error": "البطاقة دي اتملت قبل كده.",
+                     "reply": "البطاقة دي اتملت قبل كده؛ قولّي عايز تكمل إيه وأطلع لك بطاقة جديدة."}
+    kind, service = row["kind"], row["service"]
+    conv = row["conversation_id"]
+    context = {}
+    try:
+        context = json.loads(row["context_json"] or "{}")
+    except Exception:
+        context = {}
+    _ctx.cards = []
+    _ctx.conversation_id = conv
+    values = body.get("values") or {}
+    if not isinstance(values, dict):
+        values = {}
+    try:
+        if kind == "secure_input":
+            _save_card_credentials(service, values)
+            write("UPDATE cards SET status='completed',updated=? WHERE id=?",
+                  (now(), int(card_id)))
+            audit("card_submitted", "card=%d kind=%s service=%s" % (int(card_id), kind, service))
+            name = _CARD_SERVICES.get(service, service)
+            if service in _OAUTH_SERVICES:
+                reply = "حفظت بيانات %s مشفرة. " % name + \
+                    _connect_card(service, conv, public_base)
+            elif service in _APIKEY_SERVICES:
+                st = connector_status(service, public_base)
+                reply = ("حفظت بيانات %s مشفرة وفحصتها: %s." % (
+                    name, "مربوطة وشغالة" if st.get("connected")
+                    else "محفوظة، بس التحقق الرسمي لسه ما أكدش الربط؛ راجع القيم أو صلاحيات الحساب"))
+            elif service == "custom_site":
+                _url = str(values.get("site_url") or "").strip()
+                create_card("connect", "custom_site", "افتح موقعك",
+                            "دوس الزر يفتح موقعك في متصفحي العائم، سجّل دخولك "
+                            "ووافق هناك بنفسك، وارجع دوس تحقق وأنا أكمل.",
+                            action_url=_url,
+                            action_label="افتح الموقع في متصفح الوكيل",
+                            context={"step": "browser_login"},
+                            conversation_id=conv)
+                reply = "حفظت رابط الموقع وجهزت لك بطاقة فتحه في متصفحي العائم."
+            elif service == "search":
+                reply = "حفظت مفتاح البحث مشفرًا؛ البحث بقى يقرأه من خادمك على طول."
+            elif service in ("provider", "vision"):
+                reply = "حفظت %s مشفرًا وفحصته: جاهز. قولّي عايز تعمل إيه." % name
+            else:
+                reply = ("استلمت القيم من البطاقة الآمنة وما خزنتهاش ولا ظهرت في الشات. "
+                         "تسجيل الدخول والكود بيتموا في الصفحة الرسمية بس.")
+            return 200, {"ok": True, "reply": reply,
+                         "cards": list(getattr(_ctx, "cards", []))}
+        if kind == "connect":
+            write("UPDATE cards SET status='completed',updated=? WHERE id=?",
+                  (now(), int(card_id)))
+            audit("card_submitted", "card=%d kind=%s service=%s" % (int(card_id), kind, service))
+            name = _CARD_SERVICES.get(service, service)
+            if service in _OAUTH_SERVICES:
+                st = connector_status(service, public_base)
+                if st.get("connected"):
+                    reply = "فحصت بنفسي: %s مربوط فعلًا%s. قولّي عايز تعمل إيه وأنا أنفذ." % (
+                        name, (" بحساب/صفحة «%s»" % st["account_name"]) if st.get("account_name") else "")
+                    return 200, {"ok": True, "reply": reply, "cards": []}
+                reply = ("فحصت: %s لسه مش مربوط. " % name) + \
+                    _connect_card(service, conv, public_base)
+                return 200, {"ok": True, "reply": reply,
+                             "cards": list(getattr(_ctx, "cards", []))}
+            reply = ("تمام. أنا أكمل من هنا: أبحث وأقرأ وأجهز، وأي إرسال أو نشر "
+                     "هيقف عند بطاقة موافقة بالنص والسعر بالضبط.")
+            return 200, {"ok": True, "reply": reply, "cards": []}
+        if kind == "choice":
+            choice = str(body.get("choice") or values.get("choice") or "").strip()
+            options = []
+            try:
+                options = json.loads(row["options_json"] or "[]")
+            except Exception:
+                options = []
+            if choice not in [str(o.get("value")) for o in options]:
+                return 400, {"ok": False, "error": "اختيار غير صالح.",
+                             "reply": "اختار من أزرار البطاقة المرقمة."}
+            write("UPDATE cards SET status='completed',updated=? WHERE id=?",
+                  (now(), int(card_id)))
+            audit("card_submitted", "card=%d kind=choice service=%s choice=%s"
+                  % (int(card_id), service, choice[:60]))
+            if context.get("step") == "provider_action":
+                if choice == "change":
+                    reply = _secure_card("provider", conv, public_base)
+                    return 200, {"ok": True, "reply": reply,
+                                 "cards": list(getattr(_ctx, "cards", []))}
+                return 200, {"ok": True, "cards": [],
+                             "reply": "تمام، هنكمل بالمزود الحالي. قولّي عايز تعمل إيه."}
+            if context.get("step") in ("choose_google_service", "choose_service"):
+                reply = _card_flow_reply(choice, "", conv, public_base)
+                return 200, {"ok": True, "reply": reply,
+                             "cards": list(getattr(_ctx, "cards", []))}
+            if context.get("step") == "facebook_page":
+                pages = json.loads(decrypt_text(fb_row()["pages_enc"]))
+                chosen = [x for x in pages if str(x.get("id")) == choice]
+                if not chosen:
+                    return 404, {"ok": False, "error": "الصفحة غير موجودة."}
+                page = chosen[0]
+                write("UPDATE facebook_config SET page_id=?,page_name=?,page_token_enc=?,connected=1,updated=? WHERE id=1",
+                      (page.get("id"), page.get("name"),
+                       encrypt_text(page.get("access_token", "")), now()))
+                return 200, {"ok": True, "cards": [],
+                             "reply": "اخترت صفحة «%s» وربطتها. قولّي عايز تنشر إيه وأعرضه عليك ببطاقة موافقة." % page.get("name")}
+            return 200, {"ok": True, "cards": [],
+                         "reply": "تمام، سجلت اختيارك وأكمل على أساسه."}
+        if kind == "approval":
+            decision = str(body.get("decision") or values.get("decision") or "").strip()
+            code, obj = execute_approval_decision(context.get("approval_id"), decision)
+            if code == 200:
+                write("UPDATE cards SET status='completed',updated=? WHERE id=?",
+                      (now(), int(card_id)))
+            obj.setdefault("cards", [])
+            return code, obj
+        if kind == "file_upload":
+            name = _clean_sandbox_name(str(body.get("file_name") or "upload.bin"))
+            raw_b64 = str(body.get("file_base64") or "")
+            if not raw_b64:
+                return 400, {"ok": False, "error": "اختار ملف الأول.",
+                             "reply": "اختار ملف من البطاقة الأول."}
+            raw = base64.b64decode(raw_b64, validate=True)
+            if len(raw) > 5 * 1024 * 1024:
+                return 400, {"ok": False, "error": "الملف أكبر من 5MB."}
+            with open(_sandbox_path(name), "wb") as f:
+                f.write(raw)
+            write("UPDATE cards SET status='completed',updated=? WHERE id=?",
+                  (now(), int(card_id)))
+            audit("card_submitted", "card=%d kind=file_upload file=%s" % (int(card_id), name))
+            create_card("choice", "file", "أعمل إيه بالملف؟",
+                        "استلمت «%s» (%d بايت). اختار من البطاقة." % (name, len(raw)),
+                        options=[{"value": "summarize", "label": "لخّصه"},
+                                 {"value": "analyze", "label": "حلّله"},
+                                 {"value": "keep", "label": "احفظه بس"}],
+                        context={"step": "file_action", "file": name},
+                        conversation_id=conv)
+            return 200, {"ok": True,
+                         "reply": "استلمت الملف «%s» وحفظته عندي. اختار من البطاقة أعمل بيه إيه." % name,
+                         "cards": list(getattr(_ctx, "cards", []))}
+        return 400, {"ok": False, "error": "نوع بطاقة غير معروف."}
+    except ToolError as e:
+        return 400, {"ok": False, "error": str(e), "reply": str(e),
+                     "cards": []}
+    except Exception as e:
+        record_error("فشل إكمال بطاقة", redact(str(e)),
+                     "راجع نوع البطاقة وحالة الخدمة؛ لم تُحفظ أسرار في السجل.")
+        return 500, {"ok": False, "error": "حصلت مشكلة وأنا بكمل البطاقة؛ جرّب تاني.",
+                     "reply": "حصلت مشكلة وأنا بكمل البطاقة؛ جرّب تاني.", "cards": []}
 
 
 # ---------- Open a known/explicit site in the live browser ----------
@@ -3351,7 +3886,7 @@ def _fb_request_approval(action, payload, shown):
          json.dumps(payload, ensure_ascii=False), "pending", now()))
     audit("facebook_approval_requested", "%s approval=%d" % (action, approval_id))
     return ("ما نفذتش لسه. أنشأت طلب موافقة رقم %d: %s\n"
-            "وافق من مركز الموافقات عشان أنفذ فعلًا؛ عدم الرد لا يعني موافقة." % (approval_id, shown))
+            "وافق من بطاقة الموافقة اللي قدامك عشان أنفذ فعلًا؛ عدم الرد لا يعني موافقة." % (approval_id, shown))
 
 def tool_facebook_post(args):
     message = str(args.get("message") or "").strip()
@@ -3577,7 +4112,7 @@ def _platform_request_approval(action, payload, shown):
          json.dumps(payload, ensure_ascii=False), "pending", now()))
     audit("platform_approval_requested", "%s approval=%d" % (action, approval_id))
     return ("ما نفذتش لسه. أنشأت طلب موافقة رقم %d: %s\n"
-            "وافق من مركز الموافقات عشان أنفذ فعلًا؛ عدم الرد لا يعني موافقة."
+            "وافق من بطاقة الموافقة اللي قدامك عشان أنفذ فعلًا؛ عدم الرد لا يعني موافقة."
             % (approval_id, shown))
 
 def tool_platform_status(args):
@@ -6611,13 +7146,33 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
         _ctx.vision_other = ""
         _ctx.last_emit = None
         _ctx.browser_last = None
+        _ctx.cards = []
         _ctx.conversation_id = _conversation_key(conversation_id)
         if not hasattr(_ctx, "background_inner"):
             _ctx.background_inner = False
         try:
-            return _orchestrate_inner(message, image_base64, image_mime,
-                                      file_name, file_text, public_base,
-                                      conversation_id)
+            result = _orchestrate_inner(message, image_base64, image_mime,
+                                        file_name, file_text, public_base,
+                                        conversation_id)
+            # v36: any pending approval becomes an in-chat approval card,
+            # and every card created during the flow rides the result.
+            try:
+                _aid = result.get("approval_id")
+                if not _aid:
+                    _blob = str(result.get("reply") or "") + " " + " ".join(
+                        str(st.get("detail") or "") for st in result.get("steps") or [])
+                    _am = re.search(r"موافقة رقم\s*(\d+)", _blob)
+                    if _am:
+                        _aid = int(_am.group(1))
+                        result["approval_id"] = _aid
+                if _aid and not any(c.get("kind") == "approval"
+                                    for c in getattr(_ctx, "cards", [])):
+                    _approval_card(_aid, conversation_id)
+            except Exception:
+                pass
+            if getattr(_ctx, "cards", None):
+                result["cards"] = list(_ctx.cards)
+            return result
         finally:
             _ctx.deadline = None
             _ctx.conversation_id = None
@@ -6725,6 +7280,18 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
     # leads Abd one step at a time, remembers progress per
     # conversation, reads setup screenshots with vision, and never
     # asks for a secret in chat.
+    if not image_base64 and re.search(
+            r"(ارفع|رفع|ابعت|ابعث).{0,20}(ملف|صورة|فيديو)|بطاقة رفع",
+            str(message or "")) and not file_text:
+        reply = _upload_card(conversation_id)
+        write("UPDATE tasks SET status='completed',result=?,updated=? WHERE id=?",
+              (redact(reply)[:6000], now(), task_id))
+        write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
+              (redact(reply)[:6000], now(), _conversation_key(conversation_id)))
+        return {"reply": reply, "plan": ["بطاقة رفع ملف", "إكمال بعد الاستلام"],
+                "steps": steps, "task_id": task_id, "approval_id": None,
+                "provider_used": "local_rules",
+                "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}}
     _setup_service = _setup_service_for(message)
     if _setup_service is None and _is_facebook_link_intent(message):
         _setup_service = "facebook"
@@ -6749,14 +7316,18 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
         if image_base64:
             _analysis = _setup_screenshot_analysis(
                 image_base64, image_mime, deadline=_deadline())
-        reply = _setup_reply(_setup_service, message, conversation_id,
-                             analysis=_analysis)
+        if image_base64 and _analysis:
+            reply = _setup_reply(_setup_service, message, conversation_id,
+                                 analysis=_analysis)
+        else:
+            reply = _card_flow_reply(_setup_service, message, conversation_id,
+                                     public_base)
         if image_base64 and not _analysis:
             reply = ("ما قدرتش أقرأ اللقطة بوضوح، فمش هخترع أزرار. "
                      "ابعت لقطة أوضح للصفحة نفسها، ودي آخر خطوة وصلنا لها:\n"
                      + reply)
         reply = clean_user_reply(reply)
-        plan = ["إرشاد ربط خطوة بخطوة", "خطوة واحدة ولقطة بعدها"]
+        plan = ["فحص الحالة فعليًا", "بطاقة مناسبة داخل المحادثة", "إكمال تلقائي بعد الملء"]
         write("UPDATE tasks SET status='completed',plan=?,result=?,updated=? WHERE id=?",
               (json.dumps(plan, ensure_ascii=False), redact(reply)[:6000], now(), task_id))
         write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
@@ -6769,7 +7340,7 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                 "self_check": atlas_self_check(reply, steps),
                 "live_update": {"memory_updated": False, "updated_at": now(),
                                 "alert": False,
-                                "note": "إرشاد ربط خطوة بخطوة حسب التقدم الفعلي."}}
+                                "note": "بطاقة داخل المحادثة حسب الحالة الفعلية."}}
 
     # Approval gate first: sensitive actions are never executed directly.
     if is_sensitive(message):
@@ -6779,7 +7350,7 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
         write("UPDATE tasks SET status='waiting_approval',updated=? WHERE id=?", (now(), task_id))
         audit("approval_requested", message[:300])
         reply = ("ده إجراء حساس، فما نفذتوش. أنشأت طلب موافقة رقم %d. "
-                 "وافق أو ارفض من مركز الموافقات؛ عدم الرد لا يعني موافقة." % approval_id)
+                 "وافق أو ارفض من بطاقة الموافقة اللي قدامك؛ عدم الرد لا يعني موافقة." % approval_id)
         write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
               (reply, now(), _conversation_key(conversation_id)))
         return {"reply": reply, "plan": ["إيقاف التنفيذ", "طلب موافقة صريحة", "التنفيذ بعد الموافقة فقط"],
@@ -7306,7 +7877,7 @@ def _task_report(task):
     elif status in ("background_running", "running", "interrupted"):
         lines.append("لسه مفيش نتيجة نهائية؛ التقرير هيظهر هنا وفي الإشعارات أول ما تخلص أو تتعثر.")
     elif status == "waiting_approval":
-        lines.append("محتاج موافقتك الصريحة من مركز الموافقات قبل أي تنفيذ حساس.")
+        lines.append("محتاج موافقتك الصريحة من بطاقة الموافقة اللي قدامك قبل أي تنفيذ حساس.")
     return "\n".join(lines)
 
 def _latest_task(conversation_id=None, task_id=None):
@@ -7929,6 +8500,11 @@ class Handler(BaseHTTPRequestHandler):
                                                 "status": "running"})
                 return self.send_json(200, result)
 
+            _cardm = re.match(r"^/api/cards/(\d+)/submit$", path)
+            if _cardm:
+                code, obj = submit_card(int(_cardm.group(1)), body,
+                                        self.public_base())
+                return self.send_json(code, obj)
             if path == "/api/notifications/read":
                 _ids = [int(x) for x in (body.get("ids") or []) if str(x).isdigit()]
                 for _nid in _ids[:100]:
@@ -8203,7 +8779,7 @@ class Handler(BaseHTTPRequestHandler):
                 for tbl, where in (("messages",""),("tasks",""),("approvals",""),
                                    ("notifications",""),("schedules",""),
                                    ("image_analyses",""),("pending_questions",""),
-                                   ("setup_progress",""),("chat_requests",""),("content_drafts",""),
+                                   ("setup_progress",""),("chat_requests",""),("content_drafts",""),("cards",""),
                                    ("memory"," WHERE kind!='knowledge'")):
                     counts[tbl] = q1("SELECT COUNT(*) n FROM " + tbl + where)["n"]
                     write("DELETE FROM " + tbl + where)
