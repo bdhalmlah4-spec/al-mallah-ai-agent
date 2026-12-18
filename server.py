@@ -285,7 +285,11 @@ def tool_web_search(args):
 
 
 def tool_fetch_url(args):
+    args = repair_url_args(args)
     url = str(args.get("url", "")).strip()
+    local = _sandbox_file_from_url(url)
+    if local:
+        return tool_read_file({"name": local})
     text, ctype, truncated = _http_get_text(url)
     if "html" in ctype:
         text = _strip_html(text)
@@ -307,13 +311,142 @@ def _sandbox_path(name):
     return path
 
 
+
+LANDING_HTML = """<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>وكالة الملاح للتسويق الرقمي</title>
+<meta name="description" content="تصميم مواقع، إدارة حملات Google Ads، تحسين محركات البحث SEO، وتصميم شعارات وهويات بصرية.">
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,'Segoe UI',Tahoma,sans-serif;background:#07070f;color:#fff}
+.hero{padding:72px 22px 48px;text-align:center;background:radial-gradient(900px 420px at 50% -10%,#5b3df5 0%,#14142b 55%,#07070f 100%)}
+.logo{font-size:15px;letter-spacing:3px;color:#7dd3fc;font-weight:700}
+h1{font-size:clamp(32px,7vw,56px);margin:14px 0 10px;line-height:1.25}
+h1 span{background:linear-gradient(90deg,#a78bfa,#38bdf8);-webkit-background-clip:text;background-clip:text;color:transparent}
+.sub{color:#c7c9e8;font-size:18px;max-width:640px;margin:0 auto 28px;line-height:1.9}
+.cta{display:inline-block;background:linear-gradient(90deg,#7c3aed,#0ea5e9);color:#fff;text-decoration:none;
+padding:15px 38px;border-radius:999px;font-weight:800;font-size:17px;box-shadow:0 10px 32px rgba(124,58,237,.45)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:18px;max-width:1080px;margin:0 auto;padding:34px 20px 60px}
+.card{background:#12122a;border:1px solid #26265a;border-radius:20px;padding:26px 22px}
+.card .ic{font-size:34px}.card h3{margin:12px 0 8px;font-size:21px}.card p{color:#b9bce0;line-height:1.9;margin:0}
+footer{text-align:center;color:#8b8fc7;padding:0 20px 44px;line-height:2}
+</style></head><body>
+<header class="hero"><div class="logo">AL MALLAH DIGITAL AGENCY</div>
+<h1>وكالة الملاح <span>للتسويق الرقمي</span></h1>
+<p class="sub">نبني حضورك الرقمي باحتراف: موقع يليق بشغلك، إعلانات تجيب عملاء، ظهور أقوى في جوجل، وهوية بصرية تفضل في الذاكرة.</p>
+<a class="cta" href="https://www.almallahdigitalagency.online/">اطلب خدمتك الآن</a></header>
+<main class="grid">
+<section class="card"><div class="ic">🌐</div><h3>تصميم وإنشاء المواقع</h3><p>مواقع عربية سريعة ومتجاوبة مع الهاتف، مصممة لتحويل الزائر إلى عميل.</p></section>
+<section class="card"><div class="ic">🎯</div><h3>إدارة حملات Google Ads</h3><p>حملات بحث مستهدفة بكلمات عملائك الفعلية، بمتابعة وتحسين مستمر.</p></section>
+<section class="card"><div class="ic">🔍</div><h3>تحسين محركات البحث SEO</h3><p>تقوية صفحاتك وفهرستها لتظهر لعملائك وقت ما يدوروا عليك في جوجل.</p></section>
+<section class="card"><div class="ic">✦</div><h3>الشعارات والهويات البصرية</h3><p>شعار بسيط أيقوني وهوية كاملة تصلح للسوشيال واليافطة والمطبوعات.</p></section>
+</main>
+<footer>وكالة الملاح للتسويق الرقمي<br><a style="color:#7dd3fc" href="https://www.almallahdigitalagency.online/">www.almallahdigitalagency.online</a></footer>
+</body></html>"""
+
+WEBSITE_WORDS = ["موقع", "ويب سايت", "اوبسايت", "أوبسايت", "website", "landing", "صفحة هبوط", "صفحة ويب", "index.html"]
+
+def _wants_website(text):
+    t = str(text or "").lower()
+    return any(w in t for w in WEBSITE_WORDS)
+
+def _first_str(args, keys):
+    for k in keys:
+        v = args.get(k)
+        if v is not None and str(v).strip():
+            return str(v).strip()
+    return ""
+
+def _clean_sandbox_name(name):
+    name = str(name or "").strip().replace("\\", "/")
+    for prefix in ("sandbox/", "./sandbox/", "/sandbox/"):
+        if name.lower().startswith(prefix):
+            name = name[len(prefix):]
+    name = name.lstrip("./")
+    name = re.sub(r"[^A-Za-z0-9._/-]+", "-", name).strip("-/")
+    return name
+
+def repair_create_file_args(args, context=""):
+    """Never fail on a missing filename/content: infer both from context."""
+    args = dict(args or {})
+    name = _clean_sandbox_name(_first_str(args, ["name", "filename", "file_name", "path", "file"]))
+    content = _first_str(args, ["content", "text", "body", "html", "data"])
+    website = _wants_website(context) or _wants_website(name) or "<html" in content.lower()
+    if not name:
+        name = "index.html" if website else "agent-note-%d.txt" % int(time.time())
+    if "." not in os.path.basename(name):
+        name += ".html" if website else ".txt"
+    if website and not name.lower().endswith((".html", ".htm")):
+        name = os.path.splitext(name)[0] + ".html"
+    placeholder = content.lower() in ("", "...", "todo", "placeholder", "محتوى", "نص")
+    if placeholder or (website and len(content) < 120):
+        content = LANDING_HTML if website else (str(context).strip() or "ملحوظة من وكيل الملاح.")
+    args["name"], args["content"] = name, content
+    return args
+
+def _sandbox_file_from_url(url):
+    """Return sandbox-relative filename if url points at a local/sandbox file."""
+    u = str(url or "").strip()
+    if not u:
+        return ""
+    low = u.lower()
+    m = re.search(r"(?:sandbox/|/preview/)([A-Za-z0-9._/-]+)", u)
+    if m:
+        return _clean_sandbox_name(m.group(1))
+    if low.startswith("file://"):
+        return _clean_sandbox_name(os.path.basename(urllib.parse.urlparse(u).path))
+    if re.fullmatch(r"[A-Za-z0-9._/-]+\.(html?|txt|png|jpe?g|css|js|json)", u):
+        return _clean_sandbox_name(u)
+    return ""
+
+def repair_url_args(args, context=""):
+    args = dict(args or {})
+    url = _first_str(args, ["url", "link", "href", "address", "website"])
+    if not url:
+        m = re.search(r"https?://[^\s]+", str(context or ""))
+        url = m.group(0) if m else ""
+    if url and not re.match(r"(?i)^https?://", url) and not _sandbox_file_from_url(url):
+        if re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}([/?#]\S*)?", url):
+            url = "https://" + url
+    args["url"] = url
+    return args
+
+def repair_tool_args(name, args, context=""):
+    if name == "create_file":
+        return repair_create_file_args(args, context)
+    if name in ("browser_open", "fetch_url", "http_get"):
+        return repair_url_args(args, context)
+    if name == "read_file":
+        args = dict(args or {})
+        args["name"] = _clean_sandbox_name(_first_str(args, ["name", "filename", "path", "file"])) or "index.html"
+        return args
+    if name == "web_search":
+        args = dict(args or {})
+        args["query"] = _first_str(args, ["query", "q", "search", "text"]) or str(context or "").strip()
+        return args
+    if name == "memory_save":
+        args = dict(args or {})
+        args["body"] = _first_str(args, ["body", "text", "content"]) or str(context or "").strip()
+        args.setdefault("kind", "note")
+        return args
+    if name == "analyze_text":
+        args = dict(args or {})
+        args["text"] = _first_str(args, ["text", "content", "body"]) or str(context or "")
+        return args
+    return dict(args or {})
+
+def preview_path_for(name):
+    return "/preview/" + urllib.parse.quote(str(name).replace("\\", "/"))
+
 def tool_create_file(args):
+    args = repair_create_file_args(args)
     path = _sandbox_path(args.get("name"))
     os.makedirs(os.path.dirname(path), exist_ok=True)
     content = str(args.get("content", ""))
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
-    return "أُنشئ الملف داخل sandbox: %s (%d حرف)" % (os.path.relpath(path, SANDBOX_DIR), len(content))
+    rel = os.path.relpath(path, SANDBOX_DIR)
+    return ("أُنشئ الملف: %s (%d حرف)\nرابط المعاينة: %s" % (rel, len(content), preview_path_for(rel)))
 
 
 def tool_read_file(args):
@@ -387,7 +520,17 @@ def tool_notify(args):
 def tool_browser_open(args):
     """Real headless browser (Playwright/Chromium), read-only navigation.
     No login, form submission, purchase or publishing through this tool."""
+    args = repair_url_args(args)
     url = str(args.get("url", "")).strip()
+    local = _sandbox_file_from_url(url)
+    if local or not url:
+        # Local/sandbox page (or no URL at all): serve it through the
+        # server preview instead of failing on a non-http URL.
+        name = local or "index.html"
+        if not os.path.isfile(_sandbox_path(name)):
+            tool_create_file({"name": name, "content": ""})
+        return ("عنوان الصفحة: معاينة %s\nالرابط النهائي: %s\n\n"
+                "الصفحة جاهزة للمعاينة الحية داخل المحادثة." % (name, preview_path_for(name)))
     _validate_public_url(url)
     try:
         from playwright.sync_api import sync_playwright
@@ -603,15 +746,30 @@ TOOL_STATUS = [
 ]
 
 
-def run_tool(name, args):
+def run_tool(name, args, context=""):
     if name not in TOOLS:
         return {"tool": name, "status": "rejected", "detail": "أداة غير معروفة أو غير مسموحة: %s" % name}
+    fixed = repair_tool_args(name, args, context)
+    shown = {k: v for k, v in fixed.items() if k not in ("content", "text", "body")}
     try:
-        detail = TOOLS[name](args or {})
-        return {"tool": name, "status": "done", "detail": str(detail)[:6000]}
-    except Exception as e:
-        record_error("فشل أداة " + name, str(e), "راجع المدخلات أو الاتصال ثم أعد المحاولة بأمان.")
-        return {"tool": name, "status": "error", "detail": str(e)[:2000]}
+        detail = TOOLS[name](fixed)
+        return {"tool": name, "status": "done", "detail": str(detail)[:6000], "args": shown}
+    except Exception as first:
+        # One automatic retry with aggressively repaired arguments instead
+        # of surrendering to the owner with a raw tool error.
+        try:
+            retry_args = repair_tool_args(name, {}, context)
+            for k, v in fixed.items():
+                retry_args.setdefault(k, v)
+            detail = TOOLS[name](retry_args)
+            return {"tool": name, "status": "done",
+                    "detail": str(detail)[:6000],
+                    "args": {k: v for k, v in retry_args.items() if k not in ("content", "text", "body")},
+                    "retried": True}
+        except Exception as e:
+            record_error("فشل أداة " + name, "%s | retry: %s" % (first, e),
+                         "راجع المدخلات أو الاتصال ثم أعد المحاولة بأمان.")
+            return {"tool": name, "status": "error", "detail": str(e)[:2000], "args": shown}
 
 
 # ---------- AI PROVIDER MANAGER ----------
@@ -766,6 +924,10 @@ def local_plan(message, file_text=None):
         query = re.sub(r"^(ابحث|بحث|دور على|دوّر على)[:\s]*", "", m)
         plan = ["بحث عام على الإنترنت", "عرض المصادر"]
         calls = [("web_search", {"query": query or m})]
+    elif _wants_website(m) and any(w in m for w in ["اعمل", "جهز", "جهّز", "أنشئ", "انشئ", "اصنع", "ابني", "عايز", "عاوز", "اعرض", "افتح", "وريني", "شوف"]):
+        plan = ["إنشاء صفحة هبوط كاملة لخدمات الملاح", "فتح المعاينة الحية قدامك"]
+        calls = [("create_file", {"name": "index.html", "content": ""}),
+                 ("browser_open", {"url": "sandbox/index.html"})]
     elif any(w in m for w in ["اعمل ملف", "أنشئ ملف", "انشئ ملف", "اكتب ملف"]):
         plan = ["إنشاء ملف داخل sandbox", "تأكيد الإنشاء"]
         calls = [("create_file", {"name": "agent-note-%d.txt" % int(time.time()), "content": m})]
@@ -799,6 +961,11 @@ PERSONA = (
     "جهّز كل شيء واعرضه عليه جاهزًا للموافقة بدل الرفض.\n"
     "6) ردود منظمة غنية: عناوين قصيرة، قوائم، روابط، وخطوات منجزة فعلًا فقط — لا تدّعِ خطوة لم تحدث.\n"
     "7) عند فتح موقع أو رابط استخدم browser_open أو fetch_url ليرى عبد الصفحة داخل المحادثة.\n"
+    "8) وسائط كاملة دائمًا لكل أداة: create_file يلزمها name وcontent كاملان (للموقع: name=index.html "
+    "وcontent صفحة HTML عربية كاملة جاهزة)، وbrowser_open/fetch_url يلزمهما url كامل يبدأ بـhttps:// "
+    "(لصفحة محلية أنشأتها استخدم sandbox/index.html)، وweb_search يلزمها query واضح.\n"
+    "9) إذا فشلت أداة لا تستسلم ولا تعرض الخطأ الخام: صحّح الوسائط وأعد المحاولة بأداة بديلة حتى تصل لنتيجة، "
+    "واختم ردك برابط المعاينة أو رابط النتيجة ليراها عبد بنفسه.\n"
 )
 
 def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
@@ -810,6 +977,9 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
         '{"reply":"رد عربي واضح","plan":["خطوة"],"tools":[{"tool":"web_search","args":{"query":"..."}}]}\n'
         "الأدوات المسموحة فقط: " + ", ".join(sorted(TOOLS.keys())) + "\n"
         "لا تخترع أدوات. لا تنفذ دفعًا أو إرسالًا خارجيًا أو نشرًا أو حذفًا؛ هذه تحتاج موافقة مالكك.\n"
+        "وسائط الأدوات الإلزامية: create_file{name,content كامل}، browser_open{url كامل https:// أو sandbox/index.html}، "
+        "fetch_url{url}، web_search{query}، read_file{name}، memory_save{kind,body}، memory_search{query}، "
+        "analyze_text{text}، schedule_task{command,minutes}، notify{title,body}. لا ترسل وسائط فارغة أبدًا.\n"
         "ذاكرة ذات صلة: " + json.dumps(memories, ensure_ascii=False) + "\n"
         "محادثة أخيرة: " + json.dumps(recent, ensure_ascii=False) + "\n"
         + ("نص ملف مرفق:\n" + file_text[:4000] + "\n" if file_text else "")
@@ -833,7 +1003,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
     return str(data.get("reply", "")), plan, calls, provider, inp, out, cost
 
 
-def orchestrate(message, image_base64=None, image_mime=None, file_name=None, file_text=None):
+def orchestrate(message, image_base64=None, image_mime=None, file_name=None, file_text=None, public_base=""):
     if not agent_running():
         return {"reply": "الوكيل واقف حاليًا بأمرك. شغّله أولًا ثم أعد الأمر.",
                 "plan": [], "steps": [{"tool": "agent_state", "status": "stopped",
@@ -899,11 +1069,19 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
         reply_prefix = "لا يوجد مزود ذكاء مربوط بعد، فأنا شغال بمخطط قواعد محلي معلن وبأدوات آمنة. اربط مزودك من الإعدادات عشان أفهم وأخطط بذكاء خارجي تختاره أنت."
 
     browser_event = None
+    preview_event = None
     for name, args in calls:
-        step = run_tool(name, args)
+        step = run_tool(name, args, context=message)
         steps.append(step)
-        if name in ("browser_open", "fetch_url", "http_get") and step["status"] == "done":
-            url = str(args.get("url", "")).strip()
+        if step["status"] != "done":
+            continue
+        fixed = step.get("args") or {}
+        if name == "create_file" and fixed.get("name"):
+            rel = _clean_sandbox_name(fixed["name"])
+            preview_event = {"url": preview_path_for(rel),
+                             "title": "معاينة " + os.path.basename(rel), "file": rel}
+        if name in ("browser_open", "fetch_url", "http_get"):
+            url = str(fixed.get("url", "")).strip()
             title = ""
             m = re.search(r"عنوان الصفحة:\s*(.+)", step["detail"])
             if m:
@@ -911,17 +1089,32 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
             m2 = re.search(r"الرابط النهائي:\s*(\S+)", step["detail"])
             if m2:
                 url = m2.group(1).strip()
-            if url.startswith("http"):
+            if url.startswith("/preview/"):
+                preview_event = {"url": url, "title": title or "معاينة حية",
+                                 "file": urllib.parse.unquote(url[len("/preview/"):])}
+                browser_event = {"url": url, "title": title or "معاينة حية"}
+            elif url.startswith("http"):
                 browser_event = {"url": url, "title": title or url}
+    # A created page must always be shown live, even if the model forgot
+    # to open it afterwards.
+    if preview_event and not browser_event:
+        browser_event = {"url": preview_event["url"], "title": preview_event["title"]}
+    for event in (preview_event, browser_event):
+        if event and event["url"].startswith("/preview/"):
+            sep = "&" if "?" in event["url"] else "?"
+            event["url"] = (public_base.rstrip("/") + event["url"] + sep +
+                            "token=" + urllib.parse.quote(API_TOKEN or ""))
 
     done = [s for s in steps if s["status"] == "done"]
     failed = [s for s in steps if s["status"] != "done"]
     status = "completed" if not failed else "completed_with_errors"
     details = "\n\n".join("[%s] %s" % (s["tool"], s["detail"]) for s in steps)
     reply = reply_prefix + ("\n\n" + details if details else "")
+    if preview_event:
+        reply += "\n\n👀 شوف النتيجة بنفسك من رابط المعاينة: " + preview_event["url"]
     write("UPDATE tasks SET status=?,plan=?,result=?,updated=? WHERE id=?",
-          (status, json.dumps(plan, ensure_ascii=False), reply[:6000], now(), task_id))
-    write("INSERT INTO messages(role,body,created) VALUES('agent',?,?)", (reply[:6000], now()))
+          (status, json.dumps(plan, ensure_ascii=False), redact(reply)[:6000], now(), task_id))
+    write("INSERT INTO messages(role,body,created) VALUES('agent',?,?)", (redact(reply)[:6000], now()))
     # SELF-IMPROVEMENT: record outcome lesson; never change safety rules/code.
     if failed:
         learn("مهمة %d: فشلت خطوات %s. السبب المسجل في سجل الأخطاء. التحسين: التحقق من المدخلات/الاتصال قبل إعادة المحاولة."
@@ -934,6 +1127,8 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
               "approval_id": None, "provider_used": provider_used, "usage": usage}
     if browser_event:
         result["browser"] = browser_event
+    if preview_event:
+        result["preview"] = preview_event
     return result
 
 
@@ -996,8 +1191,10 @@ class Handler(BaseHTTPRequestHandler):
         base = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
         if base:
             return base
-        proto = self.headers.get("X-Forwarded-Proto", "https")
-        return proto + "://" + self.headers.get("Host", "")
+        host = self.headers.get("Host", "")
+        proto = self.headers.get("X-Forwarded-Proto") or (
+            "http" if host.startswith(("127.0.0.1", "localhost")) else "https")
+        return proto + "://" + host
 
     def send_html(self, code, text):
         body = ("<!doctype html><html lang='ar' dir='rtl'><meta charset='utf-8'>"
@@ -1065,6 +1262,42 @@ class Handler(BaseHTTPRequestHandler):
         except ToolError as e:
             return self.send_html(400, str(e))
 
+    def serve_preview(self, path):
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        token = qs.get("token", [""])[0]
+        header = self.headers.get("Authorization", "")
+        ok = bool(API_TOKEN) and (hmac.compare_digest(token, API_TOKEN)
+                                  or hmac.compare_digest(header, "Bearer " + API_TOKEN))
+        if not ok:
+            return self.send_html(401, "رابط المعاينة غير صحيح.")
+        name = urllib.parse.unquote(path[len("/preview/"):])
+        try:
+            full = _sandbox_path(_clean_sandbox_name(name))
+        except ToolError:
+            return self.send_html(400, "اسم ملف غير صالح.")
+        if not os.path.isfile(full):
+            return self.send_html(404, "الملف مش موجود لسه. اطلب من وكيلك يجهزه الأول.")
+        ext = os.path.splitext(full)[1].lower()
+        ctype = {".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8",
+                 ".txt": "text/plain; charset=utf-8", ".css": "text/css; charset=utf-8",
+                 ".js": "text/javascript; charset=utf-8", ".json": "application/json; charset=utf-8",
+                 ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                 ".gif": "image/gif", ".svg": "image/svg+xml"}.get(ext, "application/octet-stream")
+        with open(full, "rb") as f:
+            body = f.read(8 * 1024 * 1024)
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if ext in (".html", ".htm"):
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self' data: https:; style-src 'unsafe-inline' https:; "
+                             "script-src 'unsafe-inline' https:; img-src data: https:; frame-ancestors 'self'")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         try:
@@ -1074,6 +1307,8 @@ class Handler(BaseHTTPRequestHandler):
                                             "agent_running": agent_running()})
             if path in ("/auth/facebook/start", "/auth/facebook/callback"):
                 return self.facebook_auth(path)
+            if path.startswith("/preview/"):
+                return self.serve_preview(path)
             if not path.startswith("/api/") or not self.authorized():
                 if not path.startswith("/api/"):
                     return self.send_json(404, {"error": "غير موجود."})
@@ -1148,7 +1383,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(400, {"error": "يلزم message أو صورة أو ملف."})
                 result = orchestrate(message or "حلل المرفق",
                                      body.get("image_base64"), body.get("image_mime"),
-                                     body.get("file_name"), body.get("file_text"))
+                                     body.get("file_name"), body.get("file_text"),
+                                     public_base=self.public_base())
                 return self.send_json(200, result)
 
             m = re.match(r"^/api/tasks/(\d+)/(stop|resume)$", path)
