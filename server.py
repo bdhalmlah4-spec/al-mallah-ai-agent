@@ -122,6 +122,91 @@ def _emit(stage, text="", partial=""):
             pass
 
 
+# ---------- live browser card events (v26) ----------
+_SECRET_QS = {"token", "api_key", "apikey", "key", "secret", "password",
+              "access_token", "auth", "code", "signature", "sig"}
+
+def _mask_url(url):
+    """Display URL with secret query values hidden; never show tokens."""
+    u = str(url or "")
+    try:
+        parts = urllib.parse.urlsplit(u)
+        if parts.query:
+            pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+            pairs = [(k, "••••" if k.lower() in _SECRET_QS else v)
+                     for k, v in pairs]
+            u = urllib.parse.urlunsplit(parts._replace(query="&".join(
+                "%s=%s" % (urllib.parse.quote(str(k)),
+                           v if v == "••••" else urllib.parse.quote(str(v)))
+                for k, v in pairs)))
+        if parts.username or parts.password:
+            net = parts.hostname or ""
+            if parts.port:
+                net += ":%d" % parts.port
+            u = urllib.parse.urlunsplit(parts._replace(netloc=net))
+    except Exception:
+        u = re.sub(r"([?&](?:token|api_key|key|secret|password|access_token)=)[^&]*",
+                   r"\1••••", u, flags=re.I)
+    return u
+
+def _emit_browser(kind, title="", url="", status="", screenshot="",
+                  open_url=""):
+    """One real live-browser event for the in-chat card. kind is
+    browser_start/browser_update/browser_done. Screenshot is a real
+    Chromium JPEG (base64) or empty; never a fake image."""
+    event = {"type": kind, "title": str(title or "")[:200],
+             "url": _mask_url(url), "display_url": _mask_url(url),
+             "open_url": str(open_url or url or ""),
+             "status": str(status or "")[:120]}
+    if screenshot:
+        event["screenshot"] = screenshot
+        event["screenshot_mime"] = "image/jpeg"
+    _ctx.browser_last = {k: v for k, v in event.items() if k != "type"}
+    cb = getattr(_ctx, "progress", None)
+    if cb:
+        try:
+            cb(event)
+        except Exception:
+            pass
+    return event
+
+def _page_screenshot(page):
+    """Real small JPEG from Chromium; empty string on any failure so
+    the reply is never delayed or blocked by the picture."""
+    try:
+        raw = page.screenshot(type="jpeg", quality=45, full_page=False)
+        if not raw or len(raw) > 400 * 1024:
+            return ""
+        return base64.b64encode(raw).decode("ascii")
+    except Exception as e:
+        record_error("تعذّرت لقطة المتصفح", str(e),
+                     "أُرسل العنوان والرابط والحالة من غير لقطة.")
+        return ""
+
+def _sandbox_screenshot(name):
+    """Screenshot of a created sandbox page via headless Chromium."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return ""
+    try:
+        path = _sandbox_path(name)
+        if not os.path.isfile(path):
+            return ""
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+            try:
+                page = browser.new_page(viewport={"width": 720, "height": 900})
+                page.goto("file://" + path, timeout=10000,
+                          wait_until="domcontentloaded")
+                return _page_screenshot(page)
+            finally:
+                browser.close()
+    except Exception as e:
+        record_error("تعذّرت لقطة المعاينة", str(e),
+                     "أُرسل العنوان والرابط والحالة من غير لقطة.")
+        return ""
+
 def _stage(name, started):
     timing = getattr(_ctx, "timing", None)
     if timing is not None:
@@ -1595,7 +1680,17 @@ def tool_web_search(args):
     query = str(args.get("query", "")).strip()
     if not query:
         raise ToolError("يلزم نص بحث.")
+    _emit_browser("browser_start", title="بحث: " + query[:120], url="",
+                  status="بيبحث…")
     results = _search_results(query)
+    if results:
+        first = results[0]
+        _emit_browser("browser_done",
+                      title=str(first.get("title") or query)[:200],
+                      url=str(first.get("url") or ""), status="خلص البحث")
+    else:
+        _emit_browser("browser_done", title="بحث: " + query[:120], url="",
+                      status="خلص البحث")
     if results:
         lines = [_search_template_answer(query, results)]
         return "\n".join(lines)
@@ -1608,9 +1703,16 @@ def tool_fetch_url(args):
     local = _sandbox_file_from_url(url)
     if local:
         return tool_read_file({"name": local})
+    _emit_browser("browser_start", title=url, url=url, status="بيفتح الصفحة…")
     text, ctype, truncated = _http_get_text(url)
+    title = ""
     if "html" in ctype:
+        m = re.search(r"(?is)<title[^>]*>(.*?)</title>", text)
+        if m:
+            title = html.unescape(re.sub(r"\s+", " ", m.group(1))).strip()[:200]
         text = _strip_html(text)
+    _emit_browser("browser_done", title=title or url, url=url,
+                  status="خلص قراءة الصفحة")
     return text[:6000] + ("\n[مقتطع لحد الحجم]" if truncated or len(text) > 6000 else "")
 
 
@@ -1782,6 +1884,13 @@ def tool_create_file(args):
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
     rel = os.path.relpath(path, SANDBOX_DIR)
+    if rel.lower().endswith((".html", ".htm")):
+        url = preview_path_for(rel)
+        _emit_browser("browser_start", title="معاينة " + os.path.basename(rel),
+                      url=url, status="بيجهز المعاينة…")
+        shot = _sandbox_screenshot(rel)
+        _emit_browser("browser_done", title="معاينة " + os.path.basename(rel),
+                      url=url, status="المعاينة جاهزة", screenshot=shot)
     return ("أُنشئ الملف: %s (%d حرف)\nرابط المعاينة: %s" % (rel, len(content), preview_path_for(rel)))
 
 
@@ -1842,8 +1951,14 @@ def tool_preview(args):
     name = _clean_sandbox_name(raw)
     if not name or not os.path.isfile(_sandbox_path(name)):
         raise ToolError("preview: الملف مش موجود: sandbox/" + name)
+    url = preview_path_for(name)
+    _emit_browser("browser_start", title="معاينة " + os.path.basename(name),
+                  url=url, status="بيجهز المعاينة…")
+    shot = _sandbox_screenshot(name) if name.lower().endswith((".html", ".htm")) else ""
+    _emit_browser("browser_done", title="معاينة " + os.path.basename(name),
+                  url=url, status="المعاينة جاهزة", screenshot=shot)
     return ("عنوان الصفحة: معاينة %s\nالرابط النهائي: %s\n\n"
-            "الصفحة جاهزة للمعاينة الحية داخل المحادثة." % (name, preview_path_for(name)))
+            "الصفحة جاهزة للمعاينة الحية داخل المحادثة." % (name, url))
 
 
 def tool_analyze_text(args):
@@ -1909,9 +2024,9 @@ def tool_browser_open(args):
         name = local or "index.html"
         if not os.path.isfile(_sandbox_path(name)):
             tool_create_file({"name": name, "content": ""})
-        return ("عنوان الصفحة: معاينة %s\nالرابط النهائي: %s\n\n"
-                "الصفحة جاهزة للمعاينة الحية داخل المحادثة." % (name, preview_path_for(name)))
+        return tool_preview({"path": "sandbox/" + name})
     _validate_public_url(url)
+    _emit_browser("browser_start", title=url, url=url, status="بيفتح الصفحة…")
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -1919,11 +2034,18 @@ def tool_browser_open(args):
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
         try:
-            page = browser.new_page()
+            page = browser.new_page(viewport={"width": 720, "height": 900})
             page.goto(url, timeout=30000, wait_until="domcontentloaded")
             _validate_public_url(page.url)
             title = page.title()
+            shot = _page_screenshot(page)
+            _emit_browser("browser_update", title=title or page.url,
+                          url=page.url, status="بيقرأ الصفحة…",
+                          screenshot=shot)
             text = page.inner_text("body")[:6000]
+            _emit_browser("browser_done", title=title or page.url,
+                          url=page.url, status="خلص قراءة الصفحة",
+                          screenshot=shot)
             return "عنوان الصفحة: %s\nالرابط النهائي: %s\n\n%s" % (title, page.url, text)
         finally:
             browser.close()
@@ -3234,6 +3356,8 @@ def _current_search_answer(message, deadline=None, clarification="",
     reliable is found."""
     query = _search_query_for(message, clarification)
     _emit("search", "بيبحث…")
+    _emit_browser("browser_start", title="بحث: " + query[:120], url="",
+                  status="بيبحث…")
     rem = _remaining(deadline)
     budget = SEARCH_TOTAL_SECONDS if rem is None else max(
         0.5, min(SEARCH_TOTAL_SECONDS, rem - 4.0)) if rem > 5 else max(0.5, rem - 0.5)
@@ -3270,6 +3394,14 @@ def _current_search_answer(message, deadline=None, clarification="",
         results = _rank_search_results(query, _search_results(
             query, deadline=deadline, budget=budget))
     plan = ["بحث حديث بمصادر", "خلاصة قصيرة"]
+    if results:
+        _emit_browser("browser_done",
+                      title=str(results[0].get("title") or query)[:200],
+                      url=str(results[0].get("url") or ""),
+                      status="خلص البحث")
+    else:
+        _emit_browser("browser_done", title="بحث: " + query[:120], url="",
+                      status="خلص البحث")
     if not results:
         reply = ("بحثت، لكن لم أجد مصدرًا موثوقًا ذا صلة واضحة يثبت %s، "
                  "فمش هجزم بمعلومة غير ثابتة."
@@ -3794,6 +3926,7 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
         _ctx.vision_products = []
         _ctx.vision_other = ""
         _ctx.last_emit = None
+        _ctx.browser_last = None
         _ctx.conversation_id = _conversation_key(conversation_id)
         try:
             return _orchestrate_inner(message, image_base64, image_mime,
@@ -4043,6 +4176,18 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                               "alert": bool(failed),
                               "note": ("تغيّر يغيّر القرار: خطوات لم تكتمل." if failed else
                                        "حُدّثت الذاكرة من نتيجة المهمة.")}}
+    last_browser = getattr(_ctx, "browser_last", None)
+    if last_browser and (browser_event or last_browser.get("url")):
+        merged = dict(last_browser)
+        if browser_event:
+            merged.update(browser_event)
+            if last_browser.get("screenshot"):
+                merged["screenshot"] = last_browser["screenshot"]
+                merged["screenshot_mime"] = "image/jpeg"
+        merged["display_url"] = _mask_url(merged.get("url", ""))
+        merged["open_url"] = merged.get("url", "")
+        merged.setdefault("status", "خلص")
+        browser_event = merged
     if browser_event:
         result["browser"] = browser_event
     if preview_event:
