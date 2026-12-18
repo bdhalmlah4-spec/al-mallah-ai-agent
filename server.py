@@ -150,7 +150,7 @@ def _mask_url(url):
     return u
 
 def _emit_browser(kind, title="", url="", status="", screenshot="",
-                  open_url=""):
+                  open_url="", summary=""):
     """One real live-browser event for the in-chat card. kind is
     browser_start/browser_update/browser_done. Screenshot is a real
     Chromium JPEG (base64) or empty; never a fake image."""
@@ -162,6 +162,9 @@ def _emit_browser(kind, title="", url="", status="", screenshot="",
              "display_url": "" if is_preview else _mask_url(url),
              "open_url": str(open_url or url or ""),
              "status": str(status or "")[:120]}
+    clean_summary = re.sub(r"\s+", " ", str(summary or "")).strip()[:500]
+    if clean_summary:
+        event["summary"] = clean_summary
     if screenshot:
         event["screenshot"] = screenshot
         event["screenshot_mime"] = "image/jpeg"
@@ -1949,7 +1952,9 @@ def tool_web_search(args):
         first = results[0]
         _emit_browser("browser_done",
                       title=str(first.get("title") or query)[:200],
-                      url=str(first.get("url") or ""), status="خلص البحث")
+                      url=str(first.get("url") or ""), status="خلص البحث",
+                      summary=_clean_snippet(first.get("snippet"),
+                                             first.get("title")))
     else:
         _emit_browser("browser_done", title="بحث: " + query[:120], url="",
                       status="خلص البحث")
@@ -1974,7 +1979,8 @@ def tool_fetch_url(args):
             title = html.unescape(re.sub(r"\s+", " ", m.group(1))).strip()[:200]
         text = _strip_html(text)
     _emit_browser("browser_done", title=title or url, url=url,
-                  status="خلص قراءة الصفحة")
+                  status="خلص قراءة الصفحة",
+                  summary=re.sub(r"\s+", " ", text).strip()[:500])
     return text[:6000] + ("\n[مقتطع لحد الحجم]" if truncated or len(text) > 6000 else "")
 
 
@@ -2303,7 +2309,8 @@ def tool_browser_open(args):
             text = page.inner_text("body")[:6000]
             _emit_browser("browser_done", title=title or page.url,
                           url=page.url, status="خلص قراءة الصفحة",
-                          screenshot=shot)
+                          screenshot=shot,
+                          summary=re.sub(r"\s+", " ", text).strip()[:500])
             return "عنوان الصفحة: %s\nالرابط النهائي: %s\n\n%s" % (title, page.url, text)
         finally:
             browser.close()
@@ -3852,16 +3859,19 @@ def tool_browser_action(args, approved=False):
                     pass
                 shot = _page_screenshot(page)
                 _emit_browser("browser_update", title=title or page.url, url=page.url,
-                              status="خطوة %d من %d خلصت" % (i + 1, len(steps)), screenshot=shot)
+                              status="خطوة %d من %d خلصت" % (i + 1, len(steps)), screenshot=shot,
+                              summary=re.sub(r"\s+", " ", body).strip()[:500])
                 if _CAPTCHA_RE.search(title + "\n" + body):
                     _emit_browser("browser_done", title=title or page.url, url=page.url,
-                                  status="وقفت عند تحقق/حظر — محتاج تدخلك", screenshot=shot)
+                                  status="وقفت عند تحقق/حظر — محتاج تدخلك", screenshot=shot,
+                                  summary=re.sub(r"\s+", " ", body).strip()[:500])
                     return ("وقفت عند كابتشا/تحقق/حظر في «%s» ومش هتجاوزه. افتح الرابط بنفسك "
                             "وكمل التحقق أو تسجيل الدخول، وبعدين قولّي أكمل إيه.\nالرابط: %s"
                             % (title or page.url, page.url))
                 if re.search(r"تسجيل الدخول|sign in|log in", title, re.I) and re.search(r"كلمة السر|password", body, re.I):
                     _emit_browser("browser_done", title=title or page.url, url=page.url,
-                                  status="صفحة تسجيل دخول — دخولك بنفسك", screenshot=shot)
+                                  status="صفحة تسجيل دخول — دخولك بنفسك", screenshot=shot,
+                                  summary=re.sub(r"\s+", " ", body).strip()[:500])
                     return ("دي صفحة تسجيل دخول «%s». سجّل دخولك بنفسك من الرابط (مش هطلب كلمة سرك "
                             "ولا رمزك)، وبعدها قولّي أكمل إيه.\nالرابط: %s\n\n%s"
                             % (title or page.url, page.url, body[:1500]))
@@ -3873,7 +3883,8 @@ def tool_browser_action(args, approved=False):
             except Exception:
                 pass
             _emit_browser("browser_done", title=title or page.url, url=page.url,
-                          status="خلصت خطوات المتصفح", screenshot=_page_screenshot(page))
+                          status="خلصت خطوات المتصفح", screenshot=_page_screenshot(page),
+                          summary=re.sub(r"\s+", " ", text).strip()[:500])
             audit("browser_action_done", page.url[:200])
             return "\n".join(results) + "\n\nعنوان الصفحة: %s\nالرابط: %s\n\n%s" % (title, page.url, text)
         finally:
@@ -5716,7 +5727,9 @@ def _current_search_answer(message, deadline=None, clarification="",
         _emit_browser("browser_done",
                       title=str(results[0].get("title") or query)[:200],
                       url=str(results[0].get("url") or ""),
-                      status="خلص البحث")
+                      status="خلص البحث",
+                      summary=_clean_snippet(results[0].get("snippet"),
+                                             results[0].get("title")))
     else:
         _emit_browser("browser_done", title="بحث: " + query[:120], url="",
                       status="خلص البحث")
@@ -6124,7 +6137,9 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
         results = _rank_search_results(queries[0] if queries else message, results)
         if results:
             _emit_browser("browser_done", title=str(results[0].get("title") or "")[:200],
-                          url=str(results[0].get("url") or ""), status="خلص البحث")
+                          url=str(results[0].get("url") or ""), status="خلص البحث",
+                          summary=_clean_snippet(results[0].get("snippet"),
+                                                 results[0].get("title")))
             _ctx.fast_search_done = True
             reply = _image_template(products, prior_image.get("summary", ""),
                                     results, searched=True, message=message)
