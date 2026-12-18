@@ -79,6 +79,9 @@ def init_db():
             status TEXT, created TEXT);
         CREATE TABLE IF NOT EXISTS agent_state(
             id INTEGER PRIMARY KEY CHECK(id=1), running INTEGER);
+        CREATE TABLE IF NOT EXISTS vision_provider_config(
+            id INTEGER PRIMARY KEY CHECK(id=1), provider TEXT, model TEXT, base_url TEXT,
+            api_key_enc TEXT, cost_per_1k REAL, updated TEXT);
         CREATE TABLE IF NOT EXISTS facebook_config(
             id INTEGER PRIMARY KEY CHECK(id=1), app_id TEXT, app_secret_enc TEXT,
             page_id TEXT, page_name TEXT, page_token_enc TEXT, pages_enc TEXT,
@@ -192,6 +195,25 @@ def provider_row():
 def provider_configured():
     row = provider_row()
     return bool(row and row.get("provider") and row.get("api_key_enc"))
+
+
+def vision_row():
+    return q1("SELECT * FROM vision_provider_config WHERE id=1")
+
+
+def vision_configured():
+    row = vision_row()
+    return bool(row and row.get("provider") and row.get("api_key_enc"))
+
+
+def vision_status():
+    row = vision_row()
+    if not row:
+        return {"provider": None, "model": None, "base_url": None,
+                "configured": False, "cost_per_1k": 0}
+    return {"provider": row["provider"], "model": row["model"],
+            "base_url": row["base_url"], "configured": vision_configured(),
+            "cost_per_1k": row["cost_per_1k"]}
 
 
 # ---------- AGENT TOOL ENGINE ----------
@@ -1006,9 +1028,11 @@ def provider_supports_image():
     return True
 
 
-def call_provider(prompt, image_base64=None, image_mime=None):
-    """Returns (text, input_tokens, output_tokens, provider_name)."""
-    row = provider_row()
+def call_provider(prompt, image_base64=None, image_mime=None, row=None):
+    """Returns (text, input_tokens, output_tokens, provider_name).
+    `row` selects an explicit config (e.g. the separate vision provider);
+    default is the text provider."""
+    row = row if row is not None else provider_row()
     if not row or not row.get("api_key_enc"):
         raise ToolError("لا يوجد مزود ذكاء مضبوط.")
     provider = row["provider"]
@@ -1059,13 +1083,36 @@ def call_provider(prompt, image_base64=None, image_mime=None):
     raise ProviderError("المزود المضبوط مش مدعوم. راجع الإعدادات.", "unsupported provider: %s" % provider)
 
 
-def record_usage(provider, model, inp, out):
-    row = provider_row()
+def record_usage(provider, model, inp, out, row=None):
+    row = row if row is not None else provider_row()
     cost_per_1k = float(row["cost_per_1k"] or 0) if row else 0
     cost = (inp + out) / 1000.0 * cost_per_1k
     write("INSERT INTO usage(provider,model,input_tokens,output_tokens,estimated_cost,created) VALUES(?,?,?,?,?,?)",
           (provider, model, inp, out, cost, now()))
     return cost
+
+
+VISION_ANALYSIS_PROMPT = (
+    "حلّل الصورة المرفقة بصريًا بدقة وبالعربية. اكتب: وصفًا مختصرًا لما يظهر فعلًا، "
+    "وكل نص ظاهر حرفيًا (أسماء منتجات/علامات/أسعار/أرقام) كما هو مكتوب، "
+    "وما يفيد في الإجابة عن أمر المستخدم. ممنوع اختراع أي نص أو منتج أو سعر مش ظاهر، "
+    "ولو حاجة مش واضحة قول إنها مش واضحة.\nأمر المستخدم: ")
+
+
+def analyze_image_with_vision(message, image_base64, image_mime):
+    """Analyze an attached image with the separate vision provider.
+    Returns (analysis, input_tokens, output_tokens, provider, cost)."""
+    row = vision_row()
+    if not row or not row.get("api_key_enc"):
+        raise ToolError("لا يوجد مزود رؤية مضبوط.")
+    text, inp, out, provider = call_provider(
+        VISION_ANALYSIS_PROMPT + message, image_base64, image_mime, row=row)
+    if not str(text or "").strip():
+        raise ProviderError("مزود الرؤية رد فاضي، جرّب تاني بعد شوية.",
+                            "vision provider returned empty analysis")
+    cost = record_usage(provider, row["model"], inp, out, row=row)
+    audit("vision_analysis_done", provider + "/" + str(row["model"]))
+    return str(text).strip(), inp, out, provider, cost
 
 
 # ---------- AUTONOMOUS AI CORE / ORCHESTRATOR ----------
@@ -1353,7 +1400,39 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
         + ("نص ملف مرفق:\n" + file_text[:4000] + "\n" if file_text else "")
         + "أمر المستخدم: " + message)
     image_note = ""
-    if image_base64 and not provider_supports_image():
+    vision_analysis = ""
+    vision_inp = vision_out = 0
+    vision_cost = 0.0
+    if image_base64 and vision_configured():
+        # Separate vision provider (e.g. Gemini) analyzes the image first;
+        # the text provider then continues with tools/search on the analysis.
+        try:
+            vision_analysis, vision_inp, vision_out, _vp, vision_cost = \
+                analyze_image_with_vision(message, image_base64, image_mime)
+            prompt += ("\nتحليل الصورة الفعلي من مزود الرؤية (ده اللي ظهر في الصورة فعلًا):\n"
+                       + vision_analysis[:4000]
+                       + "\nاستخدم التحليل ده في ردك، ولو المستخدم طلب بحثًا أو تقييمًا "
+                         "ابحث بأداة web_search عن أسماء المنتجات/النصوص الظاهرة في التحليل "
+                         "وقول نتيجة البحث بمصدرها، وممنوع تخترع معلومة مش في التحليل أو البحث.")
+        except Exception as e:
+            record_error("تعذّر تحليل الصورة عند مزود الرؤية",
+                         getattr(e, "detail", "") or str(e),
+                         "راجع مفتاح/نموذج مزود الرؤية؛ أُكمل بالسلوك الصادق بدون تحليل بصري.")
+            vision_analysis = ""
+    if vision_analysis and not provider_configured():
+        # Vision-only setup: return the real analysis, and search the web
+        # for it when the owner asked for a search/evaluation.
+        calls = []
+        plan = ["تحليل الصورة بمزود الرؤية"]
+        if any(w in message for w in ["ابحث", "بحث", "دور", "مفيد", "سعر", "تقييم"]):
+            query = re.sub(r"\s+", " ", vision_analysis)[:160]
+            calls = [("web_search", {"query": query})]
+            plan.append("بحث ويب عن الظاهر في الصورة")
+        return ("حللت الصورة بمزود الرؤية:\n" + vision_analysis, plan, calls,
+                "vision", vision_inp, vision_out, vision_cost)
+    if vision_analysis:
+        text, inp, out, provider = call_provider(prompt)
+    elif image_base64 and not provider_supports_image():
         # Known text-only model: skip the vision attempt entirely and go
         # straight to one text attempt that is honest about the limit.
         image_note = IMAGE_FALLBACK_NOTE
@@ -1373,7 +1452,8 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
     else:
         text, inp, out, provider = call_provider(prompt)
     row = provider_row()
-    cost = record_usage(provider, row["model"], inp, out)
+    cost = record_usage(provider, row["model"], inp, out) + vision_cost
+    inp, out = inp + vision_inp, out + vision_out
     parsed = extract_provider_plan(text)
     if parsed is None:
         # One simpler re-ask before falling back to local rules: short
@@ -1391,8 +1471,8 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
             "أمر المستخدم: " + message)
         text2, inp2, out2, provider = call_provider(
             simple + (IMAGE_FALLBACK_PROMPT if image_note else ""),
-            None if image_note else image_base64,
-            None if image_note else image_mime)
+            None if (image_note or vision_analysis) else image_base64,
+            None if (image_note or vision_analysis) else image_mime)
         cost += record_usage(provider, row["model"], inp2, out2)
         inp, out = inp + inp2, out + out2
         parsed = extract_provider_plan(text2)
@@ -1481,7 +1561,7 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
     provider_used = "local_rules"
     usage = {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}
     reply_prefix = ""
-    if provider_configured():
+    if provider_configured() or (image_base64 and vision_configured()):
         try:
             reply_prefix, plan, calls, provider_used, inp, out, cost = provider_plan(
                 message, image_base64, image_mime, file_text)
@@ -1760,12 +1840,14 @@ class Handler(BaseHTTPRequestHandler):
                                             "role": "task_executor",
                                             "architecture": "harness:model+tools+memory+planning+verification",
                                             "provider_configured": provider_configured(),
+                                            "vision_configured": vision_configured(),
                                             "agent_running": agent_running(),
                                             "health": "/health",
                                             "tools": sorted(TOOLS.keys())})
             if path == "/health":
                 return self.send_json(200, {"ok": True, "agent": "MY AUTONOMOUS AI AGENT",
                                             "provider_configured": provider_configured(),
+                                            "vision_configured": vision_configured(),
                                             "agent_running": agent_running()})
             if path in ("/auth/facebook/start", "/auth/facebook/callback"):
                 return self.facebook_auth(path)
@@ -1784,7 +1866,9 @@ class Handler(BaseHTTPRequestHandler):
                     "agent_running": agent_running(),
                     "provider": row["provider"] if row else None,
                     "model": row["model"] if row else None,
+                    "vision": vision_status(),
                     "provider_configured": provider_configured(),
+                                            "vision_configured": vision_configured(),
                     "tools": TOOL_STATUS,
                     "tasks": q1("SELECT COUNT(*) n FROM tasks")["n"],
                     "memory": q1("SELECT COUNT(*) n FROM memory")["n"],
@@ -1821,6 +1905,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"provider": row["provider"], "model": row["model"],
                                             "base_url": row["base_url"], "configured": provider_configured(),
                                             "cost_per_1k": row["cost_per_1k"]})
+            if path in ("/api/vision/config", "/api/vision/status"):
+                return self.send_json(200, vision_status())
             if path == "/api/usage":
                 row = q1("SELECT COALESCE(SUM(input_tokens),0) i, COALESCE(SUM(output_tokens),0) o,"
                          " COALESCE(SUM(estimated_cost),0) c, COUNT(*) n FROM usage")
@@ -1909,6 +1995,29 @@ class Handler(BaseHTTPRequestHandler):
                 audit("provider_configured", provider + "/" + model)
                 return self.send_json(200, {"ok": True, "provider": provider, "model": model,
                                             "base_url": base_url, "configured": True, "cost_per_1k": cost})
+
+            if path == "/api/vision/config":
+                provider = str(body.get("provider", "")).strip() or "gemini"
+                model = str(body.get("model", "")).strip()
+                api_key = str(body.get("api_key", "")).strip()
+                base_url = str(body.get("base_url", "")).strip() or DEFAULT_BASE.get(provider, "")
+                cost = float(body.get("cost_per_1k") or 0)
+                if provider not in DEFAULT_BASE:
+                    return self.send_json(400, {"error": "مزود رؤية غير مدعوم. المدعوم: openai_compatible, anthropic, gemini"})
+                if not model or not api_key:
+                    return self.send_json(400, {"error": "يلزم model وapi_key لمزود الرؤية."})
+                parsed_base = urllib.parse.urlparse(base_url)
+                if parsed_base.scheme != "https" and parsed_base.hostname not in ("127.0.0.1", "localhost"):
+                    return self.send_json(400, {"error": "رابط مزود الرؤية لازم يكون https."})
+                if not SECRET:
+                    return self.send_json(503, {"error": "AGENT_SECRET غير مضبوط على الخادم؛ ارفض حفظ المفتاح دون تشفير."})
+                write("INSERT INTO vision_provider_config(id,provider,model,base_url,api_key_enc,cost_per_1k,updated)"
+                      " VALUES(1,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider,"
+                      " model=excluded.model, base_url=excluded.base_url, api_key_enc=excluded.api_key_enc,"
+                      " cost_per_1k=excluded.cost_per_1k, updated=excluded.updated",
+                      (provider, model, base_url, encrypt_text(api_key), cost, now()))
+                audit("vision_provider_configured", provider + "/" + model)
+                return self.send_json(200, {"ok": True, **vision_status()})
 
             if path == "/api/facebook/config":
                 app_id = str(body.get("app_id", "")).strip()
@@ -2016,6 +2125,10 @@ class Handler(BaseHTTPRequestHandler):
                 write("DELETE FROM facebook_config WHERE id=1")
                 audit("facebook_disconnected", "")
                 return self.send_json(200, {"ok": True, **fb_status()})
+            if path == "/api/vision/config":
+                write("DELETE FROM vision_provider_config WHERE id=1")
+                audit("vision_provider_disconnected", "")
+                return self.send_json(200, {"ok": True, **vision_status()})
             if path == "/api/provider/config":
                 write("DELETE FROM provider_config WHERE id=1")
                 audit("provider_disconnected", "")
