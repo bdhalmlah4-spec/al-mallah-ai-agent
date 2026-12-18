@@ -2762,21 +2762,31 @@ def _setup_detect_step(service, text):
 
 
 def _setup_reply(service, message, conversation_id=None, analysis=""):
-    """One-step guidance reply; advances only on done/screenshot evidence."""
+    """Linking reply: official LOGIN page + numbered method choice
+    first (Facebook/Google/...), never a developer portal or password
+    hunt. Only a screenshot that already shows a developer portal
+    (after login) continues developer setup, with a card at the
+    secret/approval point."""
     if service == "google":
         return _google_link_reply(message, conversation_id)
-    if service == "facebook":
-        st = fb_status()
-        if st["connected"]:
-            return _facebook_link_reply()
-        detected = _setup_detect_step(service, analysis or message)
-        if detected is not None:
-            return _setup_step_reply(service, detected, conversation_id)
-        current = _facebook_initial_step(conversation_id)
-        if _SETUP_DONE_RE.search(str(message or "")) and \
-                _setup_progress(conversation_id, service) is not None:
-            current = min(current + 1, len(_SETUP_STEPS[service]) - 1)
-        return _setup_step_reply(service, current, conversation_id)
+    if service in _LOGIN_SERVICES:
+        if analysis and re.search(
+                r"حالات الاستخدام|إنشاء تطبيق|انشاء تطبيق|Valid OAuth|"
+                r"App ID|App Secret|إعدادات أساسية|اعدادات اساسية|"
+                r"تطبيق مطور|developer|بوابة مطور", analysis, re.I):
+            try:
+                st = connector_status(service)
+            except Exception:
+                st = {"connected": False, "app_configured": False}
+            if st.get("connected"):
+                return _card_flow_reply(service, message, conversation_id)
+            prefix = _agent_browser_first(service, purpose="developer")
+            if service in _OAUTH_SERVICES and st.get("app_configured"):
+                return prefix + _connect_card(service, conversation_id)
+            if service in _OAUTH_SERVICES or service in _APIKEY_SERVICES:
+                return prefix + _secure_card(service, conversation_id)
+            return prefix + _browser_login_card(service, conversation_id)
+        return _card_flow_reply(service, message, conversation_id)
     detected = _setup_detect_step(service, analysis or message)
     if detected is not None:
         return _setup_step_reply(service, detected, conversation_id)
@@ -2965,6 +2975,148 @@ def _dev_url(service):
         return BROWSER_CONNECTORS[service]["url"]
     return ""
 
+
+# v38 (Abd): social accounts often have no saved password, so linking
+# starts at the platform's OWN official login page — never a developer
+# portal — with a numbered choice card of the sign-in methods actually
+# offered there (Facebook / Google / Apple / email / phone / QR).
+# The user's choice makes the agent click that method in its browser;
+# account picking happens on the official page in the app browser,
+# where his existing device/browser accounts can appear. No password
+# is ever asked for, received, or stored by MADAR. A developer app is
+# only set up AFTER login, and only then does a secret card pop.
+_LOGIN_URLS = {
+    "facebook": "https://www.facebook.com/login/",
+    "instagram": "https://www.instagram.com/accounts/login/",
+    "tiktok": "https://www.tiktok.com/login",
+    "x": "https://x.com/i/flow/login",
+    "youtube": "https://accounts.google.com/",
+    "google_ads": "https://accounts.google.com/",
+    "gmail": "https://accounts.google.com/",
+    "google_drive": "https://accounts.google.com/",
+    "google_calendar": "https://accounts.google.com/",
+    "search_console": "https://accounts.google.com/",
+    "google_maps": "https://accounts.google.com/",
+    "google": "https://accounts.google.com/",
+    "linkedin": "https://www.linkedin.com/login",
+    "whatsapp": "https://web.whatsapp.com/",
+    "telegram": "https://web.telegram.org/",
+    "mostaql": "https://mostaql.com/login",
+    "nafezly": "https://nafezly.com/login",
+    "khamsat": "https://khamsat.com/login",
+}
+_LOGIN_METHOD_LABELS = {
+    "facebook": "الدخول بالفيسبوك",
+    "google": "الدخول بجوجل",
+    "apple": "الدخول بآبل",
+    "facebook_account": "اختيار حساب فيسبوك الموجود عندك",
+    "google_account": "اختيار حساب جوجل الموجود عندك",
+    "email": "الدخول بالإيميل",
+    "phone": "الدخول برقم الجوال",
+    "email_phone": "الدخول بإيميل أو رقم جوال أو اسم مستخدم",
+    "qr": "الدخول برمز QR من الهاتف",
+    "phone_qr": "الدخول برقم الجوال أو رمز QR",
+}
+# Known methods each platform's login page offers; live DOM detection
+# narrows/reorders this to what is actually on the page right now.
+_LOGIN_METHODS = {
+    "facebook": ["facebook_account", "email", "phone"],
+    "instagram": ["facebook", "email", "phone"],
+    "tiktok": ["facebook", "google", "apple", "email_phone", "qr"],
+    "x": ["google", "apple", "email_phone"],
+    "youtube": ["google_account", "email"],
+    "google_ads": ["google_account", "email"],
+    "gmail": ["google_account", "email"],
+    "google_drive": ["google_account", "email"],
+    "google_calendar": ["google_account", "email"],
+    "search_console": ["google_account", "email"],
+    "google_maps": ["google_account", "email"],
+    "google": ["google_account", "email"],
+    "linkedin": ["google", "email", "phone"],
+    "whatsapp": ["phone_qr", "facebook"],
+    "telegram": ["phone", "qr"],
+    "mostaql": ["google", "facebook", "email"],
+    "nafezly": ["google", "facebook", "email"],
+    "khamsat": ["google", "facebook", "email"],
+}
+_LOGIN_SERVICES = tuple(_LOGIN_URLS.keys())
+_METHOD_PATTERNS = [
+    ("facebook", r"facebook|فيسبوك"),
+    ("google", r"google|جوجل|gmail"),
+    ("apple", r"apple|آبل|ابل"),
+    ("qr", r"\bqr\b|رمز الاستجابة"),
+    ("phone", r"phone|mobile|رقم (الجوال|الهاتف|الموبايل)"),
+    ("email", r"e-?mail|بريد|إيميل|ايميل|username|اسم المستخدم"),
+]
+
+def _login_url(service):
+    return _LOGIN_URLS.get(service, "")
+
+def _detect_login_methods(page, service):
+    """Methods actually offered on the live login page, from clickable
+    elements and inputs only (footer links never count)."""
+    try:
+        items = page.evaluate(
+            "() => { const out=[];"
+            " document.querySelectorAll('a,button,[role=button],input').forEach(el=>{"
+            "  const t=(el.innerText||el.value||el.placeholder||"
+            "           el.getAttribute('aria-label')||'').trim();"
+            "  const h=el.href||'';"
+            "  if(t||h) out.push((t+' '+h).slice(0,200)); });"
+            " return out.slice(0,120); }") or []
+    except Exception:
+        return []
+    found = []
+    for item in items:
+        low = str(item).lower()
+        for method, pat in _METHOD_PATTERNS:
+            if method in found:
+                continue
+            if not re.search(pat, low, re.I):
+                continue
+            # Provider buttons say continue/login/sign in with X, or
+            # link to that provider's OAuth; a bare footer mention
+            # of the provider name does not count.
+            if method in ("facebook", "google", "apple"):
+                if not re.search(
+                        r"continue|log ?in|sign ?in|with|oauth|"
+                        r"المتابعة|تسجيل الدخول|الدخول|بواسطة|عبر|"
+                        r"facebook\.com|accounts\.google|appleid\.apple",
+                        low, re.I):
+                    continue
+            found.append(method)
+    known = _LOGIN_METHODS.get(service, [])
+    # Map detected generic methods onto the service's known variants,
+    # keeping the platform's own order; detected extras come after.
+    ordered = []
+    for m in known:
+        base = m.replace("_account", "").replace("email_phone", "email") \
+                .replace("phone_qr", "phone")
+        if base in found or m in found:
+            ordered.append(m)
+    for m in found:
+        if m not in ordered and not any(
+                o.replace("_account", "") == m for o in ordered):
+            ordered.append(m)
+    return ordered
+
+def _login_choice_card(service, conversation_id=None, methods=None):
+    name = _CARD_SERVICES.get(service, service)
+    methods = [m for m in (methods or _LOGIN_METHODS.get(service, []))
+               if m in _LOGIN_METHOD_LABELS] or ["email"]
+    create_card(
+        "choice", service, "اختار طريقة دخول %s" % name,
+        "فتحت صفحة دخول %s الرسمية بنفسي. اختار برقمها الطريقة اللي "
+        "تناسبك — لو حسابك موجود على جهازك أو متصفحك اختار فيسبوك أو "
+        "جوجل ومش هتحتاج تحفظ باسورد ولا تدور عليه. أنا هنقر على "
+        "اختيارك بنفسي وأكمل." % name,
+        options=[{"value": m, "label": _LOGIN_METHOD_LABELS[m]}
+                 for m in methods],
+        context={"step": "login_method", "login_url": _login_url(service)},
+        conversation_id=conversation_id)
+    return ("دي بطاقة ربط %s: اختار طريقة الدخول من البطاقة المرقمة "
+            "وأنا أنقر عليها بنفسي وأكمل." % name)
+
 def _connect_card(service, conversation_id=None, public_base=""):
     name = _CARD_SERVICES.get(service, service)
     create_card(
@@ -2985,8 +3137,9 @@ def _secure_card(service, conversation_id=None, public_base=""):
         if service == "google_ads":
             fields += [_field("developer_token", "Developer Token", "password"),
                        _field("customer_id", "رقم حساب الإعلانات", "text", False)]
-        body = ("أنا فحصت وقودت الربط بنفسي: دوس زر البطاقة يفتح %s الرسمي "
-                "في متصفحي العائم، سجّل دخولك ووافق هناك بنفسك، وحط معرف "
+        body = ("دخلنا حسابك الأول، ودلوقتي أنا أكمل تجهيز الربط بنفسي. "
+                "المنصة دي محتاجة تطبيق مطور للربط الرسمي: دوس زر البطاقة "
+                "يفتح %s الرسمي في متصفح التطبيق، وأنا أمشي معاك، وحط معرف "
                 "التطبيق وسره هنا في البطاقة بس. أول ما تدوس حفظ هخزنهم "
                 "مشفرين وأطلع لك بطاقة الربط الرسمي على طول." % name)
         action_url, action_label = _dev_url(service), "افتح %s في متصفح الوكيل" % name
@@ -3069,7 +3222,7 @@ def _google_card_reply(message="", conversation_id=None, public_base=""):
     return "\n".join(lines)
 
 _SERVICE_BROWSER_URL = {
-    "google": "https://console.cloud.google.com/apis/credentials",
+    "google": "https://accounts.google.com/",
     "facebook": "https://developers.facebook.com/apps/",
     "whatsapp": "https://developers.facebook.com/apps/",
     "telegram": "https://t.me/BotFather",
@@ -3085,30 +3238,49 @@ def _service_browser_url(service):
         return _SERVICE_BROWSER_URL[service]
     return _dev_url(service)
 
-def _agent_browser_first(service):
-    """Browser-first linking (Abd's design): the agent opens its locked
-    floating browser, enters the platform and walks the linking steps
-    itself in front of the user; only at a secret/code/approval field
-    does it pop the secure card. Returns the honest prefix text.
-    Emits browser_start/update/done BEFORE any card is created."""
+def _agent_browser_first(service, purpose="login", url_override=""):
+    """Browser-first linking (Abd's design): the agent opens its
+    browser inside the conversation, enters the platform's official
+    LOGIN page itself (never a developer portal first) and walks the
+    steps in front of the user; only at a secret/code/approval field
+    does it pop a card. purpose="developer" is used only AFTER login
+    when the platform needs a developer app. Emits
+    browser_start/update/done BEFORE any card is created, and records
+    the login methods actually detected on the page."""
     name = _CARD_SERVICES.get(service, service)
-    url = _service_browser_url(service)
+    if url_override:
+        url = url_override
+    elif purpose == "login" and _login_url(service):
+        url = _login_url(service)
+    else:
+        url = _service_browser_url(service)
+    _ctx.login_methods = []
+    _ctx.login_detected = False
     if not url:
         return ""
+    login = purpose == "login"
     _emit_browser("browser_start", title="ربط %s" % name, url=url,
                   open_url=url,
-                  status="بيفتح %s ويمشي في خطوات الربط بنفسه…" % name)
+                  status=("بيفتح صفحة دخول %s الرسمية بنفسه…" % name
+                          if login else
+                          "بيفتح %s ويمشي في خطوات الربط بنفسه…" % name))
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
+        _ctx.login_methods = list(_LOGIN_METHODS.get(service, []))
         _emit_browser("browser_done", title="ربط %s" % name, url=url,
                       open_url=url,
-                      status="وقفت عند خانة الدخول/السر — محتاج تدخلك في البطاقة")
-        return ("فتحت متصفحي على %s ومشيت لحد خانة الدخول/السر، "
-                "وطلعت لك البطاقة الآمنة في لحظتها. دوس زرها يفتح الصفحة "
-                "الرسمية في متصفحي العائم، سجّل دخولك ووافق هناك بنفسك، "
-                "وحط البيانات في البطاقة بس، وأنا أكمل بنفسي لحد النتيجة "
-                "وأبعت لك إشعار. " % name)
+                      status=("وصلت لصفحة الدخول — اختار طريقة الدخول من البطاقة"
+                              if login else
+                              "وقفت عند خانة الدخول/السر — محتاج تدخلك في البطاقة"))
+        return (("فتحت متصفحي على صفحة دخول %s الرسمية، وطلعت لك بطاقة "
+                 "اختيار مرقمة بطرق الدخول. اختار فيسبوك أو جوجل لو حسابك "
+                 "موجود عندك، ومش هتحتاج باسورد محفوظ. " % name)
+                if login else
+                ("فتحت متصفحي على %s ومشيت لحد خانة الدخول/السر، "
+                 "وطلعت لك البطاقة الآمنة في لحظتها. دوس زرها يفتح الصفحة "
+                 "الرسمية في متصفح التطبيق، وحط البيانات في البطاقة بس، "
+                 "وأنا أكمل بنفسي لحد النتيجة وأبعت لك إشعار. " % name))
     try:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
@@ -3122,30 +3294,111 @@ def _agent_browser_first(service):
                     body = page.inner_text("body")[:3000]
                 except Exception:
                     pass
+                if login:
+                    detected = _detect_login_methods(page, service)
+                    if detected:
+                        _ctx.login_methods = detected
+                        _ctx.login_detected = True
+                    else:
+                        _ctx.login_methods = list(
+                            _LOGIN_METHODS.get(service, []))
                 shot = _page_screenshot(page)
                 _emit_browser("browser_update", title=title, url=page.url,
                               open_url=url, screenshot=shot,
-                              status="دخل %s وبيكمل خطوات الربط بنفسه…" % name,
+                              status=("دخل صفحة دخول %s وبيشوف طرق الدخول المتاحة…"
+                                      % name if login else
+                                      "دخل %s وبيكمل خطوات الربط بنفسه…" % name),
                               summary=re.sub(r"\s+", " ", body).strip()[:500])
                 _emit_browser("browser_done", title=title, url=page.url,
                               open_url=url, screenshot=shot,
-                              status="وصلت لخانة الدخول/السر — محتاج تدخلك في البطاقة",
+                              status=("وصلت لصفحة الدخول — اختار طريقة الدخول من البطاقة"
+                                      if login else
+                                      "وصلت لخانة الدخول/السر — محتاج تدخلك في البطاقة"),
                               summary=re.sub(r"\s+", " ", body).strip()[:500])
-                return ("فتحت متصفحي ودخلت %s ومشيت بنفسي قدامك لحد خانة "
-                        "الدخول/السر، وطلعت لك البطاقة الآمنة في لحظتها. "
-                        "املأها وأنا أكمل بنفسي لحد النتيجة وأبعت لك إشعار. " % name)
+                return (("فتحت متصفحي ودخلت صفحة دخول %s الرسمية بنفسي "
+                         "قدامك، وطلعت لك بطاقة اختيار مرقمة بطرق الدخول "
+                         "المتاحة. اختار فيسبوك أو جوجل لو حسابك موجود "
+                         "عندك، ومش هتحتاج باسورد محفوظ. " % name)
+                        if login else
+                        ("فتحت متصفحي ودخلت %s ومشيت بنفسي قدامك لحد خانة "
+                         "الدخول/السر، وطلعت لك البطاقة الآمنة في لحظتها. "
+                         "املأها وأنا أكمل بنفسي لحد النتيجة وأبعت لك إشعار. "
+                         % name))
             finally:
                 browser.close()
     except Exception as e:
         record_error("تعذّر فتح متصفح الربط", str(e)[:300],
-                     "طُلعت البطاقة بزر الصفحة الرسمية في المتصفح العائم.")
+                     "طُلعت بطاقة اختيار الدخول بزر الصفحة الرسمية.")
+        _ctx.login_methods = list(_LOGIN_METHODS.get(service, []))
         _emit_browser("browser_done", title="ربط %s" % name, url=url,
                       open_url=url,
-                      status="وقفت عند تحميل الصفحة — محتاج تدخلك في البطاقة")
-        return ("حاولت أفتح متصفحي على %s ووقفت عند تحميل الصفحة، "
-                "فطلعت لك البطاقة الآمنة على طول. دوس زرها يفتح الصفحة "
-                "الرسمية في متصفحي العائم، وحط البيانات في البطاقة بس، "
-                "وأنا أكمل بنفسي لحد النتيجة وأبعت لك إشعار. " % name)
+                      status=("وقفت عند تحميل صفحة الدخول — اختار طريقة الدخول من البطاقة"
+                              if login else
+                              "وقفت عند تحميل الصفحة — محتاج تدخلك في البطاقة"))
+        return (("حاولت أفتح متصفحي على صفحة دخول %s ووقفت عند تحميل "
+                 "الصفحة، فطلعت لك بطاقة اختيار مرقمة بطرق الدخول على "
+                 "طول. اختار فيسبوك أو جوجل لو حسابك موجود عندك. " % name)
+                if login else
+                ("حاولت أفتح متصفحي على %s ووقفت عند تحميل الصفحة، "
+                 "فطلعت لك البطاقة الآمنة على طول. دوس زرها يفتح الصفحة "
+                 "الرسمية في متصفح التطبيق، وحط البيانات في البطاقة بس، "
+                 "وأنا أكمل بنفسي لحد النتيجة وأبعت لك إشعار. " % name))
+
+def _agent_click_login_method(service, method, login_url=""):
+    """The user's numbered choice drives the agent: it reopens the
+    official login page in its browser and clicks the chosen method
+    itself. Returns (prefix, resulting_official_url). Account picking
+    then happens on the official page in the app browser, where the
+    user's existing device/browser accounts can appear — the server
+    browser has none of his sessions and never asks for a password."""
+    name = _CARD_SERVICES.get(service, service)
+    label = _LOGIN_METHOD_LABELS.get(method, method)
+    url = login_url or _login_url(service)
+    _emit_browser("browser_start", title="دخول %s" % name, url=url,
+                  open_url=url,
+                  status="بيفتح صفحة دخول %s وبينقر على اختيارك: %s…"
+                         % (name, label))
+    clicked, result_url = False, url
+    try:
+        from playwright.sync_api import sync_playwright
+        pat = dict(_METHOD_PATTERNS).get(
+            method.replace("_account", "").replace("email_phone", "email")
+                  .replace("phone_qr", "phone"), "")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+            try:
+                page = browser.new_page(viewport={"width": 720, "height": 900})
+                page.goto(url, timeout=12000, wait_until="domcontentloaded")
+                _validate_public_url(page.url)
+                if pat:
+                    loc = page.locator(
+                        "a, button, [role=button]").filter(
+                        has_text=re.compile(pat, re.I))
+                    if loc.count() > 0:
+                        loc.first.click(timeout=5000)
+                        page.wait_for_timeout(2500)
+                        clicked = True
+                result_url = page.url or url
+                _validate_public_url(result_url)
+                shot = _page_screenshot(page)
+                _emit_browser("browser_done", title=page.title() or name,
+                              url=result_url, open_url=result_url,
+                              screenshot=shot,
+                              status="وصلت لاختيار الحساب/تسجيل الدخول — "
+                                     "اختار حسابك الموجود عندك في البطاقة")
+            finally:
+                browser.close()
+    except Exception as e:
+        record_error("تعذّر النقر على طريقة الدخول", str(e)[:300],
+                     "طُلعت بطاقة فتح صفحة الدخول الرسمية في متصفح التطبيق.")
+        _emit_browser("browser_done", title="دخول %s" % name, url=url,
+                      open_url=url,
+                      status="وقفت عند اختيار الحساب/تسجيل الدخول — "
+                             "اختار حسابك الموجود عندك في البطاقة")
+    if clicked:
+        return ("نقرت بنفسي على «%s» في صفحة دخول %s. " % (label, name),
+                result_url)
+    return ("اخترت «%s». " % label, result_url)
 
 def _card_flow_reply(service, message="", conversation_id=None, public_base=""):
     """Agent-led card flow for every connector/service."""
@@ -3177,26 +3430,24 @@ def _card_flow_reply(service, message="", conversation_id=None, public_base=""):
         # No site known yet: the card collects its URL, then the agent
         # browser opens it (submit_card continuation).
         return _secure_card(service, conversation_id, public_base)
-    if service in _BROWSER_SERVICES:
-        return _agent_browser_first(service) + \
-            _browser_login_card(service, conversation_id, public_base)
-    if service in _OAUTH_SERVICES:
-        st = connector_status(service, public_base)
+    if service in _LOGIN_SERVICES:
+        # Login first, always: official login page + numbered method
+        # choice (Facebook/Google/...). Developer setup, if the
+        # platform needs it, happens only after login (submit_card).
+        try:
+            st = connector_status(service, public_base)
+        except Exception:
+            st = {"connected": False}
         if st.get("connected"):
             return "فحصت: %s مربوط فعلًا%s. قولّي عايز تعمل إيه وأنا أنفذ، وأي نشر أو إرسال يقف عند بطاقة موافقة." % (
                 _CARD_SERVICES.get(service, service),
                 (" بحساب/صفحة «%s»" % st["account_name"]) if st.get("account_name") else "")
-        if st.get("app_configured"):
-            return _agent_browser_first(service) + \
-                _connect_card(service, conversation_id, public_base)
-        return _agent_browser_first(service) + \
-            _secure_card(service, conversation_id, public_base)
+        prefix = _agent_browser_first(service, purpose="login")
+        return prefix + _login_choice_card(
+            service, conversation_id,
+            methods=getattr(_ctx, "login_methods", None))
     if service in _APIKEY_SERVICES or service in ("provider", "vision"):
-        if service in BROWSER_CONNECTORS:
-            st = connector_status(service, public_base)
-            if st.get("connected"):
-                return "فحصت: %s مربوط فعلًا. قولّي عايز تعمل إيه." % _CARD_SERVICES[service]
-        return _agent_browser_first(service) + \
+        return _agent_browser_first(service, purpose="developer") + \
             _secure_card(service, conversation_id, public_base)
     return _agent_browser_first(service) + \
         _secure_card(service, conversation_id, public_base)
@@ -3418,6 +3669,7 @@ def submit_card(card_id, body, public_base=""):
     except Exception:
         context = {}
     _ctx.cards = []
+    _ctx.browser_last = None
     _ctx.conversation_id = conv
     values = body.get("values") or {}
     if not isinstance(values, dict):
@@ -3431,7 +3683,7 @@ def submit_card(card_id, body, public_base=""):
             name = _CARD_SERVICES.get(service, service)
             if service in _OAUTH_SERVICES:
                 reply = "حفظت بيانات %s مشفرة. " % name + \
-                    _agent_browser_first(service) + \
+                    _agent_browser_first(service, purpose="developer") + \
                     _connect_card(service, conv, public_base)
             elif service in _APIKEY_SERVICES:
                 st = connector_status(service, public_base)
@@ -3441,13 +3693,13 @@ def submit_card(card_id, body, public_base=""):
             elif service == "custom_site":
                 _url = str(values.get("site_url") or "").strip()
                 create_card("connect", "custom_site", "افتح موقعك",
-                            "دوس الزر يفتح موقعك في متصفحي العائم، سجّل دخولك "
+                            "دوس الزر يفتح موقعك في متصفح التطبيق، سجّل دخولك "
                             "ووافق هناك بنفسك، وارجع دوس تحقق وأنا أكمل.",
                             action_url=_url,
                             action_label="افتح الموقع في متصفح الوكيل",
                             context={"step": "browser_login"},
                             conversation_id=conv)
-                reply = "حفظت رابط الموقع وجهزت لك بطاقة فتحه في متصفحي العائم."
+                reply = "حفظت رابط الموقع وجهزت لك بطاقة فتحه في متصفح التطبيق."
             elif service == "search":
                 reply = "حفظت مفتاح البحث مشفرًا؛ البحث بقى يقرأه من خادمك على طول."
             elif service in ("provider", "vision"):
@@ -3456,12 +3708,49 @@ def submit_card(card_id, body, public_base=""):
                 reply = ("استلمت القيم من البطاقة الآمنة وما خزنتهاش ولا ظهرت في الشات. "
                          "تسجيل الدخول والكود بيتموا في الصفحة الرسمية بس.")
             return 200, {"ok": True, "reply": reply,
+                         "browser": getattr(_ctx, "browser_last", None),
                          "cards": list(getattr(_ctx, "cards", []))}
         if kind == "connect":
             write("UPDATE cards SET status='completed',updated=? WHERE id=?",
                   (now(), int(card_id)))
             audit("card_submitted", "card=%d kind=%s service=%s" % (int(card_id), kind, service))
             name = _CARD_SERVICES.get(service, service)
+            if context.get("step") == "login_account":
+                # Login done on the official page. Only NOW, if the
+                # platform needs a developer app, does the agent walk
+                # that setup itself and pop a secret card.
+                if service in _OAUTH_SERVICES:
+                    st = connector_status(service, public_base)
+                    if st.get("connected"):
+                        reply = "فحصت بنفسي: %s مربوط فعلًا%s. قولّي عايز تعمل إيه وأنا أنفذ." % (
+                            name, (" بحساب/صفحة «%s»" % st["account_name"]) if st.get("account_name") else "")
+                        return 200, {"ok": True, "reply": reply, "cards": []}
+                    if st.get("app_configured"):
+                        reply = ("تمام، دخلنا حسابك. أنا أكمل الربط الرسمي بنفسي. ") + \
+                            _agent_browser_first(service, purpose="developer") + \
+                            _connect_card(service, conv, public_base)
+                    else:
+                        reply = ("تمام، دخلنا حسابك الأول من غير ما تحتاج "
+                                 "باسورد محفوظ. دلوقتي أنا أكمل تجهيز الربط "
+                                 "الرسمي بنفسي، والبطاقة الجاية للسر بس. ") + \
+                            _agent_browser_first(service, purpose="developer") + \
+                            _secure_card(service, conv, public_base)
+                    return 200, {"ok": True, "reply": reply,
+                                 "browser": getattr(_ctx, "browser_last", None),
+                                 "cards": list(getattr(_ctx, "cards", []))}
+                if service in _APIKEY_SERVICES:
+                    reply = ("تمام، دخلنا حسابك الأول. دلوقتي أنا أكمل "
+                             "تجهيز الربط الرسمي بنفسي، والبطاقة الجاية "
+                             "للمفتاح/التوكن بس. ") + \
+                        _agent_browser_first(service, purpose="developer") + \
+                        _secure_card(service, conv, public_base)
+                    return 200, {"ok": True, "reply": reply,
+                                 "browser": getattr(_ctx, "browser_last", None),
+                                 "cards": list(getattr(_ctx, "cards", []))}
+                reply = ("تمام، دخلنا حسابك. أنا أكمل من هنا: أبحث وأقرأ "
+                         "وأجهز، وأي إرسال أو نشر هيقف عند بطاقة موافقة "
+                         "بالنص والسعر بالضبط.")
+                return 200, {"ok": True, "reply": reply, "cards": []}
             if service in _OAUTH_SERVICES:
                 st = connector_status(service, public_base)
                 if st.get("connected"):
@@ -3471,6 +3760,7 @@ def submit_card(card_id, body, public_base=""):
                 reply = ("فحصت: %s لسه مش مربوط. " % name) + \
                     _connect_card(service, conv, public_base)
                 return 200, {"ok": True, "reply": reply,
+                             "browser": getattr(_ctx, "browser_last", None),
                              "cards": list(getattr(_ctx, "cards", []))}
             reply = ("تمام. أنا أكمل من هنا: أبحث وأقرأ وأجهز، وأي إرسال أو نشر "
                      "هيقف عند بطاقة موافقة بالنص والسعر بالضبط.")
@@ -3489,6 +3779,28 @@ def submit_card(card_id, body, public_base=""):
                   (now(), int(card_id)))
             audit("card_submitted", "card=%d kind=choice service=%s choice=%s"
                   % (int(card_id), service, choice[:60]))
+            if context.get("step") == "login_method":
+                name = _CARD_SERVICES.get(service, service)
+                prefix, result_url = _agent_click_login_method(
+                    service, choice, context.get("login_url", ""))
+                label = _LOGIN_METHOD_LABELS.get(choice, choice)
+                create_card(
+                    "connect", service, "اختر حساب %s" % name,
+                    "اخترت «%s». دوس الزر يفتح الصفحة الرسمية في متصفح "
+                    "التطبيق، واختار الحساب الموجود عندك على الجهاز أو "
+                    "المتصفح لو ظهر، أو أكمل الدخول هناك بنفسك. الباسورد "
+                    "والكود ما بيوصلوا ليا ولا بيتحفظوا عندي. بعد ما "
+                    "تخلص ارجع ودوس «تحقق من الربط وأكمل» وأنا أكمل "
+                    "بنفسي." % label,
+                    action_url=result_url,
+                    action_label="افتح اختيار الحساب",
+                    context={"step": "login_account", "method": choice},
+                    conversation_id=conv)
+                reply = prefix + ("طلعت لك بطاقة اختيار الحساب؛ اختار "
+                                  "حسابك الموجود عندك وأنا أكمل بعدها بنفسي.")
+                return 200, {"ok": True, "reply": reply,
+                             "browser": getattr(_ctx, "browser_last", None),
+                             "cards": list(getattr(_ctx, "cards", []))}
             if context.get("step") == "provider_action":
                 if choice == "change":
                     reply = _secure_card("provider", conv, public_base)
@@ -3499,6 +3811,7 @@ def submit_card(card_id, body, public_base=""):
             if context.get("step") in ("choose_google_service", "choose_service"):
                 reply = _card_flow_reply(choice, "", conv, public_base)
                 return 200, {"ok": True, "reply": reply,
+                             "browser": getattr(_ctx, "browser_last", None),
                              "cards": list(getattr(_ctx, "cards", []))}
             if context.get("step") == "facebook_page":
                 pages = json.loads(decrypt_text(fb_row()["pages_enc"]))
@@ -5544,7 +5857,7 @@ PERSONA = (
     "لا تخترع معلومات أو أرقامًا أو أسعارًا أو نتائج أو روابط؛ لو مش ثابت قول مش ثابت وابحث.\n"
     "الصحة والمال والقانون: معلومات عامة فقط، لا تشخيص ولا وصفة ولا ضمان ربح ولا استشارة ملزمة؛ "
     "عند أعراض خطيرة وجّه للطوارئ/مختص فورًا، وعند قرار مالي/قانوني مهم وجّه لمختص واذكر المخاطر.\n"
-    "إرشاد الربط: خطوة واحدة مرقمة بالموضع في كل رد، القيم في صناديق نسخ، واطلب لقطة بعد الخطوة. "
+    "إرشاد الربط: افتح صفحة دخول المنصة الرسمية بنفسك واعرض بطاقة اختيار مرقمة لطرق الدخول المتاحة فعلًا (فيسبوك/جوجل/آبل/إيميل/رقم جوال)، وانقر اختيار المستخدم بنفسك ليختار حسابه الموجود على جهازه؛ لا بوابة مطورين ولا باسورد محفوظ في البداية، وتطبيق المطور بعد الدخول فقط وبطاقة عند السر/الموافقة. "
     "حلّل اللقطة من الظاهر فعلًا ولا تخترع أزرارًا. ممنوع طلب كلمة سر أو كود أو توكن أو مفتاح في المحادثة؛ "
     "الأسرار تدخل في الإعدادات الآمنة فقط.\n"
     "التعلم: كل تصحيح من المستخدم درس دائم تطبقه فورًا، وكل نجاح/فشل تسجل سببه وتحسينه؛ "
@@ -6023,7 +6336,7 @@ GENERAL_KNOWLEDGE = [
     "لا اختراع أبدًا: لا أرقام ولا أسعار ولا نتائج ولا روابط ولا خبرة غير موثقة.",
     "موافقة صريحة قبل النشر أو الإرسال أو الدفع أو الشراء أو الحذف المهم أو الاتفاق.",
     "لا طلب كلمة سر أو كود تحقق أو توكن أو مفتاح في المحادثة؛ الأسرار في الإعدادات الآمنة فقط.",
-    "إرشاد الربط والإعداد خطوة واحدة مرقمة بالموضع، وقيم في صناديق نسخ، ولقطة بعد كل خطوة.",
+    "إرشاد الربط: صفحة دخول رسمية وبطاقة اختيار مرقمة لطرق الدخول (فيسبوك/جوجل/آبل/إيميل/جوال)، والمطور بعد الدخول فقط.",
     "كل تصحيح من المستخدم درس دائم يُحفظ ويُطبق فورًا، دون تغيير قواعد الأمان أو الصلاحيات.",
     "الصحة والمال والقانون معلومات عامة فقط مع تنبيه للمختص عند الخطر أو القرار المهم.",
     "لا افتراض اسم المستخدم أو مهنته أو نشاطه؛ الخصوصية محفوظة والبيانات لا تُسرّب.",
