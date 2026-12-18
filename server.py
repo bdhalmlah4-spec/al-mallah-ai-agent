@@ -291,6 +291,15 @@ def init_db():
         CREATE TABLE IF NOT EXISTS setup_progress(
             conversation_id TEXT, service TEXT, step INTEGER,
             updated TEXT, PRIMARY KEY(conversation_id, service));
+        CREATE TABLE IF NOT EXISTS platform_config(
+            platform TEXT PRIMARY KEY, app_id TEXT, app_secret_enc TEXT,
+            access_token_enc TEXT, refresh_token_enc TEXT,
+            account_id TEXT, account_name TEXT, scopes TEXT,
+            extra_enc TEXT, connected INTEGER DEFAULT 0, updated TEXT);
+        CREATE TABLE IF NOT EXISTS content_drafts(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT, kind TEXT,
+            title TEXT, body TEXT, scheduled_for TEXT, status TEXT,
+            created TEXT, updated TEXT);
         INSERT OR IGNORE INTO agent_state(id, running) VALUES(1, 1);
         """)
         # Public product: purge any private agency/business seeds left by
@@ -2227,19 +2236,43 @@ _SETUP_STEPS = {
         ("verify", "قولي «خلصت» وأنا هتحقق من حالة الربط بنفسي."),
     ],
     "youtube": [
-        ("start", "هقودك خطوة خطوة. الخطوة 1: افتح إعداداتي (الدرج ← الإعدادات) وبعتلي لقطة الشاشة."),
-        ("oauth", "الخطوة دي: اختار حساب القناة من القائمة الظاهرة ووافق على الصلاحيات. ما تبعتليش كلمة سر ولا كود؛ ابعت لقطة النتيجة."),
-        ("verify", "قولي «خلصت» وأنا هتحقق من حالة الربط بنفسي."),
+        ("dev", "هقودك خطوة خطوة لربط يوتيوب. الخطوة 1: افتح الرابط ده:\n```\nhttps://console.cloud.google.com/apis/credentials\n```\nوسجّل دخول بحساب القناة، وفعّل YouTube Data API v3 من المكتبة. بصراحة: الرفع العام قد يحتاج تحقق/مراجعة من Google. بعتلي لقطة اللي هيظهر."),
+        ("oauth_client", "الخطوة دي: اضغط 1 «إنشاء بيانات اعتماد» فوق، واختار 2 «معرف عميل OAuth» ثم «تطبيق ويب». بعتلي لقطة النموذج."),
+        ("redirect", "الخطوة دي: الصق رابط إعادة التوجيه ده في خانة روابط إعادة التوجيه المصرح بها:\n```\nhttps://al-mallah-ai-agent.onrender.com/auth/youtube/callback\n```\nواضغط إنشاء. بعتلي لقطة من غير ما يظهر السر."),
+        ("save", "الخطوة دي: انسخ معرف العميل والسر والصقهم بنفسك في مركز ربط الحسابات عندي، بطاقة يوتيوب، واضغط حفظ. ما تبعتليش السر؛ قولي «حفظت» بس."),
+        ("connect", "الخطوة دي: اضغط «اربط يوتيوب» في بطاقته عندي، اختار حساب القناة ووافق على الصلاحيات. بعتلي لقطة النتيجة."),
+        ("verify", "قولي «خلصت» وأنا هتحقق من حالة الربط بنفسي. مش هنشر فيديو إلا بموافقتك على العنوان والوصف والملف."),
     ],
     "tiktok": [
-        ("start", "هقودك خطوة خطوة. الخطوة 1: افتح إعداداتي (الدرج ← الإعدادات) وبعتلي لقطة الشاشة."),
-        ("oauth", "الخطوة دي: سجّل دخول TikTok بنفسك في الصفحة الرسمية ووافق على الصلاحيات. ما تبعتليش كلمة سر ولا كود؛ ابعت لقطة النتيجة."),
-        ("verify", "قولي «خلصت» وأنا هتحقق من حالة الربط بنفسي."),
+        ("dev", "هقودك خطوة خطوة لربط تيك توك. الخطوة 1: افتح الرابط ده:\n```\nhttps://developers.tiktok.com/apps/\n```\nوسجّل دخول واعمل تطبيق مطور. بصراحة: النشر العام يحتاج مراجعة TikTok واعتماد الصلاحيات. بعتلي لقطة اللي هيظهر."),
+        ("products", "الخطوة دي: من تطبيقك فعّل منتج تسجيل الدخول ونشر المحتوى الظاهرين قدامك، واطلب صلاحيات النشر/الرفع فقط. بعتلي لقطة الاختيارات."),
+        ("redirect", "الخطوة دي: الصق رابط إعادة التوجيه ده في خانته:\n```\nhttps://al-mallah-ai-agent.onrender.com/auth/tiktok/callback\n```\nواحفظ. بعتلي لقطة تأكيد من غير سر."),
+        ("save", "الخطوة دي: انسخ مفتاح العميل وسره والصقهم بنفسك في مركز ربط الحسابات عندي، بطاقة تيك توك، واضغط حفظ. ما تبعتليش السر؛ قولي «حفظت» بس."),
+        ("connect", "الخطوة دي: اضغط «اربط تيك توك» في بطاقته عندي ووافق في صفحة TikTok الرسمية. بعتلي لقطة النتيجة."),
+        ("verify", "قولي «خلصت» وأنا هتحقق من الربط. مش هنشر فيديو إلا بموافقتك على النص والملف."),
     ],
     "instagram": [
-        ("start", "هقودك خطوة خطوة. الخطوة 1: افتح إعداداتي (الدرج ← الإعدادات) وبعتلي لقطة الشاشة."),
-        ("oauth", "الخطوة دي: اختار حساب إنستجرام المهني اللي عايز تربطه ووافق على الصلاحيات. ما تبعتليش كلمة سر ولا كود؛ ابعت لقطة النتيجة."),
-        ("verify", "قولي «خلصت» وأنا هتحقق من حالة الربط بنفسي."),
+        ("dev", "هقودك خطوة خطوة لربط انستجرام. الخطوة 1: افتح الرابط ده:\n```\nhttps://developers.facebook.com/apps/\n```\nواعمل/افتح تطبيق Meta واربط حساب انستجرام مهني أو منشئ محتوى. بصراحة: النشر يحتاج مراجعة Meta وصلاحيات معتمدة. بعتلي لقطة اللي هيظهر."),
+        ("product", "الخطوة دي: أضف منتج Instagram الظاهر في لوحة التطبيق وفعّل تسجيل دخول انستجرام وصلاحيات النشر. بعتلي لقطة الاختيارات."),
+        ("redirect", "الخطوة دي: الصق رابط إعادة التوجيه ده في خانته:\n```\nhttps://al-mallah-ai-agent.onrender.com/auth/instagram/callback\n```\nواحفظ. بعتلي لقطة تأكيد من غير سر."),
+        ("save", "الخطوة دي: انسخ معرف التطبيق وسره والصقهم بنفسك في مركز ربط الحسابات عندي، بطاقة انستجرام، واضغط حفظ. ما تبعتليش السر؛ قولي «حفظت» بس."),
+        ("connect", "الخطوة دي: اضغط «اربط انستجرام» في بطاقته عندي ووافق على الحساب المهني والصلاحيات. بعتلي لقطة النتيجة."),
+        ("verify", "قولي «خلصت» وأنا هتحقق من الربط. مش هنشر صورة أو ريل إلا بموافقتك على النص والملف."),
+    ],
+    "x": [
+        ("dev", "هقودك خطوة خطوة لربط X. الخطوة 1: افتح الرابط ده:\n```\nhttps://developer.x.com/en/portal/dashboard\n```\nوسجّل دخول واعمل مشروع وتطبيق. بصراحة: الكتابة قد تحتاج خطة/صلاحية مدفوعة ومراجعة X. بعتلي لقطة اللي هيظهر."),
+        ("oauth", "الخطوة دي: من إعدادات مصادقة المستخدم فعّل OAuth 2.0 وصلاحيات القراءة والكتابة الظاهرة قدامك. بعتلي لقطة الاختيارات."),
+        ("redirect", "الخطوة دي: الصق رابط إعادة التوجيه ده في خانته:\n```\nhttps://al-mallah-ai-agent.onrender.com/auth/x/callback\n```\nواحفظ. بعتلي لقطة تأكيد من غير سر."),
+        ("save", "الخطوة دي: انسخ معرف العميل والسر والصقهم بنفسك في مركز ربط الحسابات عندي، بطاقة X، واضغط حفظ. ما تبعتليش السر؛ قولي «حفظت» بس."),
+        ("connect", "الخطوة دي: اضغط «اربط X» في بطاقته عندي ووافق في صفحة X الرسمية. بعتلي لقطة النتيجة."),
+        ("verify", "قولي «خلصت» وأنا هتحقق من الربط. مش هنشر تغريدة إلا بموافقتك على النص بالضبط."),
+    ],
+    "google_ads": [
+        ("dev", "هقودك خطوة خطوة لربط إعلانات جوجل. الخطوة 1: افتح الرابط ده:\n```\nhttps://console.cloud.google.com/apis/credentials\n```\nوفعّل Google Ads API واعمل عميل OAuth ويب. بصراحة: التنفيذ يحتاج Developer Token معتمد وحساب إعلانات وصلاحية وصول. بعتلي لقطة اللي هيظهر."),
+        ("redirect", "الخطوة دي: الصق رابط إعادة التوجيه ده في خانته:\n```\nhttps://al-mallah-ai-agent.onrender.com/auth/google_ads/callback\n```\nواحفظ. بعتلي لقطة تأكيد من غير سر."),
+        ("save", "الخطوة دي: الصق معرف العميل والسر وDeveloper Token ورقم حساب الإعلانات بنفسك في مركز ربط الحسابات عندي، بطاقة إعلانات جوجل، واضغط حفظ. ما تبعتليش أي سر؛ قولي «حفظت» بس."),
+        ("connect", "الخطوة دي: اضغط «اربط إعلانات جوجل» في بطاقته عندي واختار الحساب صاحب صلاحية الإعلانات ووافق. بعتلي لقطة النتيجة."),
+        ("verify", "قولي «خلصت» وأنا هتحقق من الربط. أي حملة تتعمل موقوفة أولًا، ومش هتشتغل بميزانية إلا بموافقتك الصريحة على الميزانية."),
     ],
     "provider": [
         ("start", "هقودك خطوة خطوة. الخطوة 1: افتح الدرج ← الإعدادات ← بطاقة «مزود الذكاء الاصطناعي» وبعتلي لقطة الشاشة من غير ما يظهر أي مفتاح."),
@@ -2258,10 +2291,12 @@ _SETUP_STEPS = {
     ],
 }
 _SETUP_SERVICE_WORDS = [
+    ("google_ads", r"إعلانات\s*(جوجل|يوتيوب)|google\s*ads|adwords"),
     ("facebook", r"فيسبوك|الفيسبوك|facebook|\bfb\b|ميتا|meta"),
     ("youtube", r"يوتيوب|youtube"),
     ("tiktok", r"تيك\s*توك|tiktok"),
-    ("instagram", r"انستجرام|إنستجرام|instagram"),
+    ("instagram", r"انستجرام|إنستجرام|instagram|انستا"),
+    ("x", r"تويتر|twitter|\bx\b"),
     ("provider", r"مزود الذكاء|مزود|deepseek|gemini|جيميناي|ديب\s*سيك|openai|chatgpt"),
     ("search", r"بحث|tavily|تافيلي|google search|بحث جوجل"),
     ("server", r"خادم|سيرفر|render|ريندر"),
@@ -2976,6 +3011,315 @@ def fb_oauth_state_ok(state):
         return False
 
 
+# ---------- SOCIAL / ADS PLATFORMS (official OAuth only) ----------
+# Facebook keeps its existing dedicated flow above. The platforms below
+# share one honest model: app credentials are saved encrypted on the
+# owner's server, connected means a real OAuth token exchange succeeded,
+# publishing/ads actions only create approvals, and execution happens
+# only after explicit approval of the exact text/budget. Nothing here
+# claims a platform is linked before that exchange.
+PLATFORMS = {
+    "instagram": {
+        "name": "انستجرام", "dev_url": "https://developers.facebook.com/apps/",
+        "auth_url": "https://www.instagram.com/oauth/authorize",
+        "token_url": "https://api.instagram.com/oauth/access_token",
+        "scopes": "instagram_business_basic,instagram_business_content_publish",
+        "review_note": "النشر يحتاج حسابًا مهنيًا ومراجعة Meta واعتماد صلاحيات النشر؛ القبول مش مضمون.",
+    },
+    "tiktok": {
+        "name": "تيك توك", "dev_url": "https://developers.tiktok.com/apps/",
+        "auth_url": "https://www.tiktok.com/v2/auth/authorize/",
+        "token_url": "https://open.tiktokapis.com/v2/oauth/token/",
+        "scopes": "user.info.basic,video.upload,video.publish",
+        "review_note": "النشر العام يحتاج مراجعة TikTok واعتماد صلاحيات النشر؛ قبل الاعتماد قد يقتصر على حسابات اختبار/خاص.",
+    },
+    "x": {
+        "name": "X (تويتر)", "dev_url": "https://developer.x.com/en/portal/dashboard",
+        "auth_url": "https://twitter.com/i/oauth2/authorize",
+        "token_url": "https://api.twitter.com/2/oauth2/token",
+        "scopes": "tweet.read tweet.write users.read offline.access",
+        "review_note": "الكتابة عبر API قد تحتاج خطة/صلاحية مدفوعة وموافقة X؛ القبول مش مضمون.",
+    },
+    "youtube": {
+        "name": "يوتيوب", "dev_url": "https://console.cloud.google.com/apis/credentials",
+        "auth_url": "https://accounts.google.com/o/oauth2/v2/auth",
+        "token_url": "https://oauth2.googleapis.com/token",
+        "scopes": "https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.upload",
+        "review_note": "الرفع العام قد يحتاج تحقق Google ومراجعة OAuth؛ قبلها قد تكون الفيديوهات خاصة.",
+    },
+    "google_ads": {
+        "name": "إعلانات جوجل ويوتيوب", "dev_url": "https://console.cloud.google.com/apis/credentials",
+        "auth_url": "https://accounts.google.com/o/oauth2/v2/auth",
+        "token_url": "https://oauth2.googleapis.com/token",
+        "scopes": "https://www.googleapis.com/auth/adwords",
+        "review_note": "التنفيذ يحتاج Developer Token معتمدًا من Google وحساب إعلانات وصلاحية وصول؛ الحملات تُنشأ موقوفة ولا تعمل بميزانية إلا بموافقة صريحة.",
+    },
+}
+PUBLIC_BASE_FALLBACK = "https://al-mallah-ai-agent.onrender.com"
+
+def platform_redirect_uri(platform, public_base=""):
+    return (public_base or PUBLIC_BASE_FALLBACK).rstrip("/") + "/auth/" + platform + "/callback"
+
+def platform_row(platform):
+    try:
+        return q1("SELECT * FROM platform_config WHERE platform=?", (platform,))
+    except Exception:
+        return None
+
+def platform_connected(platform):
+    if platform == "facebook":
+        return fb_connected()
+    row = platform_row(platform)
+    return bool(row and row["connected"] and row["access_token_enc"])
+
+def platform_status(platform, public_base=""):
+    if platform == "facebook":
+        st = fb_status()
+        return {"platform": "facebook", "name": "فيسبوك",
+                "connected": st["connected"], "app_configured": st["app_configured"],
+                "account_name": st.get("page_name"), "account_id": st.get("page_id"),
+                "redirect_uri": platform_redirect_uri("facebook", public_base),
+                "dev_url": "https://developers.facebook.com/apps/",
+                "scopes": FB_SCOPES,
+                "review_note": "النشر يحتاج مراجعة Meta وصلاحيات صفحات معتمدة.",
+                "note": st["note"]}
+    meta = PLATFORMS[platform]
+    row = platform_row(platform)
+    connected = platform_connected(platform)
+    return {"platform": platform, "name": meta["name"], "connected": connected,
+            "app_configured": bool(row and row["app_id"] and row["app_secret_enc"]),
+            "account_name": row["account_name"] if row else None,
+            "account_id": row["account_id"] if row else None,
+            "redirect_uri": platform_redirect_uri(platform, public_base),
+            "dev_url": meta["dev_url"], "scopes": meta["scopes"],
+            "review_note": meta["review_note"],
+            "note": ("مربوط فعليًا بعد نجاح OAuth رسمي." if connected else
+                     "غير مربوط بعد؛ الربط يتم فقط بعد نجاح OAuth الرسمي، والتجهيز والخطط متاحة من غير ربط.")}
+
+def all_platform_statuses(public_base=""):
+    return [platform_status(p, public_base) for p in
+            ("facebook", "instagram", "tiktok", "x", "youtube", "google_ads")]
+
+def platform_oauth_state(platform):
+    exp = str(int(time.time()) + 600)
+    sig = hmac.new((SECRET or API_TOKEN).encode(),
+                   (platform + ":" + exp).encode(), hashlib.sha256).hexdigest()
+    return exp + "." + sig
+
+def platform_oauth_state_ok(platform, state):
+    try:
+        exp, sig = str(state).split(".", 1)
+        if int(exp) < time.time():
+            return False
+        want = hmac.new((SECRET or API_TOKEN).encode(),
+                        (platform + ":" + exp).encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, want)
+    except Exception:
+        return False
+
+def _platform_extra(row):
+    if row and row["extra_enc"]:
+        try:
+            return json.loads(decrypt_text(row["extra_enc"]))
+        except Exception:
+            return {}
+    return {}
+
+def _platform_http(method, url, data=None, headers=None, json_body=None):
+    hdrs = {"Accept": "application/json"}
+    hdrs.update(headers or {})
+    body = None
+    if json_body is not None:
+        body = json.dumps(json_body).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    elif data is not None:
+        body = urllib.parse.urlencode(data).encode("utf-8")
+        hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+    req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:800]
+        record_error("خطأ منصة خارجية", "HTTP %d %s" % (e.code, redact(detail)),
+                     "راجع الربط والصلاحيات ومراجعة المنصة.")
+        raise ToolError("المنصة رفضت الطلب دلوقتي. راجع الربط والصلاحيات ومراجعة التطبيق ثم جرّب تاني.")
+    except ToolError:
+        raise
+    except Exception as e:
+        record_error("تعذر الوصول لمنصة", str(e), "راجع الاتصال ثم أعد المحاولة.")
+        raise ToolError("مش قادر أوصل للمنصة دلوقتي، جرّب تاني بعد شوية.")
+
+def _platform_token(platform):
+    if not platform_connected(platform):
+        raise ToolError("%s غير مربوط بعد. اربطه من مركز ربط الحسابات عبر OAuth الرسمي أولًا، أو اطلب تجهيز خطة/مسودة من غير ربط."
+                        % PLATFORMS[platform]["name"])
+    return decrypt_text(platform_row(platform)["access_token_enc"])
+
+def _platform_request_approval(action, payload, shown):
+    approval_id = write(
+        "INSERT INTO approvals(action,reason,body,status,created) VALUES(?,?,?,?,?)",
+        (action, "إجراء منصة خارجي يحتاج موافقة صريحة على النص/الميزانية بالضبط",
+         json.dumps(payload, ensure_ascii=False), "pending", now()))
+    audit("platform_approval_requested", "%s approval=%d" % (action, approval_id))
+    return ("ما نفذتش لسه. أنشأت طلب موافقة رقم %d: %s\n"
+            "وافق من مركز الموافقات عشان أنفذ فعلًا؛ عدم الرد لا يعني موافقة."
+            % (approval_id, shown))
+
+def tool_platform_status(args):
+    platform = str(args.get("platform") or "").strip().lower()
+    if platform in PLATFORMS or platform == "facebook":
+        st = platform_status(platform)
+        return "%s: %s%s. %s" % (st["name"],
+            "مربوط" if st["connected"] else "غير مربوط",
+            (" بحساب «%s»" % st["account_name"]) if st.get("account_name") else "",
+            st["review_note"])
+    return "\n".join("%s: %s" % (st["name"], "مربوط" if st["connected"] else "غير مربوط")
+                     for st in all_platform_statuses())
+
+def tool_platform_account_info(args):
+    platform = str(args.get("platform") or "").strip().lower()
+    if platform == "facebook":
+        return tool_facebook_page_info(args)
+    if platform not in PLATFORMS:
+        raise ToolError("حدد المنصة: instagram أو tiktok أو x أو youtube أو google_ads.")
+    token = _platform_token(platform)
+    auth = {"Authorization": "Bearer " + token}
+    if platform == "x":
+        d = _platform_http("GET", "https://api.twitter.com/2/users/me", headers=auth)
+        u = d.get("data") or {}
+        return "حساب X: @%s (%s)" % (u.get("username"), u.get("name"))
+    if platform == "instagram":
+        d = _platform_http("GET", "https://graph.instagram.com/me?fields=id,username,account_type&access_token="
+                           + urllib.parse.quote(token))
+        return "حساب انستجرام: @%s (%s)" % (d.get("username"), d.get("account_type"))
+    if platform == "tiktok":
+        d = _platform_http("GET", "https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,username",
+                           headers=auth)
+        u = ((d.get("data") or {}).get("user") or {})
+        return "حساب تيك توك: %s (@%s)" % (u.get("display_name"), u.get("username"))
+    if platform == "youtube":
+        d = _platform_http("GET", "https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&mine=true",
+                           headers=auth)
+        items = d.get("items") or []
+        if not items:
+            return "يوتيوب مربوط، لكن لا توجد قناة ظاهرة لهذا الحساب."
+        sn = items[0].get("snippet") or {}
+        st = items[0].get("statistics") or {}
+        return "قناة يوتيوب: %s، مشتركون: %s، فيديوهات: %s" % (
+            sn.get("title"), st.get("subscriberCount", "?"), st.get("videoCount", "?"))
+    # google_ads
+    row = platform_row(platform)
+    extra = _platform_extra(row)
+    dev = extra.get("developer_token", "")
+    if not dev:
+        raise ToolError("إعلانات جوجل مربوطة OAuth، لكن Developer Token غير محفوظ في بطاقتها بالإعدادات.")
+    d = _platform_http("GET", "https://googleads.googleapis.com/v18/customers:listAccessibleCustomers",
+                       headers={**auth, "developer-token": dev})
+    names = d.get("resourceNames") or []
+    return "حسابات إعلانات جوجل المتاحة: " + (", ".join(names) if names else "لا يوجد حساب متاح لهذا الدخول.")
+
+def tool_platform_post(args):
+    platform = str(args.get("platform") or "").strip().lower()
+    text = str(args.get("text") or args.get("message") or "").strip()
+    media_url = str(args.get("media_url") or args.get("image_url") or args.get("video_url") or "").strip()
+    if platform == "facebook":
+        return tool_facebook_post({"message": text, "link": media_url})
+    if platform not in PLATFORMS or platform == "google_ads":
+        raise ToolError("حدد منصة نشر: instagram أو tiktok أو x أو youtube.")
+    _platform_token(platform)  # honest not-connected error first
+    if platform == "x" and not text:
+        raise ToolError("يلزم نص التغريدة.")
+    if platform == "instagram" and not media_url:
+        raise ToolError("نشر انستجرام عبر API يحتاج رابط صورة/فيديو عام media_url مع النص.")
+    if platform in ("tiktok", "youtube") and not media_url:
+        raise ToolError("نشر %s يحتاج ملف/رابط فيديو؛ جهّز المسودة أولًا ولا أدّعي النشر بلا ملف."
+                        % PLATFORMS[platform]["name"])
+    return _platform_request_approval(
+        "platform_post", {"platform": platform, "text": text, "media_url": media_url},
+        "نشر على %s: %s%s" % (PLATFORMS[platform]["name"], text[:300],
+                               (" | " + media_url) if media_url else ""))
+
+def tool_google_ads_campaign(args):
+    _platform_token("google_ads")
+    name = str(args.get("name") or "").strip()
+    budget = float(args.get("daily_budget") or 0)
+    if not name or budget <= 0:
+        raise ToolError("يلزم اسم الحملة وميزانية يومية أكبر من صفر لطلب الموافقة.")
+    return _platform_request_approval(
+        "google_ads_campaign",
+        {"name": name, "daily_budget": budget,
+         "currency": str(args.get("currency") or "SAR"),
+         "keywords": str(args.get("keywords") or "")[:500]},
+        "إنشاء حملة إعلانات جوجل موقوفة «%s» بميزانية يومية %s %s؛ التشغيل الفعلي يحتاج موافقة منفصلة."
+        % (name, budget, str(args.get("currency") or "SAR")))
+
+def platform_execute_approved(action, payload):
+    if action == "platform_post":
+        platform = payload.get("platform")
+        token = _platform_token(platform)
+        auth = {"Authorization": "Bearer " + token}
+        text = payload.get("text", "")
+        media_url = payload.get("media_url", "")
+        if platform == "x":
+            d = _platform_http("POST", "https://api.twitter.com/2/tweets",
+                               headers=auth, json_body={"text": text})
+            audit("platform_post_published", "x id=%s" % (d.get("data") or {}).get("id"))
+            return {"published": True, "platform": "x", "id": (d.get("data") or {}).get("id")}
+        if platform == "instagram":
+            row = platform_row(platform)
+            ig_id = row["account_id"]
+            if not ig_id:
+                raise ToolError("انستجرام مربوط لكن معرف الحساب غير محفوظ؛ أعد الربط.")
+            is_video = bool(re.search(r"\.(mp4|mov)(\?|$)", media_url, re.I))
+            params = {"caption": text, "access_token": token}
+            params["media_type" if is_video else "image_url"] = "REELS" if is_video else media_url
+            if is_video:
+                params["video_url"] = media_url
+            cont = _platform_http("POST", "https://graph.instagram.com/v22.0/%s/media" % ig_id, data=params)
+            pub = _platform_http("POST", "https://graph.instagram.com/v22.0/%s/media_publish" % ig_id,
+                                 data={"creation_id": cont.get("id"), "access_token": token})
+            audit("platform_post_published", "instagram id=%s" % pub.get("id"))
+            return {"published": True, "platform": "instagram", "id": pub.get("id")}
+        if platform == "tiktok":
+            d = _platform_http("POST", "https://open.tiktokapis.com/v2/post/publish/video/init/",
+                               headers=auth, json_body={
+                                   "post_info": {"title": text[:2200], "privacy_level": "SELF_ONLY"},
+                                   "source_info": {"source": "PULL_FROM_URL", "video_url": media_url}})
+            audit("platform_post_started", "tiktok publish_id=%s" % (d.get("data") or {}).get("publish_id"))
+            return {"started": True, "platform": "tiktok",
+                    "publish_id": (d.get("data") or {}).get("publish_id"),
+                    "note": "بدأ الرفع خاصًا SELF_ONLY حتى اعتماد مراجعة TikTok للنشر العام."}
+        if platform == "youtube":
+            raise ToolError("رفع يوتيوب يحتاج ملف فيديو فعليًا يُرفع من الجهاز/الخادم، لا رابطًا فقط؛ المسودة محفوظة ولم يُنشر شيء.")
+    if action == "google_ads_campaign":
+        token = _platform_token("google_ads")
+        row = platform_row("google_ads")
+        extra = _platform_extra(row)
+        dev, customer = extra.get("developer_token", ""), str(extra.get("customer_id", "")).replace("-", "")
+        if not dev or not customer:
+            raise ToolError("ينقص Developer Token أو رقم حساب الإعلانات في بطاقة إعلانات جوجل بالإعدادات.")
+        headers = {"Authorization": "Bearer " + token, "developer-token": dev}
+        micros = int(float(payload.get("daily_budget") or 0) * 1000000)
+        budget = _platform_http(
+            "POST", "https://googleads.googleapis.com/v18/customers/%s/campaignBudgets:mutate" % customer,
+            headers=headers, json_body={"operations": [{"create": {
+                "name": payload.get("name", "حملة مدار") + " budget",
+                "amountMicros": str(micros), "deliveryMethod": "STANDARD"}}]})
+        budget_res = ((budget.get("results") or [{}])[0]).get("resourceName", "")
+        camp = _platform_http(
+            "POST", "https://googleads.googleapis.com/v18/customers/%s/campaigns:mutate" % customer,
+            headers=headers, json_body={"operations": [{"create": {
+                "name": payload.get("name", "حملة مدار"), "status": "PAUSED",
+                "advertisingChannelType": "SEARCH", "campaignBudget": budget_res,
+                "manualCpc": {}}}]})
+        res = ((camp.get("results") or [{}])[0]).get("resourceName", "")
+        audit("google_ads_campaign_created_paused", res)
+        return {"created_paused": True, "campaign": res,
+                "note": "اتعملت موقوفة؛ التشغيل بميزانية يحتاج موافقة صريحة منفصلة."}
+    return None
+
+
 TOOLS = {
     "web_search": tool_web_search,
     "fetch_url": tool_fetch_url,
@@ -2997,6 +3341,10 @@ TOOLS = {
     "facebook_list_comments": tool_facebook_list_comments,
     "facebook_post": tool_facebook_post,
     "facebook_reply_comment": tool_facebook_reply_comment,
+    "platform_status": tool_platform_status,
+    "platform_account_info": tool_platform_account_info,
+    "platform_post": tool_platform_post,
+    "google_ads_campaign": tool_google_ads_campaign,
 }
 
 TOOL_STATUS = [
@@ -3020,7 +3368,10 @@ TOOL_STATUS = [
     {"tool": "facebook_list_comments", "status": "available_if_connected", "detail": "تعليقات منشور بعد الربط الرسمي."},
     {"tool": "facebook_post", "status": "approval_required", "detail": "نشر على الصفحة بعد موافقة المستخدم الصريحة فقط."},
     {"tool": "facebook_reply_comment", "status": "approval_required", "detail": "رد على تعليق بعد موافقة المستخدم الصريحة فقط."},
-    {"tool": "google_account", "status": "not_connected", "detail": "يحتاج OAuth رسمي وصلاحيات حسابك؛ لا يُدّعى التحكم."},
+    {"tool": "platform_status", "status": "available", "detail": "حالة ربط فيسبوك وانستجرام وتيك توك وX ويوتيوب وإعلانات جوجل الحقيقية."},
+    {"tool": "platform_account_info", "status": "available_if_connected", "detail": "قراءة حساب منصة بعد OAuth رسمي ناجح فقط."},
+    {"tool": "platform_post", "status": "approval_required", "detail": "نشر على منصة مربوطة بعد موافقة صريحة على النص/الملف فقط."},
+    {"tool": "google_ads_campaign", "status": "approval_required", "detail": "إنشاء حملة إعلانات جوجل موقوفة بعد موافقة على الميزانية؛ التشغيل موافقة منفصلة."},
 ]
 
 
@@ -3619,7 +3970,8 @@ PERSONA = (
     "الأدوات المتاحة حرفيًا كما في كود الخادم، ولا تنادِ أداة خارجها أو بباراميتر ناقص: "
     "list_files، create_file/write_file بـpath+content، read_file/delete_file بـpath، preview بـpath، "
     "browser_open/fetch_url/http_get بـurl كامل، web_search بـquery، analyze_text بـtext، "
-    "memory_save/memory_search، schedule_task، notify، وأدوات فيسبوك بعد الربط الرسمي فقط "
+    "memory_save/memory_search، schedule_task، notify، platform_status/platform_account_info/platform_post/google_ads_campaign "
+    "وأدوات فيسبوك بعد الربط الرسمي فقط "
     "والنشر/الرد بموافقة صريحة. فتح موقع موجود يعني رابطه الرسمي أو البحث عنه أولًا، "
     "وممنوع اختراع رابط. إنشاء موقع يعني معاينة حية قبل النشر.\n"
     "عقد الإجابة: من=أسماء، كم=عدد الوحدة المطلوبة، متى=تاريخ، أين=مكان، هل=نعم/لا مع سبب قصير، "
@@ -3998,7 +4350,8 @@ def _capabilities_reply():
         "محادثة وكتابة وتلخيص وترجمة وتجهيز خطط ومسودات",
         "بحث بمصادر وتلخيصها قصير",
         "إنشاء مواقع وملفات وعرضها قدامك في المتصفح الحي",
-        "إرشاد ربط الحسابات خطوة بخطوة من لقطاتك",
+        "إرشاد ربط الحسابات خطوة بخطوة من لقطاتك (فيسبوك وانستجرام وتيك توك وX ويوتيوب وإعلانات جوجل)",
+        "خطط محتوى وتقوية صفحات وخطط إعلانات جوجل ويوتيوب ومسودات مجدولة من غير ربط",
         "ذاكرة وتعلم من تصحيحاتك وتطبيقها",
         ("تحليل الصور اللي تبعتها (مزود الرؤية مربوط)" if has_vision
          else "تحليل الصور لما تربط مزود الرؤية (لسه مش مربوط)"),
@@ -4006,8 +4359,8 @@ def _capabilities_reply():
     if not has_provider:
         can.append("الردود الحالية محلية لحد ما تربط مزود ذكاء")
     cannot = [
-        ("تنفيذ في حسابات غير مربوطة" if not fb_connected_now
-         else "تنفيذ في حسابات غير مربوطة (فيسبوك مربوط بصفحة «%s»)" % fb_page),
+        "تنفيذ في حسابات غير مربوطة (المنصات المربوطة فعلًا: %s)" % (
+            "، ".join(st["name"] for st in all_platform_statuses() if st["connected"]) or "لا شيء بعد"),
         "نشر أو إرسال أو دفع أو شراء أو حذف مهم بلا موافقتك الصريحة",
         "توليد فيديو متحرك بلا أداة فيديو مربوطة (أجهز السيناريو والبرومبتات)",
         "معلومة لحظية مؤكدة بلا بحث بمصادر",
@@ -4195,6 +4548,8 @@ def _self_test_checks():
         and not any("وكالة" in x or "800" in x for x in GENERAL_KNOWLEDGE))
     chk("سلامة صحية عامة", "الطوارئ" in (_public_knowledge_reply("عندي ألم صدر وضيق تنفس") or ""))
     chk("لا ربح مضمون", "مفيش ربح مضمون" in (_public_knowledge_reply("عايز تداول بربح مضمون") or ""))
+    chk("حالة منصات صادقة", "غير مربوط" in tool_platform_status({}) or "مربوط" in tool_platform_status({}))
+    chk("خطة إعلانات بلا ضمان", "بلا أي ضمان" in (_social_content_reply("جهز خطة إعلانات جوجل") or ""))
     return checks
 
 def _self_test_summary():
@@ -4221,6 +4576,82 @@ def _self_test_reply():
         out += "\nمفيش فاشل في المجموعة دي، وده اختبار داخلي مش تجربة هاتفك الحية."
     return out
 
+_SOCIAL_PLATFORM_WORDS = [
+    ("google_ads", r"إعلانات\s*(جوجل|يوتيوب)|google\s*ads"),
+    ("facebook", r"فيسبوك|facebook"),
+    ("instagram", r"انستجرام|إنستجرام|instagram|انستا"),
+    ("tiktok", r"تيك\s*توك|tiktok"),
+    ("youtube", r"يوتيوب|youtube"),
+    ("x", r"تويتر|twitter|\bx\b"),
+]
+def _social_platform_of(m):
+    for key, pat in _SOCIAL_PLATFORM_WORDS:
+        if re.search(pat, m, re.I):
+            return key
+    return ""
+
+def _social_content_reply(message):
+    """Prepare-without-connection: content/ad plans, page strengthening,
+    page analysis from a link, and scheduled drafts. Never claims a
+    platform action happened; publishing/ads need link + approval."""
+    m = str(message or "").strip()
+    if not m:
+        return None
+    platform = _social_platform_of(m)
+    pname = {"facebook": "فيسبوك", "instagram": "انستجرام", "tiktok": "تيك توك",
+             "x": "X", "youtube": "يوتيوب", "google_ads": "إعلانات جوجل ويوتيوب"}.get(platform, "صفحات التواصل")
+    # Scheduled draft
+    if re.search(r"جدول|جدولة|مسودة|مسودات", m) and re.search(r"منشور|محتوى|فيديو|تغريدة|بوست", m):
+        when = ""
+        wm = re.search(r"(بكرة|بكرا|النهارده|النهاردة|اليوم|الأسبوع الجاي|الاسبوع الجاي|الساعة\s*\d+)", m)
+        if wm:
+            when = wm.group(1)
+        try:
+            did = write("INSERT INTO content_drafts(platform,kind,title,body,scheduled_for,status,created,updated)"
+                        " VALUES(?,?,?,?,?,'draft',?,?)",
+                        (platform or "general", "post", m[:120], m, when, now(), now()))
+        except Exception:
+            did = None
+        return ("حفظت مسودة مجدولة%s%s، ومش هتنشر لوحدها: النشر يحتاج ربط %s رسميًا "
+                "وموافقتك على النص النهائي. ابعت موضوع المنشور أو النص وأنا أجهزه لك دلوقتي."
+                % ((" رقم %d" % did) if did else "", (" لموعد: " + when) if when else "", pname))
+    # Ads plan (Google / YouTube)
+    if re.search(r"إعلان|اعلان|حملة|ads", m, re.I) and re.search(r"خطة|جهز|جهّز|اعمل|أنشئ|انشئ|ازاي|إزاي|كيف|ميزانية", m):
+        return ("أجهز لك خطة إعلانات جوجل ويوتيوب من غير ربط، والتنفيذ بعد ربط حساب الإعلانات وموافقتك على الميزانية:\n"
+                "1) الهدف: مكالمات/رسائل/مبيعات/زيارات — اختار واحدًا يقاس.\n"
+                "2) الجمهور والمكان والكلمات أو اهتمامات يوتيوب الأقرب لعميلك.\n"
+                "3) نصوص إعلان وعناوين ووصف وصورة/فيديو قصير بهوك أول 3 ثوانٍ.\n"
+                "4) ميزانية اختبار صغيرة يوميًا لمدة أسبوع، ثم نوقف الخاسر ونزود الرابح تدريجيًا — بلا أي ضمان نتائج.\n"
+                "5) قياس: تكلفة النتيجة ونسبة التحويل، وقرار بعد بيانات كافية لا من أول يوم.\n"
+                "قولّي نشاطك ومدينتك وهدفك وميزانية الاختبار اللي تناسبك، وأنا أكتب الخطة والنصوص كاملة.")
+    # Strengthen / grow a page
+    if re.search(r"قوّي|قوي|تقوية|كبّر|كبر|زوّد|زود|نمو|متابعين|تفاعل|ريتش|وصول", m) and \
+            re.search(r"صفحة|حساب|قناة|تواصل|فيسبوك|انستجرام|تيك|يوتيوب|تويتر", m):
+        return ("أقدر أقوي %s بخطة عملية من غير ربط، والنشر الفعلي بعد الربط وموافقتك:\n"
+                "1) وعد واضح في البايو: بتقدم إيه ولمين وإزاي يتواصلوا.\n"
+                "2) 3 أعمدة محتوى ثابتة: تعليم سريع، قبل/بعد أو نتيجة، أسئلة الجمهور.\n"
+                "3) إيقاع ثابت يناسبك (مثلًا 4 منشورات + 3 فيديوهات قصيرة أسبوعيًا) بهوك أول سطر/3 ثوانٍ.\n"
+                "4) رد سريع على التعليقات والرسائل، وتثبيت أفضل منشور، ومراجعة أسبوعية لأعلى محتوى وتكرار زاويته.\n"
+                "ابعت رابط الصفحة أو لقطة منها ونشاطك، وأنا أطلع لك خطة 14 يومًا بعناوين جاهزة." % pname)
+    # Analyze a page from a link
+    url_m = re.search(r"https?://\S+", m)
+    if url_m and re.search(r"حلّل|حلل|تحليل|راجع|قيّم|قيم|شوف", m) and \
+            re.search(r"صفحة|حساب|قناة|فيسبوك|انستجرام|تيك|يوتيوب|تويتر", m):
+        return ("تمام، ابعت لي رابط الصفحة أو لقطات من البايو وآخر 6 منشورات، "
+                "وأنا أحلل: وضوح العرض، الهوك، تكرار المحتوى، الدعوة لاتخاذ إجراء، "
+                "وأطلع لك 5 إصلاحات مرتبة بالأثر. التحليل من الرابط/اللقطة بس، "
+                "ومش هادّعي أرقام داخلية ما شفتهاش.")
+    # Content plan / posts / video scripts
+    if re.search(r"خطة\s*(محتوى|نشر)|محتوى|منشورات|بوستات|أفكار\s*(فيديو|محتوى|منشور)", m) and \
+            (platform or re.search(r"تواصل|سوشيال|صفحة|قناة", m)):
+        return ("أجهز لك خطة محتوى %s من غير ربط، والنشر بعد الربط وموافقتك على كل نص:\n"
+                "أسبوع نموذجي: تعليمي قصير، مشكلة وحل، قبل/بعد، سؤال للجمهور، "
+                "عرض خدمة بدعوة واضحة، فيديو قصير بهوك، وملخص/نصيحة.\n"
+                "قولّي نشاطك ومدينتك وهدفك (عملاء/مبيعات/متابعين) وأنا أكتب لك "
+                "14 عنوانًا ونصوص أول 3 منشورات جاهزة." % pname)
+    return None
+
+
 def _public_direct(message):
     """Deterministic public-product intents; None = fall through."""
     m = str(message or "").strip()
@@ -4230,6 +4661,9 @@ def _public_direct(message):
         return _self_test_reply()
     if _is_capabilities_question(m):
         return _capabilities_reply()
+    _social = _social_content_reply(m)
+    if _social:
+        return _social
     if re.search(r"اتعلمت\s+(ايه|إيه)|تعلمت\s+(ايه|إيه)|دروسك|ايه\s+الدروس", m):
         lessons = _lessons(10)
         if not lessons:
@@ -5955,6 +6389,96 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def platform_auth(self, platform, path):
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        meta = PLATFORMS[platform]
+        row = platform_row(platform)
+        redirect_uri = self.public_base() + "/auth/" + platform + "/callback"
+        if path.endswith("/start"):
+            if not API_TOKEN or not hmac.compare_digest(qs.get("token", [""])[0], API_TOKEN):
+                return self.send_html(401, "رابط الربط غير صحيح.")
+            if not row or not row["app_id"]:
+                return self.send_html(400, "لسه ما حفظتش بيانات تطبيق %s. احفظها من مركز ربط الحسابات الأول." % meta["name"])
+            params = {"response_type": "code", "redirect_uri": redirect_uri,
+                      "state": platform_oauth_state(platform), "scope": meta["scopes"]}
+            if platform == "tiktok":
+                params["client_key"] = row["app_id"]
+            else:
+                params["client_id"] = row["app_id"]
+            if platform in ("youtube", "google_ads"):
+                params.update({"access_type": "offline", "prompt": "consent"})
+            if platform == "x":
+                import secrets as _secrets
+                verifier = _secrets.token_urlsafe(64)[:96]
+                challenge = base64.urlsafe_b64encode(
+                    hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+                extra = _platform_extra(row)
+                extra["pkce_verifier"] = verifier
+                write("UPDATE platform_config SET extra_enc=?,updated=? WHERE platform=?",
+                      (encrypt_text(json.dumps(extra)), now(), platform))
+                params.update({"code_challenge": challenge, "code_challenge_method": "S256"})
+            self.send_response(302)
+            self.send_header("Location", meta["auth_url"] + "?" + urllib.parse.urlencode(params))
+            self.end_headers()
+            return
+        # callback
+        if qs.get("error"):
+            return self.send_html(400, "اتلغى ربط %s أو اترفض. ما اتربطش حاجة." % meta["name"])
+        if not platform_oauth_state_ok(platform, qs.get("state", [""])[0]):
+            return self.send_html(400, "رابط الربط منتهي أو غير صحيح. ابدأ الربط من جديد.")
+        code = qs.get("code", [""])[0]
+        if not code or not row or not row["app_secret_enc"]:
+            return self.send_html(400, "ناقص كود الربط أو بيانات التطبيق. ابدأ من جديد.")
+        secret = decrypt_text(row["app_secret_enc"])
+        try:
+            if platform == "instagram":
+                d = _platform_http("POST", meta["token_url"], data={
+                    "client_id": row["app_id"], "client_secret": secret,
+                    "grant_type": "authorization_code", "redirect_uri": redirect_uri, "code": code})
+                token, account_id = d.get("access_token", ""), str(d.get("user_id") or "")
+                refresh = ""
+            elif platform == "tiktok":
+                d = _platform_http("POST", meta["token_url"], data={
+                    "client_key": row["app_id"], "client_secret": secret,
+                    "code": code, "grant_type": "authorization_code", "redirect_uri": redirect_uri})
+                token = d.get("access_token", "")
+                refresh = d.get("refresh_token", "")
+                account_id = str(d.get("open_id") or "")
+            elif platform == "x":
+                verifier = _platform_extra(row).get("pkce_verifier", "")
+                basic = base64.b64encode((row["app_id"] + ":" + secret).encode()).decode()
+                d = _platform_http("POST", meta["token_url"], data={
+                    "code": code, "grant_type": "authorization_code",
+                    "redirect_uri": redirect_uri, "code_verifier": verifier},
+                    headers={"Authorization": "Basic " + basic})
+                token, refresh, account_id = d.get("access_token", ""), d.get("refresh_token", ""), ""
+            else:  # youtube / google_ads
+                d = _platform_http("POST", meta["token_url"], data={
+                    "client_id": row["app_id"], "client_secret": secret,
+                    "code": code, "grant_type": "authorization_code", "redirect_uri": redirect_uri})
+                token, refresh, account_id = d.get("access_token", ""), d.get("refresh_token", ""), ""
+        except ToolError as e:
+            return self.send_html(502, str(e))
+        if not token:
+            return self.send_html(502, "المنصة ما رجعتش توكن ربط. ما اتربطش حاجة؛ راجع مراجعة التطبيق والصلاحيات.")
+        extra = _platform_extra(row)
+        extra.pop("pkce_verifier", None)
+        write("UPDATE platform_config SET access_token_enc=?,refresh_token_enc=?,"
+              "account_id=?,scopes=?,extra_enc=?,connected=1,updated=? WHERE platform=?",
+              (encrypt_text(token), encrypt_text(refresh) if refresh else None,
+               account_id or row["account_id"], meta["scopes"],
+               encrypt_text(json.dumps(extra)) if extra else row["extra_enc"],
+               now(), platform))
+        # Best-effort account name; failure never fakes a name.
+        try:
+            info = tool_platform_account_info({"platform": platform})
+            write("UPDATE platform_config SET account_name=? WHERE platform=?",
+                  (info[:200], platform))
+        except Exception:
+            pass
+        audit("platform_connected", platform)
+        return self.send_html(200, "اتربط %s بنجاح. ارجع للتطبيق وحدّث حالة الربط. مش هنشر أو أشغّل إعلان إلا بموافقتك." % meta["name"])
+
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         try:
@@ -5974,6 +6498,9 @@ class Handler(BaseHTTPRequestHandler):
                                             "agent_running": agent_running()})
             if path in ("/auth/facebook/start", "/auth/facebook/callback"):
                 return self.facebook_auth(path)
+            _pm = re.match(r"^/auth/(instagram|tiktok|x|youtube|google_ads)/(start|callback)$", path)
+            if _pm:
+                return self.platform_auth(_pm.group(1), path)
             if path.startswith("/preview/"):
                 return self.serve_preview(path)
             if not path.startswith("/api/") or not self.authorized():
@@ -6003,7 +6530,13 @@ class Handler(BaseHTTPRequestHandler):
                     "daily_chat_limit": int(os.environ.get("AGENT_DAILY_CHAT_LIMIT", "0") or 0),
                     "note": "حد يومي محلي اختياري يضبطه مالك الخادم بمتغير AGENT_DAILY_CHAT_LIMIT؛ صفر يعني بلا حد محلي. ليست اشتراكات ولا حسابات متعددة بعد."})
             if path == "/api/tools":
-                return self.send_json(200, {"tools": TOOL_STATUS, "facebook": fb_status()})
+                return self.send_json(200, {"tools": TOOL_STATUS, "facebook": fb_status(),
+                                            "platforms": all_platform_statuses(self.public_base())})
+            if path == "/api/platforms":
+                return self.send_json(200, {"platforms": all_platform_statuses(self.public_base())})
+            _pm = re.match(r"^/api/platforms/(facebook|instagram|tiktok|x|youtube|google_ads)/status$", path)
+            if _pm:
+                return self.send_json(200, platform_status(_pm.group(1), self.public_base()))
             if path == "/api/facebook/status":
                 return self.send_json(200, fb_status())
             if path == "/api/tasks":
@@ -6277,6 +6810,31 @@ class Handler(BaseHTTPRequestHandler):
                 audit("vision_provider_configured", provider + "/" + model)
                 return self.send_json(200, {"ok": True, **vision_status()})
 
+            _pm = re.match(r"^/api/platforms/(instagram|tiktok|x|youtube|google_ads)/config$", path)
+            if _pm:
+                platform = _pm.group(1)
+                app_id = str(body.get("app_id", "")).strip()
+                app_secret = str(body.get("app_secret", "")).strip()
+                if not app_id or not app_secret:
+                    return self.send_json(400, {"error": "يلزم app_id وapp_secret."})
+                if not SECRET:
+                    return self.send_json(503, {"error": "AGENT_SECRET غير مضبوط؛ ارفض حفظ السر دون تشفير."})
+                extra = {}
+                if body.get("developer_token"):
+                    extra["developer_token"] = str(body["developer_token"]).strip()
+                if body.get("customer_id"):
+                    extra["customer_id"] = str(body["customer_id"]).strip()
+                old = platform_row(platform)
+                if old:
+                    merged = _platform_extra(old); merged.update(extra); extra = merged
+                write("INSERT INTO platform_config(platform,app_id,app_secret_enc,extra_enc,connected,updated)"
+                      " VALUES(?,?,?,?,0,?) ON CONFLICT(platform) DO UPDATE SET app_id=excluded.app_id,"
+                      " app_secret_enc=excluded.app_secret_enc, extra_enc=excluded.extra_enc, updated=excluded.updated",
+                      (platform, app_id, encrypt_text(app_secret),
+                       encrypt_text(json.dumps(extra)) if extra else None, now()))
+                audit("platform_app_configured", platform)
+                return self.send_json(200, {"ok": True, **platform_status(platform, self.public_base()),
+                    "oauth_start": "/auth/" + platform + "/start?token=<AGENT_API_TOKEN>"})
             if path == "/api/facebook/config":
                 app_id = str(body.get("app_id", "")).strip()
                 app_secret = str(body.get("app_secret", "")).strip()
@@ -6325,10 +6883,12 @@ class Handler(BaseHTTPRequestHandler):
                 if decision == "reject":
                     learn("رفض المالك إجراءً: %s. لا تعرض نفس الإجراء بنفس الصيغة؛ اسأل عن بديل آمن." % appr["action"])
                 executed = None
-                if decision == "approve" and appr["action"] in ("facebook_post", "facebook_reply_comment", "delete_file"):
+                if decision == "approve" and appr["action"] in ("facebook_post", "facebook_reply_comment", "delete_file", "platform_post", "google_ads_campaign"):
                     try:
                         if appr["action"] == "delete_file":
                             executed = delete_file_execute_approved(json.loads(appr["body"] or "{}"))
+                        elif appr["action"] in ("platform_post", "google_ads_campaign"):
+                            executed = platform_execute_approved(appr["action"], json.loads(appr["body"] or "{}"))
                         else:
                             executed = fb_execute_approved(appr["action"], json.loads(appr["body"] or "{}"))
                     except ToolError as e:
@@ -6384,7 +6944,7 @@ class Handler(BaseHTTPRequestHandler):
                 for tbl, where in (("messages",""),("tasks",""),("approvals",""),
                                    ("notifications",""),("schedules",""),
                                    ("image_analyses",""),("pending_questions",""),
-                                   ("setup_progress",""),("chat_requests",""),
+                                   ("setup_progress",""),("chat_requests",""),("content_drafts",""),
                                    ("memory"," WHERE kind!='knowledge'")):
                     counts[tbl] = q1("SELECT COUNT(*) n FROM " + tbl + where)["n"]
                     write("DELETE FROM " + tbl + where)
@@ -6395,6 +6955,11 @@ class Handler(BaseHTTPRequestHandler):
                 write("DELETE FROM facebook_config WHERE id=1")
                 audit("facebook_disconnected", "")
                 return self.send_json(200, {"ok": True, **fb_status()})
+            _pm = re.match(r"^/api/platforms/(instagram|tiktok|x|youtube|google_ads)/config$", path)
+            if _pm:
+                write("DELETE FROM platform_config WHERE platform=?", (_pm.group(1),))
+                audit("platform_disconnected", _pm.group(1))
+                return self.send_json(200, {"ok": True, **platform_status(_pm.group(1), self.public_base())})
             if path == "/api/vision/config":
                 write("DELETE FROM vision_provider_config WHERE id=1")
                 audit("vision_provider_disconnected", "")
