@@ -79,6 +79,10 @@ def init_db():
             status TEXT, created TEXT);
         CREATE TABLE IF NOT EXISTS agent_state(
             id INTEGER PRIMARY KEY CHECK(id=1), running INTEGER);
+        CREATE TABLE IF NOT EXISTS facebook_config(
+            id INTEGER PRIMARY KEY CHECK(id=1), app_id TEXT, app_secret_enc TEXT,
+            page_id TEXT, page_name TEXT, page_token_enc TEXT, pages_enc TEXT,
+            connected INTEGER DEFAULT 0, updated TEXT);
         INSERT OR IGNORE INTO agent_state(id, running) VALUES(1, 1);
         """)
 
@@ -105,7 +109,8 @@ def redact(text):
         if secret:
             out = out.replace(secret, "[REDACTED]")
     out = re.sub(r"(?i)(api[_-]?key|authorization|bearer)\s*[:=]?\s*\S+", r"\1=[REDACTED]", out)
-    out = re.sub(r"\b(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,})\b", "[REDACTED]", out)
+    out = re.sub(r"\b(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,}|EAA[A-Za-z0-9_-]{20,})\b", "[REDACTED]", out)
+    out = re.sub(r"(?i)(access_token|app_secret|client_secret|code)\s*[:=]\s*[^&\s\"']+", r"\1=[REDACTED]", out)
     return out
 
 
@@ -409,6 +414,153 @@ def browser_available():
         return False
 
 
+# ---------- FACEBOOK (official Meta Graph API / OAuth) ----------
+FB_GRAPH = "https://graph.facebook.com/v22.0"
+FB_SCOPES = "pages_show_list,pages_read_engagement,pages_manage_posts,pages_manage_engagement"
+
+def fb_row():
+    return q1("SELECT * FROM facebook_config WHERE id=1")
+
+def fb_connected():
+    row = fb_row()
+    return bool(row and row["connected"] and row["page_id"] and row["page_token_enc"])
+
+def fb_status():
+    row = fb_row()
+    pages = []
+    if row and row["pages_enc"]:
+        try:
+            pages = [{"id": x.get("id"), "name": x.get("name")} for x in json.loads(decrypt_text(row["pages_enc"]))]
+        except Exception:
+            pages = []
+    return {"connected": fb_connected(),
+            "app_configured": bool(row and row["app_id"] and row["app_secret_enc"]),
+            "page_id": row["page_id"] if row else None,
+            "page_name": row["page_name"] if row else None,
+            "pages": pages, "scopes": FB_SCOPES.split(","),
+            "note": "متصل فعليًا بصفحة فيسبوك." if fb_connected() else "غير متصل بعد؛ الربط يتم فقط بعد نجاح OAuth الرسمي."}
+
+def _fb_graph(method, path, params=None, token=None):
+    params = dict(params or {})
+    if token:
+        params["access_token"] = token
+    url = FB_GRAPH + path
+    data = None
+    headers = {"Accept": "application/json"}
+    if method == "GET":
+        url += "?" + urllib.parse.urlencode(params)
+    else:
+        data = urllib.parse.urlencode(params).encode("utf-8")
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:1000]
+        record_error("خطأ فيسبوك", "HTTP %d %s" % (e.code, detail), "راجع الصلاحيات وحالة الربط.")
+        raise ToolError("فيسبوك رفض الطلب دلوقتي. راجع ربط الصفحة والصلاحيات ثم جرّب تاني.")
+    except Exception as e:
+        record_error("تعذر الوصول لفيسبوك", str(e), "راجع الاتصال ثم أعد المحاولة.")
+        raise ToolError("مش قادر أوصل لفيسبوك دلوقتي، جرّب تاني بعد شوية.")
+
+def _fb_page():
+    if not fb_connected():
+        raise ToolError("فيسبوك غير مربوط بعد. اربطه من الإعدادات عبر OAuth الرسمي أولًا.")
+    row = fb_row()
+    return row["page_id"], decrypt_text(row["page_token_enc"])
+
+def tool_facebook_page_info(args):
+    page_id, token = _fb_page()
+    d = _fb_graph("GET", "/" + page_id, {"fields": "id,name,about,fan_count,followers_count,link"}, token)
+    return "صفحة فيسبوك: %s (id=%s) متابعون: %s الرابط: %s" % (
+        d.get("name"), d.get("id"), d.get("followers_count", d.get("fan_count", "?")), d.get("link", ""))
+
+def tool_facebook_list_posts(args):
+    page_id, token = _fb_page()
+    limit = max(1, min(25, int(args.get("limit") or 10)))
+    d = _fb_graph("GET", "/" + page_id + "/posts",
+                  {"fields": "id,message,created_time,permalink_url", "limit": limit}, token)
+    items = d.get("data") or []
+    if not items:
+        return "لا توجد منشورات على الصفحة."
+    return "\n".join("- [%s] %s %s" % (x.get("created_time", ""), (x.get("message") or "")[:200],
+                                          x.get("permalink_url", "")) for x in items)
+
+def tool_facebook_list_comments(args):
+    page_id, token = _fb_page()
+    post_id = str(args.get("post_id") or "").strip()
+    if not post_id:
+        raise ToolError("يلزم post_id لعرض التعليقات.")
+    limit = max(1, min(50, int(args.get("limit") or 25)))
+    d = _fb_graph("GET", "/" + post_id + "/comments",
+                  {"fields": "id,message,from,created_time", "limit": limit}, token)
+    items = d.get("data") or []
+    if not items:
+        return "لا توجد تعليقات على هذا المنشور."
+    return "\n".join("- %s: %s (comment_id=%s)" % (
+        (x.get("from") or {}).get("name", "?"), (x.get("message") or "")[:300], x.get("id")) for x in items)
+
+def _fb_request_approval(action, payload, shown):
+    approval_id = write(
+        "INSERT INTO approvals(action,reason,body,status,created) VALUES(?,?,?,?,?)",
+        (action, "إجراء فيسبوك خارجي يحتاج موافقة صريحة من عبد",
+         json.dumps(payload, ensure_ascii=False), "pending", now()))
+    audit("facebook_approval_requested", "%s approval=%d" % (action, approval_id))
+    return ("ما نفذتش لسه. أنشأت طلب موافقة رقم %d: %s\n"
+            "وافق من مركز الموافقات عشان أنفذ فعلًا؛ عدم الرد لا يعني موافقة." % (approval_id, shown))
+
+def tool_facebook_post(args):
+    message = str(args.get("message") or "").strip()
+    link = str(args.get("link") or "").strip()
+    if not message and not link:
+        raise ToolError("يلزم نص المنشور message.")
+    _fb_page()  # honest not-connected error before any approval
+    return _fb_request_approval("facebook_post", {"message": message, "link": link},
+                                "نشر على صفحة فيسبوك: " + (message[:300] or link))
+
+def tool_facebook_reply_comment(args):
+    comment_id = str(args.get("comment_id") or "").strip()
+    message = str(args.get("message") or "").strip()
+    if not comment_id or not message:
+        raise ToolError("يلزم comment_id ونص الرد message.")
+    _fb_page()
+    return _fb_request_approval("facebook_reply_comment",
+                                {"comment_id": comment_id, "message": message},
+                                "الرد على تعليق فيسبوك %s: %s" % (comment_id, message[:300]))
+
+def fb_execute_approved(action, payload):
+    page_id, token = _fb_page()
+    if action == "facebook_post":
+        params = {"message": payload.get("message", "")}
+        if payload.get("link"):
+            params["link"] = payload["link"]
+        d = _fb_graph("POST", "/" + page_id + "/feed", params, token)
+        audit("facebook_post_published", "post_id=%s" % d.get("id"))
+        return {"published": True, "post_id": d.get("id")}
+    if action == "facebook_reply_comment":
+        d = _fb_graph("POST", "/" + str(payload.get("comment_id")) + "/comments",
+                      {"message": payload.get("message", "")}, token)
+        audit("facebook_comment_replied", "comment_id=%s" % d.get("id"))
+        return {"replied": True, "comment_id": d.get("id")}
+    return None
+
+def fb_oauth_state():
+    exp = str(int(time.time()) + 600)
+    sig = hmac.new((SECRET or API_TOKEN).encode(), ("fb:" + exp).encode(), hashlib.sha256).hexdigest()
+    return exp + "." + sig
+
+def fb_oauth_state_ok(state):
+    try:
+        exp, sig = str(state).split(".", 1)
+        if int(exp) < time.time():
+            return False
+        want = hmac.new((SECRET or API_TOKEN).encode(), ("fb:" + exp).encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, want)
+    except Exception:
+        return False
+
+
 TOOLS = {
     "web_search": tool_web_search,
     "fetch_url": tool_fetch_url,
@@ -422,6 +574,11 @@ TOOLS = {
     "schedule_task": tool_schedule_task,
     "notify": tool_notify,
     "browser_open": tool_browser_open,
+    "facebook_page_info": tool_facebook_page_info,
+    "facebook_list_posts": tool_facebook_list_posts,
+    "facebook_list_comments": tool_facebook_list_comments,
+    "facebook_post": tool_facebook_post,
+    "facebook_reply_comment": tool_facebook_reply_comment,
 }
 
 TOOL_STATUS = [
@@ -437,7 +594,11 @@ TOOL_STATUS = [
     {"tool": "schedule_task", "status": "available", "detail": "جدولة على الخادم؛ تستمر ما دام الخادم شغالًا."},
     {"tool": "notify", "status": "available_local_record", "detail": "تسجيل إشعار؛ دفع الهاتف يحتاج FCM."},
     {"tool": "browser_open", "status": "available_if_installed", "detail": "متصفح Chromium حقيقي للقراءة والتنقل فقط عبر Playwright؛ يحتاج تثبيته على الخادم، ولا يسجل دخولًا ولا يرسل نماذج."},
-    {"tool": "facebook_account", "status": "not_connected", "detail": "يحتاج ربط Meta رسمي وصلاحيات حسابك؛ لا يُدّعى التحكم."},
+    {"tool": "facebook_page_info", "status": "available_if_connected", "detail": "معلومات صفحة فيسبوك بعد OAuth رسمي ناجح فقط."},
+    {"tool": "facebook_list_posts", "status": "available_if_connected", "detail": "منشورات الصفحة بعد الربط الرسمي."},
+    {"tool": "facebook_list_comments", "status": "available_if_connected", "detail": "تعليقات منشور بعد الربط الرسمي."},
+    {"tool": "facebook_post", "status": "approval_required", "detail": "نشر على الصفحة بعد موافقة عبد الصريحة فقط."},
+    {"tool": "facebook_reply_comment", "status": "approval_required", "detail": "رد على تعليق بعد موافقة عبد الصريحة فقط."},
     {"tool": "google_account", "status": "not_connected", "detail": "يحتاج OAuth رسمي وصلاحيات حسابك؛ لا يُدّعى التحكم."},
 ]
 
@@ -797,6 +958,80 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+
+    def public_base(self):
+        base = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+        if base:
+            return base
+        proto = self.headers.get("X-Forwarded-Proto", "https")
+        return proto + "://" + self.headers.get("Host", "")
+
+    def send_html(self, code, text):
+        body = ("<!doctype html><html lang='ar' dir='rtl'><meta charset='utf-8'>"
+                "<body style='font-family:sans-serif;background:#0b0b12;color:#fff;padding:24px'>"
+                "<h2>" + html.escape(text) + "</h2></body></html>").encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def facebook_auth(self, path):
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        row = fb_row()
+        redirect_uri = self.public_base() + "/auth/facebook/callback"
+        if path == "/auth/facebook/start":
+            if not API_TOKEN or not hmac.compare_digest(qs.get("token", [""])[0], API_TOKEN):
+                return self.send_html(401, "رابط الربط غير صحيح.")
+            if not row or not row["app_id"]:
+                return self.send_html(400, "لسه ما حفظتش بيانات تطبيق Meta. احفظها من الإعدادات الأول.")
+            params = {"client_id": row["app_id"], "redirect_uri": redirect_uri,
+                      "scope": FB_SCOPES, "response_type": "code", "state": fb_oauth_state()}
+            self.send_response(302)
+            self.send_header("Location", "https://www.facebook.com/v22.0/dialog/oauth?" +
+                             urllib.parse.urlencode(params))
+            self.end_headers()
+            return
+        # callback
+        if qs.get("error"):
+            return self.send_html(400, "اتلغى ربط فيسبوك أو اترفض. ما اتربطش حاجة.")
+        if not fb_oauth_state_ok(qs.get("state", [""])[0]):
+            return self.send_html(400, "رابط الربط منتهي أو غير صحيح. ابدأ الربط من جديد.")
+        code = qs.get("code", [""])[0]
+        if not code or not row or not row["app_secret_enc"]:
+            return self.send_html(400, "بيانات الربط ناقصة. ما اتربطش حاجة.")
+        try:
+            secret = decrypt_text(row["app_secret_enc"])
+            tok = _fb_graph("GET", "/oauth/access_token",
+                            {"client_id": row["app_id"], "client_secret": secret,
+                             "redirect_uri": redirect_uri, "code": code})
+            user_token = tok.get("access_token")
+            if not user_token:
+                raise ToolError("فيسبوك ما رجعش توكن.")
+            try:
+                long_tok = _fb_graph("GET", "/oauth/access_token",
+                                     {"grant_type": "fb_exchange_token", "client_id": row["app_id"],
+                                      "client_secret": secret, "fb_exchange_token": user_token})
+                user_token = long_tok.get("access_token") or user_token
+            except ToolError:
+                pass
+            accounts = _fb_graph("GET", "/me/accounts",
+                                 {"fields": "id,name,access_token", "limit": 50}, user_token)
+            pages = accounts.get("data") or []
+            if not pages:
+                return self.send_html(400, "ما لقيناش صفحات فيسبوك بتديرها بالحساب ده. ما اتربطش حاجة.")
+            page = pages[0]
+            write("UPDATE facebook_config SET page_id=?,page_name=?,page_token_enc=?,pages_enc=?,"
+                  "connected=1,updated=? WHERE id=1",
+                  (page.get("id"), page.get("name"), encrypt_text(page.get("access_token", "")),
+                   encrypt_text(json.dumps(pages, ensure_ascii=False)), now()))
+            audit("facebook_connected", "page=%s id=%s" % (page.get("name"), page.get("id")))
+            return self.send_html(200, "اتربطت صفحة فيسبوك بنجاح: " + str(page.get("name")) +
+                                  ". ارجع لتطبيق وكيلك وجرّب.")
+        except ToolError as e:
+            return self.send_html(400, str(e))
+
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         try:
@@ -804,6 +1039,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"ok": True, "agent": "MY AUTONOMOUS AI AGENT",
                                             "provider_configured": provider_configured(),
                                             "agent_running": agent_running()})
+            if path in ("/auth/facebook/start", "/auth/facebook/callback"):
+                return self.facebook_auth(path)
             if not path.startswith("/api/") or not self.authorized():
                 if not path.startswith("/api/"):
                     return self.send_json(404, {"error": "غير موجود."})
@@ -820,7 +1057,9 @@ class Handler(BaseHTTPRequestHandler):
                     "memory": q1("SELECT COUNT(*) n FROM memory")["n"],
                     "pending_approvals": q1("SELECT COUNT(*) n FROM approvals WHERE status='pending'")["n"]})
             if path == "/api/tools":
-                return self.send_json(200, {"tools": TOOL_STATUS})
+                return self.send_json(200, {"tools": TOOL_STATUS, "facebook": fb_status()})
+            if path == "/api/facebook/status":
+                return self.send_json(200, fb_status())
             if path == "/api/tasks":
                 return self.send_json(200, {"tasks": q("SELECT * FROM tasks ORDER BY id DESC LIMIT 100")})
             if path == "/api/memory":
@@ -837,6 +1076,10 @@ class Handler(BaseHTTPRequestHandler):
                 errs = q("SELECT * FROM errors ORDER BY id DESC LIMIT 50")
                 return self.send_json(200, {"lessons": lessons, "recent_errors": errs,
                                             "note": "التحسين يغيّر الخطط واختيار الأدوات فقط؛ لا يغيّر قواعد الأمان أو الكود."})
+            if path == "/api/facebook/config":
+                write("DELETE FROM facebook_config WHERE id=1")
+                audit("facebook_disconnected", "")
+                return self.send_json(200, {"ok": True, **fb_status()})
             if path == "/api/provider/config":
                 row = provider_row()
                 if not row:
@@ -933,6 +1176,36 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"ok": True, "provider": provider, "model": model,
                                             "base_url": base_url, "configured": True, "cost_per_1k": cost})
 
+            if path == "/api/facebook/config":
+                app_id = str(body.get("app_id", "")).strip()
+                app_secret = str(body.get("app_secret", "")).strip()
+                if not app_id or not app_secret:
+                    return self.send_json(400, {"error": "يلزم app_id وapp_secret."})
+                if not SECRET:
+                    return self.send_json(503, {"error": "AGENT_SECRET غير مضبوط؛ ارفض حفظ السر دون تشفير."})
+                write("INSERT INTO facebook_config(id,app_id,app_secret_enc,connected,updated)"
+                      " VALUES(1,?,?,0,?) ON CONFLICT(id) DO UPDATE SET app_id=excluded.app_id,"
+                      " app_secret_enc=excluded.app_secret_enc, updated=excluded.updated",
+                      (app_id, encrypt_text(app_secret), now()))
+                audit("facebook_app_configured", "app_id saved encrypted")
+                return self.send_json(200, {"ok": True, **fb_status(),
+                    "oauth_start": "/auth/facebook/start?token=<AGENT_API_TOKEN>",
+                    "redirect_uri": self.public_base() + "/auth/facebook/callback"})
+
+            if path == "/api/facebook/select":
+                row = fb_row()
+                if not row or not row["pages_enc"]:
+                    return self.send_json(400, {"error": "فيسبوك غير مربوط بعد."})
+                pages = json.loads(decrypt_text(row["pages_enc"]))
+                chosen = [x for x in pages if str(x.get("id")) == str(body.get("page_id"))]
+                if not chosen:
+                    return self.send_json(404, {"error": "الصفحة دي مش في صفحاتك المربوطة."})
+                page = chosen[0]
+                write("UPDATE facebook_config SET page_id=?,page_name=?,page_token_enc=?,connected=1,updated=? WHERE id=1",
+                      (page.get("id"), page.get("name"), encrypt_text(page.get("access_token", "")), now()))
+                audit("facebook_page_selected", "page=%s" % page.get("name"))
+                return self.send_json(200, {"ok": True, **fb_status()})
+
             m = re.match(r"^/api/approvals/(\d+)/decision$", path)
             if m:
                 approval_id = int(m.group(1))
@@ -950,8 +1223,17 @@ class Handler(BaseHTTPRequestHandler):
                 audit("approval_decision", "%d -> %s" % (approval_id, decision))
                 if decision == "reject":
                     learn("رفض المالك إجراءً: %s. لا تعرض نفس الإجراء بنفس الصيغة؛ اسأل عن بديل آمن." % appr["action"])
+                executed = None
+                if decision == "approve" and appr["action"] in ("facebook_post", "facebook_reply_comment"):
+                    try:
+                        executed = fb_execute_approved(appr["action"], json.loads(appr["body"] or "{}"))
+                    except ToolError as e:
+                        return self.send_json(502, {"ok": False, "approval_id": approval_id,
+                                                    "status": status, "error": str(e)})
                 return self.send_json(200, {"ok": True, "approval_id": approval_id, "status": status,
-                                            "note": "الموافقة تسجل القرار؛ التنفيذ الحساس نفسه يحتاج أداة/ربطًا متاحًا ويُطلب صراحة."})
+                                            "executed": executed,
+                                            "note": "اتنفذ بعد موافقتك." if executed else
+                                            "الموافقة تسجل القرار؛ التنفيذ الحساس نفسه يحتاج أداة/ربطًا متاحًا ويُطلب صراحة."})
 
             if path in ("/api/agent/stop", "/api/agent/start"):
                 running = 1 if path.endswith("start") else 0
@@ -993,6 +1275,10 @@ class Handler(BaseHTTPRequestHandler):
                 write("DELETE FROM memory WHERE id=?", (int(m.group(1)),))
                 audit("memory_deleted", m.group(1))
                 return self.send_json(200, {"ok": True, "deleted": int(m.group(1))})
+            if path == "/api/facebook/config":
+                write("DELETE FROM facebook_config WHERE id=1")
+                audit("facebook_disconnected", "")
+                return self.send_json(200, {"ok": True, **fb_status()})
             if path == "/api/provider/config":
                 write("DELETE FROM provider_config WHERE id=1")
                 audit("provider_disconnected", "")
