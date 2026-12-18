@@ -1963,6 +1963,56 @@ def fb_status():
             "pages": pages, "scopes": FB_SCOPES.split(","),
             "note": "متصل فعليًا بصفحة فيسبوك." if fb_connected() else "غير متصل بعد؛ الربط يتم فقط بعد نجاح OAuth الرسمي."}
 
+
+_FB_LINK_RE = re.compile(
+    r"(?:اربط|ربط|وصّل|وصل|توصيل|شبّك|شغل|فعّل|فعل|connect|link|integrate)"
+    r".{0,40}?(?:فيسبوك|الفيسبوك|facebook|\bfb\b)"
+    r"|(?:فيسبوك|الفيسبوك|facebook|\bfb\b).{0,40}?"
+    r"(?:اربط|ربط|وصّل|وصل|توصيل|مرتبط|مربوط|متصل|connect|link|connected)",
+    re.I | re.S)
+
+def _is_facebook_link_intent(message):
+    return bool(_FB_LINK_RE.search(str(message or "")))
+
+def _facebook_link_reply():
+    """Deterministic, status-based answer; never asks for secrets in chat."""
+    st = fb_status()
+    if st["connected"]:
+        name = st.get("page_name") or "صفحة فيسبوك"
+        return ("أيوه، أنا مرتبط فعلًا بصفحة «%s». أقدر أجهز لك منشور نصي أو برابط، "
+                "أو نص فيديو أو صورة أو مقال، وأعرضه عليك للموافقة على النص بالضبط قبل أي نشر أو رد. "
+                "النشر الحالي من الأدوات دي نص/رابط ورد على تعليق؛ رفع فيديو أو صورة مباشرة لسه مش منفذ." % name)
+    return ("لسه فيسبوك مش مرتبط بيا. افتح الدرج/الإعدادات ثم بطاقة «ربط فيسبوك»، "
+            "وحط رقم التطبيق والسر هناك فقط، واضغط حفظ ثم ربط واختر صفحة وكالة الملاح ووافق على الصلاحيات. "
+            "لو لسه ما عندكش رقم وسر، أول خطوة إنشاء تطبيق Meta. "
+            "وبعد الربط، أي نشر أو رد هيكون بموافقتك على النص بالضبط قبل التنفيذ.")
+
+_SECRET_REQUEST_RE = re.compile(
+    r"(?:ابعت|ابعث|أرسل|ارسل|هات|اديني|اكتب|حط|شارك|send|share|give|paste)"
+    r"[^.!؟\n]{0,60}?(?:توكن|سر التطبيق|السر|مفتاح|كلمة السر|كلمة المرور|token|secret|api[ _-]?key|password)"
+    r"|(?:توكن|token)[^.!؟\n]{0,40}?(?:ابعت|ابعث|أرسل|ارسل|send)",
+    re.I)
+
+def _secret_request_guard(text):
+    """Replace any sentence asking the owner to send a secret in chat."""
+    out = str(text or "")
+    if not _SECRET_REQUEST_RE.search(out):
+        return out
+    guidance = ("ما تبعتش أي توكن أو سر أو مفتاح أو كلمة سر في المحادثة؛ "
+                "دخّلها بنفسك في الإعدادات الآمنة داخل التطبيق فقط.")
+    parts = re.split(r"(?<=[.!؟\n])\s*", out)
+    kept = [guidance if _SECRET_REQUEST_RE.search(part) else part
+            for part in parts if part.strip()]
+    # Deduplicate guidance if several sentences asked.
+    seen, final = False, []
+    for part in kept:
+        if part == guidance:
+            if seen:
+                continue
+            seen = True
+        final.append(part)
+    return "\n".join(final).strip() or guidance
+
 def _fb_graph(method, path, params=None, token=None):
     params = dict(params or {})
     if token:
@@ -2948,7 +2998,7 @@ def clean_user_reply(text):
         line = re.sub(r"^#{1,6}\s*", "", line)
         if line:
             out.append(line)
-    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+    return _secret_request_guard(re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip())
 
 
 # Search only on an explicit ask. «مفيد/كويس/ينفع» alone is answered
@@ -3809,6 +3859,25 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                 "live_update": {"memory_updated": False, "updated_at": now(),
                                 "alert": approval_id is None,
                                 "note": "الحذف واقف عند موافقة عبد."}}
+
+    # Facebook linking is deterministic and status-based, before any
+    # provider/planner: the model must never ask for a token in chat.
+    if not image_base64 and _is_facebook_link_intent(message):
+        reply = _facebook_link_reply()
+        plan = ["فحص حالة ربط فيسبوك", "إرشاد الربط الرسمي من الإعدادات"]
+        write("UPDATE tasks SET status='completed',plan=?,result=?,updated=? WHERE id=?",
+              (json.dumps(plan, ensure_ascii=False), redact(reply)[:6000], now(), task_id))
+        write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
+              (redact(reply)[:6000], now(), _conversation_key(conversation_id)))
+        audit("facebook_link_guidance", "connected=%s" % fb_connected())
+        return {"reply": reply, "plan": plan, "steps": steps,
+                "task_id": task_id, "approval_id": None,
+                "provider_used": "local_rules",
+                "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0},
+                "self_check": atlas_self_check(reply, steps),
+                "live_update": {"memory_updated": False, "updated_at": now(),
+                                "alert": False,
+                                "note": "إرشاد ربط فيسبوك حسب الحالة الفعلية."}}
 
     # Approval gate first: sensitive actions are never executed directly.
     if is_sensitive(message):
