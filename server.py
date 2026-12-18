@@ -282,7 +282,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT, run_at TEXT,
             status TEXT, created TEXT);
         CREATE TABLE IF NOT EXISTS agent_state(
-            id INTEGER PRIMARY KEY CHECK(id=1), running INTEGER);
+            id INTEGER PRIMARY KEY CHECK(id=1), running INTEGER, generation INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS vision_provider_config(
             id INTEGER PRIMARY KEY CHECK(id=1), provider TEXT, model TEXT, base_url TEXT,
             api_key_enc TEXT, cost_per_1k REAL, updated TEXT);
@@ -356,6 +356,9 @@ def init_db():
                             ("attempts", "INTEGER DEFAULT 0")):
             if _col not in _task_cols:
                 c.execute("ALTER TABLE tasks ADD COLUMN %s %s" % (_col, _decl))
+        _agent_cols = [r[1] for r in c.execute("PRAGMA table_info(agent_state)").fetchall()]
+        if "generation" not in _agent_cols:
+            c.execute("ALTER TABLE agent_state ADD COLUMN generation INTEGER DEFAULT 0")
         _notif_cols = [r[1] for r in c.execute("PRAGMA table_info(notifications)").fetchall()]
         for _col, _decl in (("conversation_id", "TEXT"), ("task_id", "INTEGER")):
             if _col not in _notif_cols:
@@ -409,6 +412,34 @@ def learn(body):
 def agent_running():
     row = q1("SELECT running FROM agent_state WHERE id=1")
     return bool(row and row["running"])
+
+
+def agent_generation():
+    try:
+        row = q1("SELECT generation FROM agent_state WHERE id=1")
+        return int(row["generation"] or 0) if row else 0
+    except Exception:
+        return 0
+
+
+def set_agent_running(running):
+    # v39: stopping halts only the work in flight. The generation bump
+    # makes that work stop even if a new command resumes the agent a
+    # moment later; resuming never revives the stopped task.
+    if running:
+        write("UPDATE agent_state SET running=1 WHERE id=1")
+    else:
+        write("UPDATE agent_state SET running=0, "
+              "generation=COALESCE(generation,0)+1 WHERE id=1")
+    audit("agent_started" if running else "agent_stopped", "")
+
+
+def resume_agent_for_new_command():
+    """Any new user command resumes the agent and runs at once."""
+    if not agent_running():
+        set_agent_running(True)
+        return True
+    return False
 
 
 # ---------- Encryption for provider API key ----------
@@ -4877,6 +4908,7 @@ def tool_browser_action(args, approved=False):
     except ImportError:
         raise ToolError("المتصفح الآلي غير مثبت على الخادم: ثبّت playwright ومتصفح Chromium.")
     results = []
+    _gen = agent_generation()
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
         try:
@@ -4890,7 +4922,7 @@ def tool_browser_action(args, approved=False):
                         "buy": "بيشتري", "delete": "بيحذف"}
             for i, st in enumerate(steps):
                 act = str(st.get("action") or "").lower()
-                if not agent_running():
+                if not agent_running() or agent_generation() != _gen:
                     _emit_browser("browser_done",
                                   title=page.title() or page.url,
                                   url=page.url,
@@ -7640,12 +7672,20 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
 
 
 def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=None, file_text=None, public_base="", conversation_id=None):
-    if not agent_running():
-        return {"reply": "الوكيل واقف حاليًا بأمرك. شغّله أولًا ثم أعد الأمر.",
+    # v39: «التحكم»/stop halts only the task in flight, never the agent
+    # for good. Any new command resumes it and executes immediately —
+    # the user is never told to start it and repeat himself. Only an
+    # explicit stop command itself keeps it stopped.
+    _msg = str(message or "").strip()
+    if re.fullmatch(r"(?:وقف|أوقف|اوقف|إيقاف|ايقاف|stop)(?:\s+الوكيل)?[.!؟?]*",
+                    _msg, re.I):
+        set_agent_running(False)
+        return {"reply": "وقفت الشغل اللي كان ماشي. ابعت أي أمر جديد وأنا أنفذه على طول.",
                 "plan": [], "steps": [{"tool": "agent_state", "status": "stopped",
-                                        "detail": "رفض التنفيذ أثناء الإيقاف."}],
+                                        "detail": "إيقاف المهمة الجارية فقط."}],
                 "task_id": None, "approval_id": None, "provider_used": "none",
                 "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}}
+    resume_agent_for_new_command()
 
     write("INSERT INTO messages(role,body,created,conversation_id) VALUES('user',?,?,?)",
           (message, now(), _conversation_key(conversation_id)))
@@ -8963,6 +9003,7 @@ class Handler(BaseHTTPRequestHandler):
 
             _cardm = re.match(r"^/api/cards/(\d+)/submit$", path)
             if _cardm:
+                resume_agent_for_new_command()
                 code, obj = submit_card(int(_cardm.group(1)), body,
                                         self.public_base())
                 return self.send_json(code, obj)
@@ -8981,8 +9022,7 @@ class Handler(BaseHTTPRequestHandler):
                     write("UPDATE tasks SET status='stopped',updated=? WHERE id=?", (now(), task_id))
                     audit("task_stopped", str(task_id))
                     return self.send_json(200, {"ok": True, "task_id": task_id, "status": "stopped"})
-                if not agent_running():
-                    return self.send_json(423, {"error": "الوكيل واقف؛ شغّله أولًا."})
+                resume_agent_for_new_command()
                 result = orchestrate(task["command"])
                 return self.send_json(200, {"ok": True, "task_id": task_id, "resumed_as": result})
 
@@ -9197,8 +9237,7 @@ class Handler(BaseHTTPRequestHandler):
 
             if path in ("/api/agent/stop", "/api/agent/start"):
                 running = 1 if path.endswith("start") else 0
-                write("UPDATE agent_state SET running=? WHERE id=1", (running,))
-                audit("agent_started" if running else "agent_stopped", "")
+                set_agent_running(bool(running))
                 return self.send_json(200, {"ok": True, "agent_running": bool(running)})
 
             return self.send_json(404, {"error": "غير موجود."})
