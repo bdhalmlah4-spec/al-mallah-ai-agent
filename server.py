@@ -924,24 +924,138 @@ def _short_sources_block(results, limit=3):
     return ("المصادر: " + " • ".join(items)) if items else ""
 
 
-def _search_template_answer(message, results):
+
+# Intent: «من هم/مين/أسماء» asks WHO (names first), «كم/عدد» asks HOW
+# MANY. Live correction 2026-12-18: Abd asked «كم رئيس دولة...» then
+# corrected «بس أنا كان سؤالي لي من هم تمام مش كم مش كم عدد
+# المذكرات» — the reply led with «32 مذكرة» and no names. A names
+# intent (especially with a negated count) must never be answered
+# with a warrant total.
+_NAMES_PATTERNS = [r"من\s+هم", r"مين\s+هم", r"من\s+هي\s+أسماء",
+                   r"أسماء|اسماء|الأسماء|الاسماء", r"\bمين\b",
+                   r"قائمة\s+(ب)?(الأسماء|الاسماء|رؤساء|القادة)",
+                   r"اذكرهم|قولهم|قولي\s+مين|مين\s+دول"]
+_COUNT_PATTERNS = [r"\bكم\b", r"\bكام\b", r"عدد"]
+_NEGATED_COUNT = [r"مش\s+(كم|كام|عدد)", r"لا\s+(كم|كام|عدد)",
+                  r"مو\s+(كم|كام|عدد)", r"مش\s+عايز\s+(ال)?عدد"]
+
+
+def _search_intent(text):
+    """'names' | 'count' | 'both' | 'general' for a search question."""
+    t = str(text or "")
+    names = any(re.search(p, t) for p in _NAMES_PATTERNS)
+    count = any(re.search(p, t) for p in _COUNT_PATTERNS)
+    if names and any(re.search(p, t) for p in _NEGATED_COUNT):
+        return "names"
+    if names and count:
+        return "both"
+    if names:
+        return "names"
+    if count:
+        return "count"
+    return "general"
+
+
+# Known ICC-warrant figures, used ONLY to extract/classify names that
+# actually appear in source titles/snippets — never to invent a list.
+# Category distinguishes sitting heads from former heads, ministers
+# and military commanders, as Abd asked who they are.
+_KNOWN_WARRANT_NAMES = [
+    ("بوتين", ("بوتين", "putin"), "رئيس روسيا", "head_current"),
+    ("نتنياهو", ("نتنياهو", "netanyahu"), "رئيس وزراء إسرائيل", "head_current"),
+    ("عمر البشير", ("عمر البشير", "al-bashir", "al bashir"),
+     "رئيس السودان السابق", "head_former"),
+    ("دوترتي", ("دوترتي", "duterte"), "رئيس الفلبين السابق", "head_former"),
+    ("سيف الإسلام القذافي", ("سيف الإسلام", "saif al-islam"),
+     "نجل معمر القذافي", "other"),
+    ("غالانت", ("غالانت", "gallant"), "وزير دفاع إسرائيلي سابق", "minister"),
+    ("الضيف", ("الضيف", "deif"), "قائد عسكري في حماس", "military"),
+]
+_NAME_GROUP_LABELS = [
+    ("head_current", "رؤساء دول/حكومات حاليون"),
+    ("head_former", "رؤساء سابقون"),
+    ("minister", "وزراء"),
+    ("military", "قادة عسكريون"),
+    ("other", "آخرون"),
+]
+
+
+def _extract_known_names(results):
+    """Names actually present in source titles/snippets, grouped by
+    role. Year is attached only when a year appears near the name in
+    the source text itself."""
+    found = []
+    for r in results or []:
+        hay = str(r.get("title") or "") + " " + str(r.get("snippet") or "")
+        low = hay.lower()
+        for name, aliases, role, group in _KNOWN_WARRANT_NAMES:
+            if any(f["name"] == name for f in found):
+                continue
+            for alias in aliases:
+                idx = low.find(alias.lower())
+                if idx < 0:
+                    continue
+                window = hay[max(0, idx - 120):idx + 160]
+                ym = re.search(r"(19|20)\d\d", window)
+                found.append({"name": name, "role": role, "group": group,
+                              "year": ym.group(0) if ym else ""})
+                break
+    order = {g: i for i, (g, _l) in enumerate(_NAME_GROUP_LABELS)}
+    found.sort(key=lambda f: order.get(f["group"], 9))
+    return found
+
+
+def _names_lines(found):
+    lines = []
+    for group, label in _NAME_GROUP_LABELS:
+        items = [f for f in found if f["group"] == group]
+        if not items:
+            continue
+        rendered = "، ".join(
+            "%s (%s%s)" % (f["name"], f["role"],
+                           "، " + f["year"] if f["year"] else "")
+            for f in items)
+        lines.append(label + ": " + rendered + ".")
+    return lines
+
+
+def _search_template_answer(message, results, intent=None):
     """Short organized fallback: answer first, caveat, <=3 sources.
     Never a raw title/snippet/URL dump."""
     results = list(results or [])[:3]
     hay = " ".join(str(r.get("title") or "") + " " +
                    str(r.get("snippet") or "") for r in results)
     lines = []
+    intent = intent or _search_intent(message)
     if re.search(r"مذكرات|المحكمة الجنائية|icc", str(message or "") + hay, re.I):
-        lines.append("المصادر لا تثبت عددًا نهائيًا لرؤساء الدول الحاليين وحدهم.")
+        found = _extract_known_names(results)
         m = re.search(r"(\d{1,3})\s*مذكرة اعتقال معلنة لم تنفذ", hay)
-        if m:
-            lines.append("أحدث رقم ظاهر فيها: %s مذكرة اعتقال معلنة لم تُنفذ "
-                         "بعد، وليست كلها لرؤساء دول." % m.group(1))
-        names = [n for n in ("نتنياهو", "غالانت", "الضيف", "بوتين")
-                 if n in hay]
-        if names:
-            lines.append("ومن الأسماء المؤكدة في المصادر: " +
-                         "، ".join(names) + ".")
+        if intent == "names":
+            # WHO, not how many: names first, no warrant total at all.
+            if found:
+                lines.append("الأسماء المؤكدة في المصادر:")
+                lines.extend(_names_lines(found))
+                lines.append("دي الأسماء الظاهرة في المصادر دي، ومش بالضرورة "
+                             "قائمة كاملة بكل المطلوبين.")
+            else:
+                lines.append("المصادر اللي وصلت لها لا تذكر أسماء واضحة "
+                             "لرؤساء دول عليهم مذكرات، فمش هخترع أسماء.")
+        elif intent == "both":
+            if found:
+                lines.append("الأشخاص المؤكدون في المصادر: %d." % len(found))
+                lines.extend(_names_lines(found))
+                lines.append("والمصادر لا تثبت إن دي قائمة كاملة.")
+            else:
+                lines.append("المصادر لا تثبت عددًا نهائيًا ولا أسماء واضحة "
+                             "لرؤساء الدول الحاليين وحدهم.")
+        else:
+            lines.append("المصادر لا تثبت عددًا نهائيًا لرؤساء الدول الحاليين وحدهم.")
+            if m:
+                lines.append("أحدث رقم ظاهر فيها: %s مذكرة اعتقال معلنة لم تُنفذ "
+                             "بعد، وليست كلها لرؤساء دول." % m.group(1))
+            if found:
+                lines.append("ومن الأسماء المؤكدة في المصادر: " +
+                             "، ".join(f["name"] for f in found) + ".")
     else:
         lines.append("وجدت مصادر ذات صلة، لكنها لا تثبت إجابة كاملة "
                      "وحاسمة وحدها.")
@@ -961,17 +1075,25 @@ def _search_template_answer(message, results):
     return "\n".join(lines)
 
 
-def _polish_search_reply(text, message, results):
+def _polish_search_reply(text, message, results, intent=None):
     """Enforce the search-reply shape whatever synthesis returned:
     short, answer-first, no raw URLs/snippets/Breadcrumb/%-dumps,
     sources appended once as <=3 short-display links."""
     raw = str(text or "")
+    intent = intent or _search_intent(message)
+    if intent == "names":
+        # A names question answered with a warrant total (or without
+        # any extracted name) is the wrong answer: use the template.
+        found = _extract_known_names(results)
+        if re.search(r"\d{1,3}\s*مذكرة", raw) or \
+                (found and not any(f["name"] in raw for f in found)):
+            return _search_template_answer(message, results, intent)
     visible = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", raw)
     if (len(visible.split()) > 150 or "Breadcrumb" in raw
             or re.search(r"%D[0-9A-Fa-f]{2}", visible)
             or raw.strip().startswith("اللي لقيته في المصادر")
             or len(re.findall(r"https?://\S{60,}", raw)) >= 2):
-        return _search_template_answer(message, results)
+        return _search_template_answer(message, results, intent)
     lines = []
     for line in clean_user_reply(raw).splitlines():
         line = re.split(r"\bBreadcrumb\b", line)[0].strip()
@@ -990,7 +1112,7 @@ def _polish_search_reply(text, message, results):
     if len(words) > 110:
         body = " ".join(words[:110]).rstrip("،؛:") + "…"
     if len(body) < 25:
-        return _search_template_answer(message, results)
+        return _search_template_answer(message, results, intent)
     block = _short_sources_block(results)
     return body + ("\n" + block if block else "")
 
@@ -2525,6 +2647,10 @@ def _search_query_for(message, clarification=""):
     both = m + " " + str(clarification or "")
     if re.search(r"(رئيس|رؤساء).*(دولة|دول)", both) and \
             re.search(r"اعتقال|محكمة جنائية|محظور|ممنوع|سفر", both):
+        if _search_intent(both) in ("names", "both"):
+            return ("أسماء رؤساء الدول والحكومات عليهم مذكرات اعتقال "
+                    "المحكمة الجنائية الدولية ICC arrest warrants sitting "
+                    "heads of state names list")
         return ("رؤساء دول عليهم مذكرات اعتقال من المحكمة الجنائية الدولية "
                 "ICC arrest warrants sitting heads of state list")
     qtext = re.sub(r"^(بقول لك|بقولك|قول لي|قولي|ايه|إيه)\s+", "", m)
@@ -2573,6 +2699,32 @@ def _topic_guard(reply, message, conversation_id=None, image_attached=False):
     return out if len(out) >= 20 else ""
 
 
+
+def _is_intent_correction(message):
+    """«من هم مش كم عدد المذكرات» — a correction of the previous
+    question's intent, not a new topic."""
+    m = str(message or "")
+    return _search_intent(m) == "names" and len(m) <= 120 and \
+        bool(any(re.search(p, m) for p in _NEGATED_COUNT)
+             or re.search(r"سؤالي|قصدي|أقصد|اقصد", m))
+
+
+def _previous_user_question(conversation_id, current):
+    rows = q("SELECT body FROM messages "
+             "WHERE COALESCE(conversation_id,'default')=? AND role='user' "
+             "ORDER BY id DESC LIMIT 6",
+             (_conversation_key(conversation_id),))
+    skipped_current = False
+    for row in rows:
+        body = str(row["body"] or "").strip()
+        if not skipped_current and body == str(current or "").strip():
+            skipped_current = True
+            continue
+        if body and not _is_confirmation(body) and not _is_negation(body):
+            return body
+    return ""
+
+
 def _current_search_answer(message, deadline=None, clarification="",
                            conversation_id=None):
     """Direct current-question path: one chained search (Google ->
@@ -2593,7 +2745,8 @@ def _current_search_answer(message, deadline=None, clarification="",
         reply = ("بحثت، لكن لم أجد مصدرًا موثوقًا ذا صلة واضحة، "
                  "فمش هجزم برقم أو معلومة غير ثابتة.")
         return (reply, plan, [], "search", 0, 0, 0.0)
-    template = _search_template_answer(message, results)
+    intent = _search_intent(str(message or "") + " " + str(clarification or ""))
+    template = _search_template_answer(message, results, intent)
     if not provider_configured():
         return (template, plan, [], "search", 0, 0, 0.0)
     sources = "\n".join(
@@ -2606,9 +2759,19 @@ def _current_search_answer(message, deadline=None, clarification="",
         "جاوب بالعربي في 4-6 سطور كحد أقصى وبحد أقصى 90 كلمة، من المصادر "
         "دي بس، من غير Markdown ومن غير نجوم ومن غير روابط ومن غير قائمة "
         "مصادر ومن غير أي موضوع تاني. ابدأ بالإجابة المباشرة في أول سطرين. "
-        "لو السؤال عن عدد أو أسماء، قول العدد والأسماء بس لو المصادر "
-        "بتثبتهم فعلًا، ولو المصادر مش حاسمة قول إن العدد مش ثابت منها "
-        "واذكر أمثلة مؤكدة فقط. النتائج التاريخية أو عن أشخاص متوفين لا "
+        + ("السؤال عن الأسماء (من هم) مش عن العدد: ابدأ بقائمة الأسماء "
+           "المؤكدة في المصادر (الاسم + المنصب/الدولة + سنة المذكرة إن "
+           "ظهرت)، وميّز رؤساء الدول/الحكومات الحاليين عن السابقين وعن "
+           "الوزراء والقادة العسكريين، وممنوع تبدأ بعدد إجمالي للمذكرات "
+           "أو تذكره. لو القائمة مش كاملة قول «الأسماء المؤكدة في "
+           "المصادر». " if intent == "names" else
+           "السؤال عن العدد والأسماء معًا: ابدأ بعدد الأشخاص المؤكدين في "
+           "المصادر ثم الأسماء (الاسم + المنصب/الدولة)، وميّز الحاليين عن "
+           "السابقين والوزراء والعسكريين، ولا تخلط عدد المذكرات بعدد "
+           "الأشخاص. " if intent == "both" else
+           "لو السؤال عن عدد، قول العدد بس لو المصادر بتثبته فعلًا، ولو "
+           "مش حاسمة قول إن العدد مش ثابت منها واذكر أمثلة مؤكدة فقط. ")
+        + "النتائج التاريخية أو عن أشخاص متوفين لا "
         "تتقدم كإجابة حالية. ممنوع نسخ العناوين أو المقتطفات حرفيًا.\n"
         "السؤال: " + str(message)[:300]
         + ("\nالتوضيح المؤكد من المستخدم: " + clarification[:300] if clarification else "")
@@ -2627,7 +2790,7 @@ def _current_search_answer(message, deadline=None, clarification="",
         cost = record_usage(provider, row["model"], inp, out)
         reply = _topic_guard(text, message, conversation_id)
         if reply:
-            return (_polish_search_reply(reply, message, results),
+            return (_polish_search_reply(reply, message, results, intent),
                     plan, [], provider, inp, out, cost)
     except Exception as e:
         record_error("تعذّر تلخيص البحث الحالي",
@@ -2882,6 +3045,15 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
                                               clarification=clarification,
                                               conversation_id=conversation_id)
             message = original + "\n(المستخدم أكد التوضيح: " + clarification + ")"
+    # Intent correction («من هم مش كم»): resume the previous search
+    # question in this conversation with the corrected intent.
+    if not image_base64 and _is_intent_correction(message):
+        previous = _previous_user_question(conversation_id, message)
+        if previous and _needs_current_search(previous):
+            _ctx.effective_message = previous
+            return _current_search_answer(previous, deadline=deadline,
+                                          clarification=message,
+                                          conversation_id=conversation_id)
     # Current/numeric/news questions search directly, even without
     # «ابحث», unless they reference the previous image (handled above)
     # or are task-like work for the planner.
