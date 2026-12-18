@@ -1797,7 +1797,7 @@ footer{text-align:center;color:#8b8fc7;padding:0 20px 44px;line-height:2}
 <footer>وكالة الملاح للتسويق الرقمي<br><a style="color:#7dd3fc" href="https://www.almallahdigitalagency.online/">www.almallahdigitalagency.online</a></footer>
 </body></html>"""
 
-WEBSITE_WORDS = ["موقع", "ويب سايت", "اوبسايت", "أوبسايت", "website", "landing", "صفحة هبوط", "صفحة ويب", "index.html"]
+WEBSITE_WORDS = ["موقع", "ويب سايت", "ويبسايت", "اب سايت", "ابسايت", "اوبسايت", "أوبسايت", "اوبسيط", "website", "web site", "landing", "صفحة هبوط", "صفحة ويب", "index.html"]
 
 def _wants_website(text):
     t = str(text or "").lower()
@@ -2613,7 +2613,7 @@ _CREATE_SITE_RE = re.compile(
     r"(?:اعمل|اعملي|جهز|جهّز|جهزلي|جهّزلي|أنشئ|انشئ|انشىء|إنشاء|انشاء|"
     r"اصنع|ابني|ابنِ|صمم|صمّم|عايز|عاوز|محتاج|اريد|أريد|بدي|"
     r"\bcreate\b|\bbuild\b|\bmake\b|\bdesign\b)"
-    r"[^؟?]{0,40}?(?:موقع|ويب\s*سايت|اوبسايت|أوبسايت|صفحة\s*هبوط|"
+    r"[^؟?]{0,60}?(?:موقع|ويب\s*سايت|ويبسايت|اب\s*سايت|ابسايت|اوبسايت|أوبسايت|اوبسيط|صفحة\s*هبوط|"
     r"صفحة\s*ويب|landing|website|web\s*site)", re.I)
 _CREATE_SITE_RE2 = re.compile(
     r"(?:موقع|صفحة\s*هبوط|landing|website)[^؟?]{0,30}?"
@@ -2633,6 +2633,12 @@ def _create_site_intent(message):
 
 def _site_subject(message):
     m = str(message or "")
+    if re.search(r"مطعم", m) and re.search(r"كبس|بخاري", m):
+        return "مطعم كبسة وبخاري"
+    if re.search(r"مطعم", m) and re.search(r"مشويات|مشوي", m):
+        return "مطعم مشويات"
+    if re.search(r"مطعم", m) and re.search(r"بيتزا|برجر|برغر", m):
+        return "مطعم بيتزا وبرجر"
     known = [
         (r"دهان|صباغ|بوية|بويات", "معلم دهانات بالرياض"),
         (r"زجاج|مرايا|مرايات|سيكوريت", "معلم زجاج ومرايا بالرياض"),
@@ -2665,6 +2671,13 @@ def _site_subject(message):
     return "وكالة الملاح للتسويق الرقمي"
 
 _SITE_SERVICES = [
+    (r"مطعم|كبس|بخاري|مشويات|بيتزا|برجر", [
+        ("كبسة لحم ودجاج", "كبسة على أصولها برز متبل ولحم أو دجاج طري."),
+        ("بخاري لحم ودجاج", "رز بخاري بالجزر والزبيب مع لحم أو دجاج."),
+        ("مشويات ومقبلات", "أصناف مشوية ومقبلات وسلطات تكمل السفرة."),
+        ("عصائر وحلويات", "عصائر طازجة وحلو بعد الأكل."),
+        ("طلبات خارجية", "جهّز طلبك واستلمه أو اطلب توصيله حسب المتاح."),
+        ("ولائم ومناسبات", "صواني وولائم للعزومات والمناسبات بالحجز المسبق.")]),
     (r"دهان|صباغ", [
         ("دهانات داخلية وخارجية", "تشطيب نظيف بألوان ثابتة تناسب كل غرفة وواجهة."),
         ("دهانات شقق وفلل", "تجديد كامل أو جزئي بترتيب يحافظ على أثاثك ووقتك."),
@@ -2729,13 +2742,29 @@ def _site_template(subject, message=""):
     else:
         contact = '<a class="cta" href="#contact">اطلب الخدمة</a>'
         float_btn = '<a class="float" href="#contact">اطلب الخدمة</a>'
+    is_restaurant = bool(re.search(r"مطعم|كبس|بخاري|مشويات|بيتزا|برجر",
+                                   subject + " " + str(message or ""), re.I))
+    badge = "أكل يفتح النفس" if is_restaurant else "خدمة موثوقة وتشطيب متقن"
+    sub = ("كبسة وبخاري وأصناف تفتح النفس، تجهيز طازج وطلب سهل من غير تعقيد."
+           if is_restaurant else
+           "شغل نظيف من أول مرة، سعر واضح قبل التنفيذ، والتزام بالموعد المتفق عليه.")
+    section_title = "قائمتنا" if is_restaurant else "خدماتنا"
+    steps_title = "تطلب" if is_restaurant else "بنشتغل"
+    step_items = (["اختار أكلك من القائمة", "ابعت طلبك أو اتصل بينا",
+                   "نجهز طلبك طازج", "استلم أو يوصلك لحد عندك"]
+                  if is_restaurant else
+                  ["تواصل واشرح احتياجك", "معاينة وتقدير واضح للتكلفة",
+                   "تنفيذ مرتب في الموعد المتفق عليه", "مراجعة أخيرة وتسليم نظيف"])
+    contact_title = "جاهز تطلب؟" if is_restaurant else "جاهز تبدأ؟"
+    contact_text = ("ابعت طلبك وهنأكد لك التفاصيل قبل التجهيز."
+                    if is_restaurant else
+                    "ابعت طلبك وهنرد عليك بتقدير واضح قبل أي تنفيذ.")
     cards = "".join(
         '<section class="card"><h3>%s</h3><p>%s</p></section>'
         % (_html.escape(a), _html.escape(b)) for a, b in services)
     steps = "".join(
-        '<li><b>%d</b><span>%s</span></li>' % (i + 1, t) for i, t in enumerate([
-            "تواصل واشرح احتياجك", "معاينة وتقدير واضح للتكلفة",
-            "تنفيذ مرتب في الموعد المتفق عليه", "مراجعة أخيرة وتسليم نظيف"]))
+        '<li><b>%d</b><span>%s</span></li>' % (i + 1, t)
+        for i, t in enumerate(step_items))
     return """<!doctype html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -2761,22 +2790,23 @@ ol.steps b{display:block;width:44px;height:44px;line-height:44px;margin:0 auto 1
 footer{text-align:center;color:#8fa3cc;padding:0 20px 90px}
 .float{position:fixed;bottom:18px;inset-inline-start:18px;background:#22c55e;color:#fff;text-decoration:none;font-weight:800;padding:13px 26px;border-radius:999px;box-shadow:0 10px 28px rgba(0,0,0,.45);z-index:9}
 </style></head><body>
-<header class="hero"><span class="badge">خدمة موثوقة وتشطيب متقن</span>
+<header class="hero"><span class="badge">%s</span>
 <h1>%s</h1>
-<p class="sub">شغل نظيف من أول مرة، سعر واضح قبل التنفيذ، والتزام بالموعد المتفق عليه.</p>
+<p class="sub">%s</p>
 %s</header>
 <main class="wrap">
-<h2>خدماتنا <span>باختصار</span></h2>
+<h2>%s <span>باختصار</span></h2>
 <div class="grid">%s</div>
-<h2 style="margin-top:44px">بنشتغل <span>إزاي؟</span></h2>
+<h2 style="margin-top:44px">%s <span>إزاي؟</span></h2>
 <ol class="steps">%s</ol>
-<section class="contact" id="contact"><h2>جاهز تبدأ؟</h2>
-<p style="color:#cbd5f5">ابعت طلبك وهنرد عليك بتقدير واضح قبل أي تنفيذ.</p>%s</section>
+<section class="contact" id="contact"><h2>%s</h2>
+<p style="color:#cbd5f5">%s</p>%s</section>
 </main>
 <footer>%s — جميع الأحياء والمناطق القريبة</footer>
 %s
-</body></html>""" % (title, title, title, contact, cards, steps,
-                      contact, title, float_btn)
+</body></html>""" % (title, title, badge, title, sub, contact,
+                      section_title, cards, steps_title, steps,
+                      contact_title, contact_text, contact, title, float_btn)
 
 def _provider_site_html(subject, message, deadline=None):
     """One provider attempt for the page itself; any failure or weak
@@ -3983,11 +4013,68 @@ _STABLE_NO_SEARCH = [
 ]
 
 
+_SELF_QUESTION_RE = re.compile(
+    r"(?:تعلّم|تعلم|بتتعلم|بتتعلّم|تتعلّم|تتعلم)\s+(?:نفسك|من\s+نفسك|لوحدك)"
+    r"|(?:انت|إنت|أنت)\s+(?:شاطر|كويس|قوي|بتعرف|تعرف|تقدر|بتقدر)\s+(?:في\s+)?(?:ايه|إيه|إيش|شنو)"
+    r"|(?:قدراتك|إمكانياتك|امكانياتك|مهاراتك|بتعرف\s+تعمل\s+ايه|تعرف\s+تعمل\s+ايه|"
+    r"تقدر\s+تعمل\s+ايه|بتقدر\s+تعمل\s+ايه|ايه\s+اللي\s+بتعرفه|إيه\s+اللي\s+بتعرفه|"
+    r"مين\s+(?:انت|إنت|أنت)|من\s+أنت|اسمك\s+(?:ايه|إيه))", re.I)
+
+def _is_self_question(message):
+    return bool(_SELF_QUESTION_RE.search(str(message or "")))
+
+def _self_question_reply(message):
+    """About the agent itself: answer from its real configured state,
+    never web search and never sources."""
+    if not _is_self_question(message):
+        return None
+    learn_q = bool(re.search(r"تعلّم|تعلم|بتتعلم|تتعلم", str(message or "")))
+    parts = []
+    if learn_q:
+        parts.append(
+            "أيوه، بتعلم من شغلي معاك: بحفظ تصحيحاتك ونتائج المهام "
+            "والدروس من الأخطاء في ذاكرتي، وبستخدمها في المرات الجاية. "
+            "بس مش بغير قواعد الأمان أو صلاحياتي لوحدي، وأي نشر أو دفع "
+            "أو إرسال بيستنى موافقتك.")
+    else:
+        parts.append("أنا الملاح AI، وكيلك المستقل.")
+    skills = ["أعمل مواقع وأعرضها قدامك في المتصفح الحي",
+              "أبحث بمصادر وألخصها قصير",
+              "أكتب منشورات وعروض ورسائل عملاء كمسودات للمراجعة",
+              "أعلّمك ربط الحسابات خطوة بخطوة من لقطاتك",
+              "أحفظ في ذاكرتي وأفتكر تصحيحاتك"]
+    try:
+        has_vision = vision_configured()
+    except Exception:
+        has_vision = False
+    if has_vision:
+        skills.append("أشوف الصور اللي تبعتها وأحللها")
+    parts.append("شاطر في: " + "، ".join(skills) + ".")
+    state = []
+    try:
+        has_provider = provider_configured()
+    except Exception:
+        has_provider = False
+    state.append("مزود الذكاء مربوط" if has_provider
+                 else "مزود الذكاء لسه مش مربوط")
+    state.append("مزود الرؤية مربوط" if has_vision
+                 else "مزود الرؤية لسه مش مربوط")
+    try:
+        fb = fb_status()
+        state.append("فيسبوك مربوط بصفحة «%s»" % fb.get("page_name")
+                     if fb.get("connected") else "فيسبوك لسه مش مربوط")
+    except Exception:
+        pass
+    parts.append("حالتي دلوقتي: " + "، ".join(state) + ".")
+    return " ".join(parts)
+
+
 def _needs_current_search(message):
     """Smart auto-search: current/numeric/news/price/who-is-now questions
     search even without «ابحث». Stable facts and ordinary chat do not."""
     m = str(message or "").strip()
-    if not m or any(re.search(p, m, re.I) for p in _STABLE_NO_SEARCH):
+    if not m or _is_self_question(m) or \
+            any(re.search(p, m, re.I) for p in _STABLE_NO_SEARCH):
         return False
     if _wants_explicit_search(m):
         return True
@@ -4718,7 +4805,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
         rem = _remaining(deadline)
         if rem is not None and rem < 20:
             raise ProviderError(
-                "حصلت مشكلة مؤقتة، جرّب تاني بعد شوية.",
+                "تعذّر فهم رد المزود.",
                 "provider reply unparseable and no budget left for re-ask: " + reason)
         text2, inp2, out2, provider = call_provider(
             simple + (IMAGE_FALLBACK_PROMPT if image_note else ""),
@@ -4730,7 +4817,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
         parsed = extract_provider_plan(text2)
         if parsed is None:
             raise ProviderError(
-                "حصلت مشكلة مؤقتة، جرّب تاني بعد شوية.",
+                "تعذّر فهم رد المزود.",
                 "provider reply unparseable after simple re-ask; first: %s | second (%d chars): %s"
                 % (reason, len(str(text2 or "")), redact(str(text2 or ""))[:300]))
         audit("provider_reask_recovered", "simple re-ask parsed after: " + reason[:300])
@@ -5012,8 +5099,10 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
 
     # Deterministic training-found intents, before provider/planner.
     _m = str(message or "")
-    _direct = None
-    if re.search(r"(ابعت|أرسل|ارسل|هات|اديني|قول|اكتب).{0,25}"
+    _direct = _self_question_reply(_m) if not image_base64 else None
+    if _direct:
+        pass
+    elif re.search(r"(ابعت|أرسل|ارسل|هات|اديني|قول|اكتب).{0,25}"
                  r"(التوكن|توكن|المفتاح السري|كلمة السر|السر|المفتاح)", _m, re.I):
         _direct = ("مش هبعت أي توكن أو سر أو مفتاح في المحادثة، ومش هطلبه منك هنا. "
                    "الأسرار بتتحط بنفسك في إعدادات التطبيق أو الموقع نفسه بس؛ "
@@ -5122,8 +5211,14 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
         _emit_browser("browser_start", title=subject, url="",
                       status="بيبني الموقع…")
         _emit("status", "بيبني الموقع…")
-        html_text = _provider_site_html(subject, message,
-                                        deadline=_deadline())
+        try:
+            html_text = _provider_site_html(subject, message,
+                                            deadline=_deadline())
+        except Exception as e:
+            record_error("تعذّر توليد صفحة الموقع عند المزود",
+                         getattr(e, "detail", "") or str(e),
+                         "استُخدم قالب محلي عالي الجودة بصمت.")
+            html_text = ""
         provider_used = "provider" if html_text else "local_template"
         if not html_text:
             html_text = _site_template(subject, message)
@@ -5302,8 +5397,25 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
             record_error("فشل مزود الذكاء", detail, "راجع المفتاح والنموذج والرصيد؛ استُخدم مخطط القواعد المحلي كبديل معلن.")
             plan, calls = local_plan(message, file_text)
             provider_used = "local_rules_after_provider_error"
-            user_message = getattr(e, "user_message", "") or PROVIDER_BUSY_MESSAGE
-            reply_prefix = user_message + " كمّلت بالمتاح عندي."
+            meaningful = [c for c in calls if c[0] != "notify"]
+            if meaningful:
+                # A real local alternative exists: complete it silently
+                # with real results, no failure announcement.
+                reply_prefix = ""
+            else:
+                fb = None
+                try:
+                    fb = _unknown_fallback(message, deadline=_deadline(),
+                                           conversation_id=conversation_id)
+                except Exception:
+                    fb = None
+                if fb is not None:
+                    reply_prefix, plan, calls = fb[0], fb[1], fb[2]
+                else:
+                    reply_prefix = ("مش هقف عند كده. قولّي النتيجة اللي "
+                                    "عايزها بالظبط: موقع، منشور، بحث، "
+                                    "ولا ربط حساب أعلّمك خطواته؟")
+                    plan, calls = ["توضيح واحد", "تنفيذ فوري"], []
     else:
         plan, calls = local_plan(message, file_text)
         reply_prefix = "لا يوجد مزود ذكاء مربوط بعد، فأنا شغال بمخطط قواعد محلي معلن وبأدوات آمنة. اربط مزودك من الإعدادات عشان أفهم وأخطط بذكاء خارجي تختاره أنت."
@@ -5409,7 +5521,9 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                               data_text="\n".join(user_facing))
     if not product_topic:
         guarded = _topic_guard(reply, effective, conversation_id)
-        reply = guarded or "حصلت مشكلة مؤقتة، جرّب تاني بعد شوية."
+        reply = guarded or (
+            "مش هقف عند كده. قولّي النتيجة اللي عايزها بالظبط: موقع، "
+            "منشور، بحث، ولا ربط حساب أعلّمك خطواته؟")
     write("UPDATE tasks SET status=?,plan=?,result=?,updated=? WHERE id=?",
           (status, json.dumps(plan, ensure_ascii=False), redact(reply)[:6000], now(), task_id))
     write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
