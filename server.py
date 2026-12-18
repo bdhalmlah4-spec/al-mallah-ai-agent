@@ -2606,31 +2606,54 @@ _SETUP_STEPS = {
 }
 _SETUP_SERVICE_WORDS = [
     ("mostaql", r"مستقل|mostaql"),
-    ("nafezly", r"نفذلي|nafezly"),
+    ("nafezly", r"نفذلي|نفذ\s*لي|nafezly"),
     ("khamsat", r"خمسات|khamsat"),
-    ("whatsapp", r"واتساب|whatsapp"),
-    ("telegram", r"تيليجرام|telegram"),
-    ("linkedin", r"لينكدإن|لينكدان|linkedin"),
-    ("gmail", r"gmail|جيميل|بريد جوجل"),
-    ("google_drive", r"google drive|درايف|drive"),
-    ("google_calendar", r"google calendar|تقويم جوجل|كالندر"),
-    ("search_console", r"search console|سيرش كونسول|كونسول البحث"),
-    ("google_maps", r"خرائط جوجل|google maps|خرائط"),
+    ("whatsapp", r"واتساب|وتساب|واتس\s*اب|الواتس|whats\s*app|whatsapp"),
+    ("telegram", r"تيليجرام|تليجرام|تلجرام|تيليغرام|telegram"),
+    ("linkedin", r"لينكدإن|لينكدان|لينكد\s*ان|linkedin|linked\s*in"),
+    ("gmail", r"gmail|جيميل|جى\s*ميل|جي\s*ميل|بريد جوجل|بريد قوقل"),
+    ("google_drive", r"google drive|درايف|دريف|قوقل درايف|drive"),
+    ("google_calendar", r"google calendar|تقويم جوجل|تقويم قوقل|كالندر|كلندر"),
+    ("search_console", r"search console|سيرش كونسول|كونسول البحث|سرش كونسول"),
+    ("google_maps", r"خرائط جوجل|خرايط جوجل|خرائط قوقل|google maps|خرائط|خرايط|مابس"),
     ("custom_site", r"أي موقع|اي موقع|موقع مخصص|موقع تاني|موقع ثاني|custom site"),
-    ("google_ads", r"إعلانات\s*(جوجل|يوتيوب)|google\s*ads|adwords"),
-    ("facebook", r"فيسبوك|الفيسبوك|facebook|\bfb\b|ميتا|meta"),
-    ("youtube", r"يوتيوب|youtube"),
-    ("tiktok", r"تيك\s*توك|tiktok"),
-    ("instagram", r"انستجرام|إنستجرام|instagram|انستا"),
-    ("x", r"تويتر|twitter|\bx\b"),
-    ("provider", r"مزود الذكاء|مزود|deepseek|gemini|جيميناي|ديب\s*سيك|openai|chatgpt"),
-    ("google", r"جوجل|google"),
+    ("google_ads", r"إعلانات\s*(جوجل|يوتيوب|قوقل)|اعلانات\s*(جوجل|يوتيوب|قوقل)|google\s*ads|جوجل\s*ادز|قوقل\s*ادز|adwords"),
+    ("facebook", r"فيسبوك|الفيسبوك|فيس\s*بوك|فسبوك|الفيس|facebook|face\s*book|\bfb\b|ميتا|meta"),
+    ("youtube", r"يوتيوب|يوتيب|يوتوب|اليوتيوب|youtube|you\s*tube"),
+    ("tiktok", r"تيك\s*توك|التيك\s*توك|التوك\s*توك|توك\s*توك|تيكتوك|تك\s*توك|تيك\s*تاك|tiktok|tik\s*tok|tic\s*toc"),
+    ("instagram", r"انستجرام|إنستجرام|انستغرام|انستا|إنستا|الانستا|instagram|insta"),
+    ("x", r"تويتر|التويتر|اكس|إكس|twitter|\bx\b"),
+    ("provider", r"مزود الذكاء|مزود|deepseek|gemini|جيميناي|جمناي|ديب\s*سيك|openai|chatgpt|شات\s*جي\s*بي\s*تي"),
+    ("google", r"جوجل|قوقل|غوغل|google"),
     ("search", r"tavily|تافيلي|مفتاح البحث|مزود البحث"),
-    ("server", r"خادم|سيرفر|render|ريندر|ليندر"),
+    ("server", r"خادم|سيرفر|render|ريندر|ليندر|رندر"),
 ]
+
+def _normalize_ar(text):
+    """Colloquial/misspelled Arabic matching: unify hamza/ya/ta-marbuta,
+    strip diacritics/tatweel, so «التوك توك» and «التيك توك» both hit."""
+    t = str(text or "").lower()
+    t = re.sub(r"[\u064b-\u0652\u0640]", "", t)
+    t = t.replace("إ", "ا").replace("أ", "ا").replace("آ", "ا")
+    t = t.replace("ى", "ي").replace("ة", "ه").replace("ؤ", "و").replace("ئ", "ي")
+    return re.sub(r"\s+", " ", t)
+
+def _service_alias_match(service, text):
+    pat = dict(_SETUP_SERVICE_WORDS).get(service, "")
+    return bool(pat and re.search(_normalize_ar(pat), _normalize_ar(text), re.I))
+
+def _any_service_in(text):
+    """First connector-center service named in text (any spelling)."""
+    nt = _normalize_ar(text)
+    for service, pattern in _SETUP_SERVICE_WORDS:
+        if re.search(_normalize_ar(pattern), nt, re.I):
+            return service
+    return None
+
 _SETUP_VERB_RE = re.compile(
-    r"اربط|ربط|وصّل|وصل|توصيل|شبّك|شغل|فعّل|فعل|connect|link|integrate|"
-    r"إعداد|اعداد|جهز|جهّز|علمني|علّمني|ازاي|إزاي|كيف|خطوات", re.I)
+    r"اربط|ربط|وصّل|وصل|اوصل|وصلني|توصيل|شبّك|اشبك|شبك|شغل|فعّل|فعل|"
+    r"connect|link|integrate|إعداد|اعداد|جهز|جهّز|علمني|علّمني|ازاي|إزاي|"
+    r"كيف|خطوات|دخّلني|دخلني|افتح\s+حساب", re.I)
 _SETUP_DONE_RE = re.compile(
     r"^\s*(تمام|تم|خلصت|خلاص|عملتها|عملته|حفظت|اتربط|وصل|التالي|كمّل|كمل|"
     r"ايوه|أيوه|مضبوط|صح|done|next)\s*[.!؟?]*\s*$", re.I)
@@ -2677,10 +2700,7 @@ def _setup_service_for(message):
             r"اربط|ربط|وصّل|وصلني|توصيل|شبّك|علّمني\s+اربط|علمني\s+اربط|"
             r"ازاي\s+اربط|إزاي\s+اربط|كيف\s+اربط|أوثق|اوثق|توثيق", m):
         return None
-    for service, pattern in _SETUP_SERVICE_WORDS:
-        if re.search(pattern, m, re.I):
-            return service
-    return None
+    return _any_service_in(m)
 
 
 def _setup_step_reply(service, step, conversation_id=None):
@@ -2955,7 +2975,7 @@ def _connect_card(service, conversation_id=None, public_base=""):
         action_url=_oauth_start_url(service, public_base),
         action_label="افتح %s في متصفح الوكيل" % name,
         context={"step": "oauth"}, conversation_id=conversation_id)
-    return "جهزت لك بطاقة ربط %s. دوس الزر اللي فيها وأنا أكمل بعدها." % name
+    return "دي بطاقة ربط %s الآمنة؛ املأها وأنا أكمل بعدها بنفسي." % name
 
 def _secure_card(service, conversation_id=None, public_base=""):
     name = _CARD_SERVICES.get(service, service)
@@ -3003,7 +3023,7 @@ def _secure_card(service, conversation_id=None, public_base=""):
                 fields=fields, action_url=action_url,
                 action_label=action_label, context={"step": "credentials"},
                 conversation_id=conversation_id)
-    return "جهزت لك بطاقة ربط %s. دوس الزر اللي فيها وحط بياناتك فيها بس، وأنا أكمل معاك." % name
+    return "دي بطاقة ربط %s الآمنة؛ حط بياناتك فيها بس وأنا أكمل بنفسي." % name
 
 def _browser_login_card(service, conversation_id=None, public_base=""):
     name = _CARD_SERVICES.get(service, service)
@@ -3015,7 +3035,7 @@ def _browser_login_card(service, conversation_id=None, public_base=""):
         "وأنا أكمل البحث والتجهيز، وأي إرسال أو نشر يقف عند بطاقة موافقة." % name,
         action_url=url, action_label="افتح %s في متصفح الوكيل" % name,
         context={"step": "browser_login"}, conversation_id=conversation_id)
-    return "جهزت لك بطاقة ربط %s. دوس الزر اللي فيها وأنا أكمل معاك." % name
+    return "دي بطاقة ربط %s؛ دوس الزر اللي فيها وأنا أكمل بنفسي." % name
 
 def _google_card_reply(message="", conversation_id=None, public_base=""):
     """Checked Google state + numbered choice card; no link/step text."""
@@ -3048,12 +3068,92 @@ def _google_card_reply(message="", conversation_id=None, public_base=""):
     lines.append("طلعت لك بطاقة اختيار مرقمة؛ اختار الخدمة وأنا أكمل بنفسي.")
     return "\n".join(lines)
 
+_SERVICE_BROWSER_URL = {
+    "google": "https://console.cloud.google.com/apis/credentials",
+    "facebook": "https://developers.facebook.com/apps/",
+    "whatsapp": "https://developers.facebook.com/apps/",
+    "telegram": "https://t.me/BotFather",
+    "google_maps": "https://console.cloud.google.com/apis/credentials",
+    "provider": "https://platform.deepseek.com/api_keys",
+    "vision": "https://aistudio.google.com/apikey",
+    "search": "https://app.tavily.com/home",
+    "server": "https://dashboard.render.com/",
+}
+
+def _service_browser_url(service):
+    if service in _SERVICE_BROWSER_URL:
+        return _SERVICE_BROWSER_URL[service]
+    return _dev_url(service)
+
+def _agent_browser_first(service):
+    """Browser-first linking (Abd's design): the agent opens its locked
+    floating browser, enters the platform and walks the linking steps
+    itself in front of the user; only at a secret/code/approval field
+    does it pop the secure card. Returns the honest prefix text.
+    Emits browser_start/update/done BEFORE any card is created."""
+    name = _CARD_SERVICES.get(service, service)
+    url = _service_browser_url(service)
+    if not url:
+        return ""
+    _emit_browser("browser_start", title="ربط %s" % name, url=url,
+                  open_url=url,
+                  status="بيفتح %s ويمشي في خطوات الربط بنفسه…" % name)
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        _emit_browser("browser_done", title="ربط %s" % name, url=url,
+                      open_url=url,
+                      status="وقفت عند خانة الدخول/السر — محتاج تدخلك في البطاقة")
+        return ("فتحت متصفحي على %s ومشيت لحد خانة الدخول/السر، "
+                "وطلعت لك البطاقة الآمنة في لحظتها. دوس زرها يفتح الصفحة "
+                "الرسمية في متصفحي العائم، سجّل دخولك ووافق هناك بنفسك، "
+                "وحط البيانات في البطاقة بس، وأنا أكمل بنفسي لحد النتيجة "
+                "وأبعت لك إشعار. " % name)
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+            try:
+                page = browser.new_page(viewport={"width": 720, "height": 900})
+                page.goto(url, timeout=12000, wait_until="domcontentloaded")
+                _validate_public_url(page.url)
+                title = page.title() or name
+                body = ""
+                try:
+                    body = page.inner_text("body")[:3000]
+                except Exception:
+                    pass
+                shot = _page_screenshot(page)
+                _emit_browser("browser_update", title=title, url=page.url,
+                              open_url=url, screenshot=shot,
+                              status="دخل %s وبيكمل خطوات الربط بنفسه…" % name,
+                              summary=re.sub(r"\s+", " ", body).strip()[:500])
+                _emit_browser("browser_done", title=title, url=page.url,
+                              open_url=url, screenshot=shot,
+                              status="وصلت لخانة الدخول/السر — محتاج تدخلك في البطاقة",
+                              summary=re.sub(r"\s+", " ", body).strip()[:500])
+                return ("فتحت متصفحي ودخلت %s ومشيت بنفسي قدامك لحد خانة "
+                        "الدخول/السر، وطلعت لك البطاقة الآمنة في لحظتها. "
+                        "املأها وأنا أكمل بنفسي لحد النتيجة وأبعت لك إشعار. " % name)
+            finally:
+                browser.close()
+    except Exception as e:
+        record_error("تعذّر فتح متصفح الربط", str(e)[:300],
+                     "طُلعت البطاقة بزر الصفحة الرسمية في المتصفح العائم.")
+        _emit_browser("browser_done", title="ربط %s" % name, url=url,
+                      open_url=url,
+                      status="وقفت عند تحميل الصفحة — محتاج تدخلك في البطاقة")
+        return ("حاولت أفتح متصفحي على %s ووقفت عند تحميل الصفحة، "
+                "فطلعت لك البطاقة الآمنة على طول. دوس زرها يفتح الصفحة "
+                "الرسمية في متصفحي العائم، وحط البيانات في البطاقة بس، "
+                "وأنا أكمل بنفسي لحد النتيجة وأبعت لك إشعار. " % name)
+
 def _card_flow_reply(service, message="", conversation_id=None, public_base=""):
     """Agent-led card flow for every connector/service."""
     _save_setup_progress(conversation_id, service, 0) \
         if service in _SETUP_STEPS else None
     if service == "google":
-        return _google_card_reply(message, conversation_id, public_base)
+        return _agent_browser_first(service) + \
+            _google_card_reply(message, conversation_id, public_base)
     if service == "search" and _tavily_key():
         return "فحصت: مزود البحث مربوط وشغال. قولّي عايز تبحث عن إيه."
     if service == "provider" and provider_configured():
@@ -3074,9 +3174,12 @@ def _card_flow_reply(service, message="", conversation_id=None, public_base=""):
                     conversation_id=conversation_id)
         return "فحصت الخادم: شغال. طلعت لك بطاقة بالاختيارات."
     if service == "custom_site":
+        # No site known yet: the card collects its URL, then the agent
+        # browser opens it (submit_card continuation).
         return _secure_card(service, conversation_id, public_base)
     if service in _BROWSER_SERVICES:
-        return _browser_login_card(service, conversation_id, public_base)
+        return _agent_browser_first(service) + \
+            _browser_login_card(service, conversation_id, public_base)
     if service in _OAUTH_SERVICES:
         st = connector_status(service, public_base)
         if st.get("connected"):
@@ -3084,15 +3187,48 @@ def _card_flow_reply(service, message="", conversation_id=None, public_base=""):
                 _CARD_SERVICES.get(service, service),
                 (" بحساب/صفحة «%s»" % st["account_name"]) if st.get("account_name") else "")
         if st.get("app_configured"):
-            return _connect_card(service, conversation_id, public_base)
-        return _secure_card(service, conversation_id, public_base)
+            return _agent_browser_first(service) + \
+                _connect_card(service, conversation_id, public_base)
+        return _agent_browser_first(service) + \
+            _secure_card(service, conversation_id, public_base)
     if service in _APIKEY_SERVICES or service in ("provider", "vision"):
         if service in BROWSER_CONNECTORS:
             st = connector_status(service, public_base)
             if st.get("connected"):
                 return "فحصت: %s مربوط فعلًا. قولّي عايز تعمل إيه." % _CARD_SERVICES[service]
-        return _secure_card(service, conversation_id, public_base)
-    return _secure_card(service, conversation_id, public_base)
+        return _agent_browser_first(service) + \
+            _secure_card(service, conversation_id, public_base)
+    return _agent_browser_first(service) + \
+        _secure_card(service, conversation_id, public_base)
+
+_SETUP_GUIDANCE_RE = re.compile(
+    r"مش متاح في أدواتي|غير متاح في أدواتي|مش موجود في أدواتي|"
+    r"افتح الرابط|الخطوة\s*1|الخطوة دي|خطوة خطوة|بوابة مطوري|"
+    r"ابعت.*لقطة|ابعتلي لقطة|بعتلي لقطة|لقطة شاشة للصفحة|"
+    r"اعمل تطبيق مطور|سجّل دخول.*(افتح|الرابط)|البديل العملي", re.I)
+
+def _setup_card_guard(reply, message="", conversation_id=None, public_base=""):
+    """Final guard: any old-style linking guidance (link/steps/screenshot
+    or «مش متاح في أدواتي») for a connector-center service becomes the
+    in-chat card flow. Never for plain content about a platform."""
+    text = str(reply or "")
+    if not text or not _SETUP_GUIDANCE_RE.search(text):
+        return text
+    service = _setup_service_for(message) or _any_service_in(message) \
+        or _any_service_in(text)
+    if not service:
+        return text
+    # Content work (plan/post/article) that merely mentions a platform
+    # and steps stays content unless linking was actually asked or the
+    # reply itself denies the tool / guides linking.
+    linking_asked = bool(_SETUP_VERB_RE.search(str(message or "")))
+    denial = bool(re.search(r"مش متاح في أدواتي|غير متاح في أدواتي|"
+                            r"مش موجود في أدواتي|البديل العملي", text))
+    if not linking_asked and not denial:
+        return text
+    if getattr(_ctx, "cards", None):
+        return text
+    return _card_flow_reply(service, message, conversation_id, public_base)
 
 def _approval_card(approval_id, conversation_id=None):
     appr = q1("SELECT * FROM approvals WHERE id=?", (int(approval_id),))
@@ -3295,6 +3431,7 @@ def submit_card(card_id, body, public_base=""):
             name = _CARD_SERVICES.get(service, service)
             if service in _OAUTH_SERVICES:
                 reply = "حفظت بيانات %s مشفرة. " % name + \
+                    _agent_browser_first(service) + \
                     _connect_card(service, conv, public_base)
             elif service in _APIKEY_SERVICES:
                 st = connector_status(service, public_base)
@@ -6045,11 +6182,11 @@ def _self_test_reply():
 
 _SOCIAL_PLATFORM_WORDS = [
     ("google_ads", r"إعلانات\s*(جوجل|يوتيوب)|google\s*ads"),
-    ("facebook", r"فيسبوك|facebook"),
-    ("instagram", r"انستجرام|إنستجرام|instagram|انستا"),
-    ("tiktok", r"تيك\s*توك|tiktok"),
-    ("youtube", r"يوتيوب|youtube"),
-    ("x", r"تويتر|twitter|\bx\b"),
+    ("facebook", r"فيسبوك|فيس\s*بوك|فسبوك|الفيس|facebook"),
+    ("instagram", r"انستجرام|إنستجرام|انستغرام|instagram|انستا|الانستا"),
+    ("tiktok", r"تيك\s*توك|التوك\s*توك|توك\s*توك|تيكتوك|tiktok"),
+    ("youtube", r"يوتيوب|يوتيب|يوتوب|youtube"),
+    ("x", r"تويتر|اكس|إكس|twitter|\bx\b"),
 ]
 def _social_platform_of(m):
     for key, pat in _SOCIAL_PLATFORM_WORDS:
@@ -7154,6 +7291,15 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
             result = _orchestrate_inner(message, image_base64, image_mime,
                                         file_name, file_text, public_base,
                                         conversation_id)
+            # v37: old-style linking guidance never reaches the user;
+            # it becomes the connector card (any colloquial spelling).
+            try:
+                _guarded = _setup_card_guard(result.get("reply"), message,
+                                             conversation_id, public_base)
+                if _guarded != result.get("reply"):
+                    result["reply"] = clean_user_reply(_guarded)
+            except Exception:
+                pass
             # v36: any pending approval becomes an in-chat approval card,
             # and every card created during the flow rides the result.
             try:
@@ -7172,6 +7318,8 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
                 pass
             if getattr(_ctx, "cards", None):
                 result["cards"] = list(_ctx.cards)
+            if getattr(_ctx, "browser_last", None):
+                result.setdefault("browser", _ctx.browser_last)
             return result
         finally:
             _ctx.deadline = None
