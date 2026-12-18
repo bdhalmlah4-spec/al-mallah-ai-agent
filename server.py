@@ -1188,6 +1188,117 @@ def atlas_self_check(reply, steps, preview_event=None):
         "no_secrets_leaked": not re.search(r"\b(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,}|EAA[A-Za-z0-9_-]{20,})\b", reply),
     }
 
+def _coerce_tool_items(raw):
+    """Normalize many provider tool shapes into [(name, args), ...]."""
+    calls = []
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return calls
+    for item in raw[:6]:
+        if isinstance(item, str):
+            calls.append((item.strip() or "unknown", {}))
+            continue
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), dict) else {}
+        name = str(item.get("tool") or item.get("name") or item.get("function") or
+                   fn.get("name") or "").strip()
+        args = (item.get("args") if item.get("args") is not None else
+                item.get("arguments") if item.get("arguments") is not None else
+                item.get("parameters") if item.get("parameters") is not None else
+                fn.get("arguments"))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                args = {}
+        if not isinstance(args, dict):
+            args = {}
+        # Flat shape: {"tool": "web_search", "query": "..."}
+        if not args:
+            args = {k: v for k, v in item.items()
+                    if k not in ("tool", "name", "function", "args", "arguments", "parameters")}
+        calls.append((name or "unknown", args))
+    return calls
+
+
+def _plan_from_obj(obj):
+    if isinstance(obj, list):
+        calls = _coerce_tool_items(obj)
+        if calls:
+            return "تمام، بنفذ دلوقتي.", ["تنفيذ الخطوات", "عرض النتيجة"], calls
+        return None
+    if not isinstance(obj, dict):
+        return None
+    keys = set(obj.keys())
+    if not keys & {"reply", "plan", "tools", "tool_calls", "actions", "steps", "tool", "name"}:
+        return None
+    reply = obj.get("reply") or obj.get("message") or obj.get("text") or ""
+    plan_raw = obj.get("plan") or obj.get("steps") or []
+    if isinstance(plan_raw, str):
+        plan = [plan_raw]
+    elif isinstance(plan_raw, list):
+        plan = [str(p.get("title") or p.get("step") or p) if isinstance(p, dict) else str(p)
+                for p in plan_raw][:10]
+    else:
+        plan = []
+    raw_tools = obj.get("tools")
+    if raw_tools is None:
+        raw_tools = obj.get("tool_calls")
+    if raw_tools is None:
+        raw_tools = obj.get("actions")
+    if raw_tools is None and (obj.get("tool") or obj.get("name")):
+        raw_tools = [obj]
+    calls = _coerce_tool_items(raw_tools)
+    if not str(reply).strip() and not calls:
+        return None
+    return str(reply), plan, calls
+
+
+def extract_provider_plan(text):
+    """Tolerant parse of a provider reply. Returns (reply, plan, calls)
+    or None. Accepts: pure JSON, JSON inside prose/code fences, partial
+    plans, alternate tool shapes, textual [tool] {json} calls, and a
+    plain-text reply with no tools (a normal conversational answer)."""
+    text = str(text or "").strip()
+    if not text:
+        return None
+    # Strip code fences but keep their contents.
+    unfenced = re.sub(r"```(?:json)?\s*", "", text).replace("```", "")
+    decoder = json.JSONDecoder()
+    candidates = []
+    for src in (unfenced, text):
+        for m in re.finditer(r"[\{\[]", src):
+            frag = src[m.start():]
+            for attempt in (frag, re.sub(r",\s*([}\]])", r"\1", frag)):
+                try:
+                    obj, _ = decoder.raw_decode(attempt)
+                except Exception:
+                    continue
+                candidates.append(obj)
+                break
+            if len(candidates) >= 8:
+                break
+        if candidates:
+            break
+    for obj in candidates:
+        parsed = _plan_from_obj(obj)
+        if parsed:
+            return parsed
+    textual = parse_tool_calls(text)
+    if textual:
+        reply_text = re.sub(r"\[[A-Za-z_][A-Za-z0-9_]*\]\s*\{.*", "", text, flags=re.S).strip()
+        reply_text = re.sub(r"```(?:json)?", "", reply_text).strip(" `")
+        return (reply_text or "تمام، بنفذ دلوقتي.",
+                ["تنفيذ النداءات النصية", "عرض النتيجة"], textual)
+    # Plain conversational reply: understandable, just no tools. Reject
+    # only obvious JSON debris that failed every parse above.
+    if text.startswith(("{", "[")) and text.count("{") > text.count("}"):
+        return None
+    return text, [], []
+
+
 def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
     recent = q("SELECT role,body FROM messages ORDER BY id DESC LIMIT 8")[::-1]
     memories = q("SELECT kind,body,created,updated FROM memory ORDER BY id DESC LIMIT 10")
@@ -1212,34 +1323,33 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
     text, inp, out, provider = call_provider(prompt, image_base64, image_mime)
     row = provider_row()
     cost = record_usage(provider, row["model"], inp, out)
-    match = re.search(r"\{.*\}", text, re.S)
-    data = None
-    if match:
-        try:
-            parsed = json.loads(match.group(0))
-            if isinstance(parsed, dict) and ("tools" in parsed or "reply" in parsed):
-                data = parsed
-        except Exception:
-            data = None
-    if data is None:
-        # Fallback: provider used textual calls [tool] {json} instead of
-        # the JSON plan (format from Abd's proposed server.py).
-        textual = parse_tool_calls(text)
-        if not textual:
-            raise ProviderError("المزود رد بشكل مش مفهوم، جرّب تاني بعد شوية.", "provider reply was not valid JSON")
-        reply_text = re.sub(r"\[[A-Za-z_][A-Za-z0-9_]*\]\s*\{.*", "", text, flags=re.S).strip()
-        return (reply_text or "تمام، بنفذ دلوقتي.", ["تنفيذ النداءات النصية", "عرض النتيجة"],
-                textual, provider, inp, out, cost)
-    plan = [str(p) for p in data.get("plan", [])][:10]
-    calls = []
-    for item in data.get("tools", [])[:6]:
-        name = str(item.get("tool", ""))
-        args = item.get("args") or {}
-        if name in TOOLS and isinstance(args, dict):
-            calls.append((name, args))
-        else:
-            calls.append((name or "unknown", {}))  # rejected visibly by run_tool
-    return str(data.get("reply", "")), plan, calls, provider, inp, out, cost
+    parsed = extract_provider_plan(text)
+    if parsed is None:
+        # One simpler re-ask before falling back to local rules: short
+        # prompt, JSON only. Reason logged redacted either way.
+        reason = "unparseable provider reply (%d chars): %s" % (
+            len(str(text or "")), redact(str(text or ""))[:300])
+        record_error("رد مزود غير قابل للتحليل", reason,
+                     "أُعيد الطلب مرة واحدة بصيغة أبسط قبل الرجوع للقواعد المحلية.")
+        simple = (
+            "رد فقط بـ JSON صالح واحد، بدون أي كلام قبله أو بعده وبدون أسوار كود، بهذا الشكل بالظبط:\n"
+            '{"reply":"رد عربي قصير","plan":["خطوة"],"tools":[]}\n'
+            "الأدوات المسموحة فقط: " + ", ".join(sorted(TOOLS.keys())) + "\n"
+            "لو محتاج أداة حطها في tools بشكل {\"tool\":\"اسم الأداة\",\"args\":{...}} بوسائط كاملة، "
+            "ولو مش محتاج سيب tools فاضية واكتب ردك في reply.\n"
+            "أمر المستخدم: " + message)
+        text2, inp2, out2, provider = call_provider(simple, image_base64, image_mime)
+        cost += record_usage(provider, row["model"], inp2, out2)
+        inp, out = inp + inp2, out + out2
+        parsed = extract_provider_plan(text2)
+        if parsed is None:
+            raise ProviderError(
+                "المزود رد بشكل مش مفهوم، جرّب تاني بعد شوية.",
+                "provider reply unparseable after simple re-ask; first: %s | second (%d chars): %s"
+                % (reason, len(str(text2 or "")), redact(str(text2 or ""))[:300]))
+        audit("provider_reask_recovered", "simple re-ask parsed after: " + reason[:300])
+    reply, plan, calls = parsed
+    return reply, plan, calls, provider, inp, out, cost
 
 
 def orchestrate(message, image_base64=None, image_mime=None, file_name=None, file_text=None, public_base=""):
