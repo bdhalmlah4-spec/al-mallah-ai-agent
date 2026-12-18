@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MY AUTONOMOUS AI AGENT - independent backend.
+MADAR AI - independent backend.
 Python 3 standard library only + SQLite. No third-party packages.
 No dependency on any external assistant platform: the only outbound calls are
 (1) the AI provider the owner configures, and (2) public web tools the agent
@@ -1845,7 +1845,7 @@ def repair_create_file_args(args, context=""):
         name = os.path.splitext(name)[0] + ".html"
     placeholder = content.lower() in ("", "...", "todo", "placeholder", "محتوى", "نص")
     if placeholder or (website and len(content) < 120):
-        content = LANDING_HTML if website else (str(context).strip() or "ملحوظة من وكيل الملاح.")
+        content = LANDING_HTML if website else (str(context).strip() or "ملحوظة من مدار AI.")
     args["name"], args["content"] = name, content
     args["path"] = "sandbox/" + name
     return args
@@ -3025,7 +3025,7 @@ TOOL_STATUS = [
 
 
 def validate_tool_args(name, args):
-    """Clear validation per Abd's «الملاح AI» spec. Returns Arabic errors;
+    """Clear validation per Abd's «مدار AI» spec. Returns Arabic errors;
     run_tool repairs them as a safety net instead of failing the owner."""
     args = args or {}
     errors = []
@@ -3595,7 +3595,7 @@ def local_plan(message, file_text=None):
 
 
 PERSONA = (
-    "أنت «الملاح AI»، مساعد ذكاء اصطناعي عام لأي مستخدم: تفهم العربية بلهجاتها "
+    "أنت «مدار AI»، مساعد ذكاء اصطناعي عام لأي مستخدم: تفهم العربية بلهجاتها "
     "والإنجليزية البسيطة، وتنفذ ما هو متاح فعلًا، وتبحث بمصادر عند الحاجة، "
     "وتعلّم المستخدم خطوة بخطوة عند الربط أو الإعداد. لا تفترض اسم المستخدم "
     "أو مهنته أو بلده أو نشاطه؛ اسأل سؤالًا واحدًا فقط عند غموض جوهري.\n"
@@ -3627,14 +3627,14 @@ PERSONA = (
 )
 
 def atlas_self_check(reply, steps, preview_event=None):
-    """«الملاح AI» pre-delivery check, computed from what actually happened."""
+    """«مدار AI» pre-delivery check, computed from what actually happened."""
     done = [s for s in steps if s.get("status") == "done"]
     published = any(s.get("tool") in ("facebook_post", "facebook_reply_comment")
                     and s.get("status") == "done" for s in steps)
     checked_sources = any(s.get("tool") in ("web_search", "browser_open", "fetch_url", "http_get")
                           and s.get("status") == "done" for s in steps)
     return {
-        "identity": "الملاح AI",
+        "identity": "مدار AI",
         "architecture": "harness:model+tools+memory+planning+verification",
         "tone_friend_phone": not any(w in reply for w in ("حضرتك", "سيادتك", "سيدي المستخدم")),
         "result_ready": bool(done) or bool(reply.strip()),
@@ -4038,7 +4038,7 @@ def _self_question_reply(message):
             "بس مش بغير قواعد الأمان أو صلاحياتي لوحدي، وأي نشر أو دفع "
             "أو إرسال بيستنى موافقتك.")
     else:
-        parts.append("أنا الملاح AI، مساعدك العام للأسئلة والشغل اليومي: أبحث وأكتب وأعمل مواقع وملفات وأعلّمك خطوة بخطوة.")
+        parts.append("أنا مدار AI، مساعدك العام للأسئلة والشغل اليومي: أبحث وأكتب وأعمل مواقع وملفات وأعلّمك خطوة بخطوة.")
     skills = ["أعمل مواقع وأعرضها قدامك في المتصفح الحي",
               "أبحث بمصادر وألخصها قصير",
               "أكتب وألخص وأترجم وأجهز خططًا ومسودات للمراجعة",
@@ -5959,7 +5959,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         try:
             if path == "/":
-                return self.send_json(200, {"ok": True, "agent": "الملاح AI",
+                return self.send_json(200, {"ok": True, "agent": "مدار AI",
                                             "role": "task_executor",
                                             "architecture": "harness:model+tools+memory+planning+verification",
                                             "provider_configured": provider_configured(),
@@ -5968,7 +5968,7 @@ class Handler(BaseHTTPRequestHandler):
                                             "health": "/health",
                                             "tools": sorted(TOOLS.keys())})
             if path == "/health":
-                return self.send_json(200, {"ok": True, "agent": "MY AUTONOMOUS AI AGENT",
+                return self.send_json(200, {"ok": True, "agent": "MADAR AI",
                                             "provider_configured": provider_configured(),
                                             "vision_configured": vision_configured(),
                                             "agent_running": agent_running()})
@@ -5983,7 +5983,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/status":
                 row = provider_row()
                 return self.send_json(200, {
-                    "agent": "MY AUTONOMOUS AI AGENT", "identity": "الملاح AI",
+                    "agent": "MADAR AI", "identity": "مدار AI",
                     "role": "task_executor",
                     "architecture": "harness:model+tools+memory+planning+verification",
                     "agent_running": agent_running(),
@@ -5997,6 +5997,11 @@ class Handler(BaseHTTPRequestHandler):
                     "tasks": q1("SELECT COUNT(*) n FROM tasks")["n"],
                     "memory": q1("SELECT COUNT(*) n FROM memory")["n"],
                     "pending_approvals": q1("SELECT COUNT(*) n FROM approvals WHERE status='pending'")["n"]})
+            if path == "/api/privacy":
+                return self.send_json(200, {"product": "مدار AI | MADAR AI",
+                    "privacy": "بياناتك على خادمك المستقل: المحادثات والذاكرة والمهام محفوظة عنده، ومفاتيح المزودات مشفرة ولا تظهر في التطبيق أو المحادثة. لا نشر أو إرسال أو دفع أو حذف مهم دون موافقتك الصريحة. تقدر تصدّر ذاكرتك من /api/memory/export وتحذف بياناتك من DELETE /api/user-data.",
+                    "daily_chat_limit": int(os.environ.get("AGENT_DAILY_CHAT_LIMIT", "0") or 0),
+                    "note": "حد يومي محلي اختياري يضبطه مالك الخادم بمتغير AGENT_DAILY_CHAT_LIMIT؛ صفر يعني بلا حد محلي. ليست اشتراكات ولا حسابات متعددة بعد."})
             if path == "/api/tools":
                 return self.send_json(200, {"tools": TOOL_STATUS, "facebook": fb_status()})
             if path == "/api/facebook/status":
@@ -6374,6 +6379,18 @@ class Handler(BaseHTTPRequestHandler):
                 write("DELETE FROM memory WHERE id=?", (int(m.group(1)),))
                 audit("memory_deleted", m.group(1))
                 return self.send_json(200, {"ok": True, "deleted": int(m.group(1))})
+            if path == "/api/user-data":
+                counts = {}
+                for tbl, where in (("messages",""),("tasks",""),("approvals",""),
+                                   ("notifications",""),("schedules",""),
+                                   ("image_analyses",""),("pending_questions",""),
+                                   ("setup_progress",""),("chat_requests",""),
+                                   ("memory"," WHERE kind!='knowledge'")):
+                    counts[tbl] = q1("SELECT COUNT(*) n FROM " + tbl + where)["n"]
+                    write("DELETE FROM " + tbl + where)
+                audit("user_data_deleted", str(sum(counts.values())))
+                return self.send_json(200, {"ok": True, "deleted": counts,
+                    "kept": "إعدادات المزودات والحسابات المربوطة وسجل التدقيق؛ افصلها من الإعدادات إن أردت حذفها."})
             if path == "/api/facebook/config":
                 write("DELETE FROM facebook_config WHERE id=1")
                 audit("facebook_disconnected", "")
@@ -6396,7 +6413,7 @@ def main():
     init_db()
     threading.Thread(target=scheduler_loop, daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print("MY AUTONOMOUS AI AGENT backend on %s:%d (db=%s)" % (HOST, PORT, DB_PATH), flush=True)
+    print("MADAR AI backend on %s:%d (db=%s)" % (HOST, PORT, DB_PATH), flush=True)
     server.serve_forever()
 
 
