@@ -1854,7 +1854,7 @@ def repair_create_file_args(args, context=""):
         name = os.path.splitext(name)[0] + ".html"
     placeholder = content.lower() in ("", "...", "todo", "placeholder", "محتوى", "نص")
     if placeholder or (website and len(content) < 120):
-        content = LANDING_HTML if website else (str(context).strip() or "ملحوظة من مدار AI.")
+        content = LANDING_HTML if website else (str(context).strip() or "ملحوظة من MADAR AI.")
     args["name"], args["content"] = name, content
     args["path"] = "sandbox/" + name
     return args
@@ -3304,13 +3304,13 @@ def platform_execute_approved(action, payload):
         budget = _platform_http(
             "POST", "https://googleads.googleapis.com/v18/customers/%s/campaignBudgets:mutate" % customer,
             headers=headers, json_body={"operations": [{"create": {
-                "name": payload.get("name", "حملة مدار") + " budget",
+                "name": payload.get("name", "MADAR AI campaign") + " budget",
                 "amountMicros": str(micros), "deliveryMethod": "STANDARD"}}]})
         budget_res = ((budget.get("results") or [{}])[0]).get("resourceName", "")
         camp = _platform_http(
             "POST", "https://googleads.googleapis.com/v18/customers/%s/campaigns:mutate" % customer,
             headers=headers, json_body={"operations": [{"create": {
-                "name": payload.get("name", "حملة مدار"), "status": "PAUSED",
+                "name": payload.get("name", "MADAR AI campaign"), "status": "PAUSED",
                 "advertisingChannelType": "SEARCH", "campaignBudget": budget_res,
                 "manualCpc": {}}}]})
         res = ((camp.get("results") or [{}])[0]).get("resourceName", "")
@@ -3376,7 +3376,7 @@ TOOL_STATUS = [
 
 
 def validate_tool_args(name, args):
-    """Clear validation per Abd's «مدار AI» spec. Returns Arabic errors;
+    """Clear validation per Abd's MADAR AI spec. Returns Arabic errors;
     run_tool repairs them as a safety net instead of failing the owner."""
     args = args or {}
     errors = []
@@ -3946,7 +3946,7 @@ def local_plan(message, file_text=None):
 
 
 PERSONA = (
-    "أنت «مدار AI»، مساعد ذكاء اصطناعي عام لأي مستخدم: تفهم العربية بلهجاتها "
+    "أنت MADAR AI، مساعد ذكاء اصطناعي عام لأي مستخدم: تفهم العربية بلهجاتها "
     "والإنجليزية البسيطة، وتنفذ ما هو متاح فعلًا، وتبحث بمصادر عند الحاجة، "
     "وتعلّم المستخدم خطوة بخطوة عند الربط أو الإعداد. لا تفترض اسم المستخدم "
     "أو مهنته أو بلده أو نشاطه؛ اسأل سؤالًا واحدًا فقط عند غموض جوهري.\n"
@@ -3979,14 +3979,14 @@ PERSONA = (
 )
 
 def atlas_self_check(reply, steps, preview_event=None):
-    """«مدار AI» pre-delivery check, computed from what actually happened."""
+    """MADAR AI pre-delivery check, computed from what actually happened."""
     done = [s for s in steps if s.get("status") == "done"]
     published = any(s.get("tool") in ("facebook_post", "facebook_reply_comment")
                     and s.get("status") == "done" for s in steps)
     checked_sources = any(s.get("tool") in ("web_search", "browser_open", "fetch_url", "http_get")
                           and s.get("status") == "done" for s in steps)
     return {
-        "identity": "مدار AI",
+        "identity": "MADAR AI",
         "architecture": "harness:model+tools+memory+planning+verification",
         "tone_friend_phone": not any(w in reply for w in ("حضرتك", "سيادتك", "سيدي المستخدم")),
         "result_ready": bool(done) or bool(reply.strip()),
@@ -4391,7 +4391,7 @@ def _self_question_reply(message):
             "بس مش بغير قواعد الأمان أو صلاحياتي لوحدي، وأي نشر أو دفع "
             "أو إرسال بيستنى موافقتك.")
     else:
-        parts.append("أنا مدار AI، مساعدك العام للأسئلة والشغل اليومي: أبحث وأكتب وأعمل مواقع وملفات وأعلّمك خطوة بخطوة.")
+        parts.append("أنا MADAR AI، مساعدك العام للأسئلة والشغل اليومي: أبحث وأكتب وأعمل مواقع وملفات وأعلّمك خطوة بخطوة.")
     skills = ["أعمل مواقع وأعرضها قدامك في المتصفح الحي",
               "أبحث بمصادر وألخصها قصير",
               "أكتب وألخص وأترجم وأجهز خططًا ومسودات للمراجعة",
@@ -6483,7 +6483,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         try:
             if path == "/":
-                return self.send_json(200, {"ok": True, "agent": "مدار AI",
+                return self.send_json(200, {"ok": True, "agent": "MADAR AI",
                                             "role": "task_executor",
                                             "architecture": "harness:model+tools+memory+planning+verification",
                                             "provider_configured": provider_configured(),
@@ -6510,7 +6510,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/status":
                 row = provider_row()
                 return self.send_json(200, {
-                    "agent": "MADAR AI", "identity": "مدار AI",
+                    "agent": "MADAR AI", "identity": "MADAR AI",
                     "role": "task_executor",
                     "architecture": "harness:model+tools+memory+planning+verification",
                     "agent_running": agent_running(),
@@ -6525,7 +6525,7 @@ class Handler(BaseHTTPRequestHandler):
                     "memory": q1("SELECT COUNT(*) n FROM memory")["n"],
                     "pending_approvals": q1("SELECT COUNT(*) n FROM approvals WHERE status='pending'")["n"]})
             if path == "/api/privacy":
-                return self.send_json(200, {"product": "مدار AI | MADAR AI",
+                return self.send_json(200, {"product": "MADAR AI",
                     "privacy": "بياناتك على خادمك المستقل: المحادثات والذاكرة والمهام محفوظة عنده، ومفاتيح المزودات مشفرة ولا تظهر في التطبيق أو المحادثة. لا نشر أو إرسال أو دفع أو حذف مهم دون موافقتك الصريحة. تقدر تصدّر ذاكرتك من /api/memory/export وتحذف بياناتك من DELETE /api/user-data.",
                     "daily_chat_limit": int(os.environ.get("AGENT_DAILY_CHAT_LIMIT", "0") or 0),
                     "note": "حد يومي محلي اختياري يضبطه مالك الخادم بمتغير AGENT_DAILY_CHAT_LIMIT؛ صفر يعني بلا حد محلي. ليست اشتراكات ولا حسابات متعددة بعد."})
