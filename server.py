@@ -50,10 +50,56 @@ IMAGE_VISION_TIMEOUT = 8.0
 IMAGE_SYNTHESIS_TIMEOUT = 8.0
 IMAGE_TOTAL_NO_SEARCH_SECONDS = 20.0
 IMAGE_TOTAL_SEARCH_SECONDS = 30.0
-# Optional real search provider, server-side key only (never in the APK):
-# SEARCH_PROVIDER=tavily|brave|exa and SEARCH_API_KEY in server env.
+# Real search chain, server-side keys only (never in the APK, never in
+# chat, never in the database): Google Search grounding inside Gemini
+# first, then Tavily, then the filtered no-key fallback. Order is
+# reversible with SEARCH_ORDER=tavily,google. Monthly caps keep usage
+# inside the free allowances (Google 5000 free/month on a billed
+# project, Tavily 1000 basic/month) unless the owner raises them in
+# server env: GOOGLE_SEARCH_MONTHLY_CAP (default 4500),
+# TAVILY_SEARCH_MONTHLY_CAP (default 950); 0 disables a provider.
+# Tavily key: TAVILY_API_KEY (or legacy SEARCH_API_KEY with
+# SEARCH_PROVIDER=tavily). Brave/Exa remain supported via
+# SEARCH_PROVIDER=brave|exa + SEARCH_API_KEY, after Google/Tavily.
 SEARCH_PROVIDER = os.environ.get("SEARCH_PROVIDER", "").strip().lower()
 SEARCH_API_KEY = os.environ.get("SEARCH_API_KEY", "").strip()
+
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, "") or default)
+    except Exception:
+        return default
+
+
+def _tavily_key():
+    key = os.environ.get("TAVILY_API_KEY", "").strip()
+    if key:
+        return key
+    if SEARCH_PROVIDER in ("", "tavily"):
+        return os.environ.get("SEARCH_API_KEY", "").strip()
+    return ""
+
+
+def _search_order():
+    raw = os.environ.get("SEARCH_ORDER", "").strip().lower()
+    order = [p.strip() for p in raw.split(",") if p.strip()]
+    order = [p for p in order if p in ("google", "tavily", "brave", "exa", "nokey")]
+    if not order:
+        order = ["google", "tavily"]
+        if SEARCH_PROVIDER in ("brave", "exa"):
+            order.append(SEARCH_PROVIDER)
+    if "nokey" not in order:
+        order.append("nokey")
+    return order
+
+
+def _search_cap(provider):
+    if provider == "google":
+        return _env_int("GOOGLE_SEARCH_MONTHLY_CAP", 4500)
+    if provider == "tavily":
+        return _env_int("TAVILY_SEARCH_MONTHLY_CAP", 950)
+    return 0  # brave/exa/nokey: no free-allowance cap managed here
 _ctx = threading.local()
 _chat_sem = threading.BoundedSemaphore(2)  # protect the small instance
 
@@ -147,6 +193,9 @@ def init_db():
             created TEXT);
         CREATE INDEX IF NOT EXISTS idx_image_analyses_conv
             ON image_analyses(conversation_id, id);
+        CREATE TABLE IF NOT EXISTS search_usage(
+            provider TEXT, month TEXT, count INTEGER DEFAULT 0,
+            updated TEXT, PRIMARY KEY(provider, month));
         INSERT OR IGNORE INTO agent_state(id, running) VALUES(1, 1);
         """)
 
@@ -169,9 +218,11 @@ def write(sql, args=()):
 
 def redact(text):
     out = str(text)
-    for secret in (API_TOKEN, SECRET):
+    for secret in (API_TOKEN, SECRET, SEARCH_API_KEY,
+                   os.environ.get("TAVILY_API_KEY", "")):
         if secret:
             out = out.replace(secret, "[REDACTED]")
+    out = re.sub(r"\btvly-[A-Za-z0-9_-]{8,}\b", "[REDACTED]", out)
     out = re.sub(r"(?i)(api[_-]?key|authorization|bearer)\s*[:=]?\s*\S+", r"\1=[REDACTED]", out)
     out = re.sub(r"\b(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,}|EAA[A-Za-z0-9_-]{20,})\b", "[REDACTED]", out)
     out = re.sub(r"(?i)(access_token|app_secret|client_secret|code)\s*[:=]\s*[^&\s\"']+", r"\1=[REDACTED]", out)
@@ -507,23 +558,184 @@ def _result_relevance(query, result):
     return score if len(matched) >= 2 else 0
 
 
-def _search_api_results(query, timeout):
-    """Real search provider (server env key only). Returns [] when not
-    configured or on any failure, so the filtered no-key fallback runs."""
-    if not SEARCH_PROVIDER or not SEARCH_API_KEY:
+# ---------- Search usage counters (cost control, durable disk) ----------
+
+def _search_month():
+    return datetime.now(timezone.utc).strftime("%Y-%m")
+
+
+def search_usage_count(provider, month=None):
+    try:
+        row = q1("SELECT count FROM search_usage WHERE provider=? AND month=?",
+                 (provider, month or _search_month()))
+    except Exception:
+        return 0
+    return int(row["count"]) if row else 0
+
+
+def _search_reserve(provider):
+    """Atomically reserve one search against the monthly cap.
+    Returns False when the cap is reached (caller falls through to the
+    next provider) so free allowances are never silently exceeded."""
+    cap = _search_cap(provider)
+    if cap <= 0:
+        return False
+    month = _search_month()
+    with _db_lock, db() as c:
+        c.execute("INSERT OR IGNORE INTO search_usage(provider,month,count,updated)"
+                  " VALUES(?,?,0,?)", (provider, month, now()))
+        cur = c.execute("UPDATE search_usage SET count=count+1, updated=?"
+                        " WHERE provider=? AND month=? AND count<?",
+                        (now(), provider, month, cap))
+        return cur.rowcount == 1
+
+
+def _search_adjust(provider, delta):
+    """Correct a reservation: +extra actual Google queries, or -1 refund
+    when a request definitely did not run (HTTP rejection)."""
+    if not delta:
+        return
+    month = _search_month()
+    with _db_lock, db() as c:
+        c.execute("INSERT OR IGNORE INTO search_usage(provider,month,count,updated)"
+                  " VALUES(?,?,0,?)", (provider, month, now()))
+        c.execute("UPDATE search_usage SET count=MAX(0,count+?), updated=?"
+                  " WHERE provider=? AND month=?", (delta, now(), provider, month))
+
+
+def _gemini_search_row():
+    """Google grounding rides the owner's existing Gemini key: the
+    vision provider first, else the text provider if it is Gemini."""
+    try:
+        rows = (vision_row(), provider_row())
+    except Exception:
+        return None
+    for row in rows:
+        if row and row.get("provider") == "gemini" and row.get("api_key_enc"):
+            return row
+    return None
+
+
+def search_status():
+    """Enabled providers + monthly usage/caps. No secrets, ever."""
+    month = _search_month()
+    order = _search_order()
+    return {
+        "order": order,
+        "month": month,
+        "google": {"enabled": "google" in order and _search_cap("google") > 0,
+                   "configured": _gemini_search_row() is not None,
+                   "billing_required": True,
+                   "used": search_usage_count("google", month),
+                   "monthly_cap": _search_cap("google")},
+        "tavily": {"enabled": "tavily" in order and _search_cap("tavily") > 0,
+                   "configured": bool(_tavily_key()),
+                   "used": search_usage_count("tavily", month),
+                   "monthly_cap": _search_cap("tavily")},
+        "nokey_fallback": True,
+    }
+
+
+def _google_grounding_search(query, timeout):
+    """One compact Google Search grounding request via Gemini.
+    Returns source results from grounding metadata only; [] when
+    unconfigured, over cap, failed, or no sources came back (the
+    chain then falls through silently). Every search query the model
+    actually ran is counted against the monthly cap."""
+    row = _gemini_search_row()
+    if row is None or not _search_reserve("google"):
+        return []
+    model = row["model"]
+    base = (row["base_url"] or DEFAULT_BASE["gemini"]).rstrip("/")
+    prompt = ("ابحث في جوجل مرة واحدة فقط عن: %s\n"
+              "رد في سطرين بالعربي بأهم ما وجدته من المصادر، من غير اختراع "
+              "ومن غير بحث إضافي." % query[:300])
+    try:
+        data = _post_json(
+            "%s/models/%s:generateContent" % (base, urllib.parse.quote(model)),
+            {"contents": [{"parts": [{"text": prompt}]}],
+             "tools": [{"google_search": {}}],
+             "generationConfig": {"maxOutputTokens": 300, "temperature": 0}},
+            {"x-goog-api-key": decrypt_text(row["api_key_enc"])},
+            timeout=timeout, max_attempts=1)
+    except ProviderError as e:
+        # HTTP rejection (e.g. billing not enabled / free tier) did not
+        # run a billed search: refund. Timeout may have run: keep count.
+        if str(e.detail).startswith("HTTP"):
+            _search_adjust("google", -1)
+        record_error("تعذّر بحث Google", e.detail,
+                     "راجع فوترة مشروع Gemini؛ انتقل البحث للمزود التالي.")
+        return []
+    except Exception as e:
+        record_error("تعذّر بحث Google", "%s: %s" % (type(e).__name__, e),
+                     "انتقل البحث للمزود التالي.")
+        return []
+    cand = (data.get("candidates") or [{}])[0]
+    meta = cand.get("groundingMetadata") or {}
+    queries = meta.get("webSearchQueries") or []
+    # Count actual model search queries (each is billed separately);
+    # the reservation already counted one.
+    _search_adjust("google", max(0, len(queries) - 1))
+    usage = data.get("usageMetadata") or {}
+    try:
+        record_usage("gemini", model, int(usage.get("promptTokenCount", 0)),
+                     int(usage.get("candidatesTokenCount", 0)), row=row)
+    except Exception:
+        pass
+    answer = "".join(p.get("text", "")
+                     for p in cand.get("content", {}).get("parts", [])).strip()
+    supports = {}
+    for s in meta.get("groundingSupports") or []:
+        seg = ((s.get("segment") or {}).get("text") or "").strip()
+        for idx in s.get("groundingChunkIndices") or []:
+            if seg and idx not in supports:
+                supports[idx] = seg
+    results = []
+    for i, chunk in enumerate(meta.get("groundingChunks") or []):
+        web = chunk.get("web") or {}
+        uri = str(web.get("uri") or "").strip()
+        if not uri:
+            continue
+        results.append({"title": str(web.get("title") or uri)[:160],
+                        "url": uri,
+                        "snippet": (supports.get(i) or answer)[:300]})
+    if not results:
+        record_error("بحث Google بلا مصادر", "grounding chunks empty",
+                     "انتقل البحث للمزود التالي.")
+    return results[:5]
+
+
+def _tavily_search(query, timeout):
+    """One Tavily basic search (1 credit). [] when unconfigured, over
+    the monthly cap, or failed, so the chain falls through."""
+    key = _tavily_key()
+    if not key or not _search_reserve("tavily"):
         return []
     try:
-        if SEARCH_PROVIDER == "tavily":
-            req = urllib.request.Request(
-                "https://api.tavily.com/search",
-                data=json.dumps({"api_key": SEARCH_API_KEY, "query": query,
-                                 "max_results": 5, "search_depth": "basic"}).encode(),
-                headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                data = json.loads(r.read(MAX_FETCH).decode("utf-8", "replace"))
-            return [{"title": x.get("title", ""), "url": x.get("url", ""),
-                     "snippet": x.get("content", "")} for x in data.get("results", [])]
-        if SEARCH_PROVIDER == "brave":
+        req = urllib.request.Request(
+            "https://api.tavily.com/search",
+            data=json.dumps({"query": query, "max_results": 5,
+                             "search_depth": "basic"}).encode(),
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bearer " + key}, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read(MAX_FETCH).decode("utf-8", "replace"))
+    except Exception as e:
+        _search_adjust("tavily", -1)  # failed request spends no credit
+        record_error("تعذّر بحث Tavily", "%s: %s" % (type(e).__name__, e),
+                     "راجع مفتاح Tavily في بيئة الخادم؛ انتقل البحث للبديل.")
+        return []
+    return [{"title": x.get("title", ""), "url": x.get("url", ""),
+             "snippet": (x.get("content") or "")[:400]}
+            for x in data.get("results", [])]
+
+
+def _legacy_search_api(provider, query, timeout):
+    """Brave/Exa via SEARCH_PROVIDER + SEARCH_API_KEY (unchanged)."""
+    if SEARCH_PROVIDER != provider or not SEARCH_API_KEY:
+        return []
+    try:
+        if provider == "brave":
             req = urllib.request.Request(
                 "https://api.search.brave.com/res/v1/web/search?count=5&q="
                 + urllib.parse.quote(query),
@@ -534,7 +746,7 @@ def _search_api_results(query, timeout):
             return [{"title": x.get("title", ""), "url": x.get("url", ""),
                      "snippet": x.get("description", "")}
                     for x in (data.get("web") or {}).get("results", [])]
-        if SEARCH_PROVIDER == "exa":
+        if provider == "exa":
             req = urllib.request.Request(
                 "https://api.exa.ai/search",
                 data=json.dumps({"query": query, "numResults": 5}).encode(),
@@ -546,49 +758,26 @@ def _search_api_results(query, timeout):
                      "snippet": (x.get("text") or "")[:400]}
                     for x in data.get("results", [])]
     except Exception as e:
-        record_error("تعذّر مزود البحث المضبوط", "%s: %s" % (SEARCH_PROVIDER, e),
+        record_error("تعذّر مزود البحث المضبوط", "%s: %s" % (provider, e),
                      "راجع SEARCH_PROVIDER/SEARCH_API_KEY؛ استُخدم البديل بلا مفتاح.")
     return []
 
 
-def _search_results(query, deadline=None, budget=None):
-    """Relevant results only, from the configured search provider when
-    present, else all no-key sources in parallel under one total cap."""
-    rem = _remaining(deadline)
-    total = SEARCH_TOTAL_SECONDS
-    if budget is not None:
-        total = min(total, max(0.5, budget))
-    if rem is not None:
-        total = min(total, max(0.5, rem))
-    started = time.monotonic()
-    api_results = _search_api_results(query, timeout=total)
-    relevant, seen = [], set()
-    for r in api_results:
-        if r.get("title") and r.get("url") and r["url"] not in seen:
-            score = _result_relevance(query, r)
-            if score > 0:
-                seen.add(r["url"]); relevant.append((score, r))
-    if relevant:
-        _stage("search", started)
-        return [r for _s, r in sorted(relevant, key=lambda x: -x[0])[:5]]
-    # The API attempt already consumed part of the same budget; the
-    # no-key fallback gets only what is left, never a second full cap.
-    total = total - (time.monotonic() - started)
-    if total < 0.5:
-        _stage("search", started)
-        return []
-    per_source = max(0.5, min(SEARCH_SOURCE_SECONDS, total))
+def _nokey_search(query, timeout):
+    """Filtered no-key sources in parallel under one cap."""
+    per_source = max(0.5, min(SEARCH_SOURCE_SECONDS, timeout))
 
     def fetch(name, template, parser):
         url = template % urllib.parse.quote(query)
         text, _, _ = _http_get_text(url, timeout=per_source, headers=_SEARCH_HEADERS)
         return name, parser(text)
 
+    relevant, seen = [], set()
     pool = ThreadPoolExecutor(max_workers=len(_SEARCH_SOURCES))
     try:
         futs = [pool.submit(fetch, n, t, pa) for n, t, pa in _SEARCH_SOURCES]
         try:
-            for fut in as_completed(futs, timeout=total):
+            for fut in as_completed(futs, timeout=timeout):
                 try:
                     _name, results = fut.result()
                 except Exception:
@@ -606,8 +795,73 @@ def _search_results(query, deadline=None, budget=None):
             pass
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
-    _stage("search", started)
     return [r for _s, r in sorted(relevant, key=lambda x: -x[0])[:5]]
+
+
+def _relevant_only(query, results):
+    relevant, seen = [], set()
+    for r in results or []:
+        if r.get("title") and r.get("url") and r["url"] not in seen:
+            score = _result_relevance(query, r)
+            if score > 0:
+                seen.add(r["url"]); relevant.append((score, r))
+    return [r for _s, r in sorted(relevant, key=lambda x: -x[0])[:5]]
+
+
+def _search_api_results(query, timeout):
+    """Configured real providers in chain order (no no-key fallback).
+    Kept for compatibility; [] when none configured/available."""
+    for provider in _search_order():
+        if provider == "nokey":
+            continue
+        results = _provider_search(provider, query, timeout)
+        relevant = _relevant_only(query, results)
+        if relevant:
+            return relevant
+    return []
+
+
+def _provider_search(provider, query, timeout):
+    if provider == "google":
+        return _google_grounding_search(query, timeout)
+    if provider == "tavily":
+        return _tavily_search(query, timeout)
+    if provider in ("brave", "exa"):
+        return _legacy_search_api(provider, query, timeout)
+    return _nokey_search(query, timeout)
+
+
+def _search_results(query, deadline=None, budget=None):
+    """Relevant results only, through the configured chain (default
+    Google -> Tavily -> filtered no-key) inside ONE total time cap:
+    each provider gets a share of what remains, never a fresh cap,
+    and failure/over-cap falls through silently to the next."""
+    rem = _remaining(deadline)
+    total = SEARCH_TOTAL_SECONDS
+    if budget is not None:
+        total = min(total, max(0.5, budget))
+    if rem is not None:
+        total = min(total, max(0.5, rem))
+    started = time.monotonic()
+    order = _search_order()
+    for i, provider in enumerate(order):
+        remaining = total - (time.monotonic() - started)
+        if remaining < 0.5:
+            break
+        last = i == len(order) - 1
+        timeout = remaining if last else max(1.0, remaining * 0.55)
+        try:
+            results = _provider_search(provider, query, timeout)
+        except Exception as e:
+            record_error("تعذّر مزود بحث", "%s: %s" % (provider, e),
+                         "انتقل البحث للمزود التالي.")
+            results = []
+        relevant = _relevant_only(query, results)
+        if relevant:
+            _stage("search", started)
+            return relevant
+    _stage("search", started)
+    return []
 
 
 def tool_web_search(args):
@@ -1131,7 +1385,7 @@ TOOLS = {
 }
 
 TOOL_STATUS = [
-    {"tool": "web_search", "status": "available_limited", "detail": "بحث عام بلا مفتاح عبر DuckDuckGo وBing ومصادر بديلة عند فشل مصدر؛ نتائج بعناوين وروابط."},
+    {"tool": "web_search", "status": "available_limited", "detail": "سلسلة بحث: Google داخل Gemini ثم Tavily بسقوف شهرية داخل المجاني، ثم بديل بلا مفتاح مفلتر الصلة؛ نتائج بمصادر وروابط."},
     {"tool": "fetch_url", "status": "available", "detail": "جلب نص صفحة عامة بحد حجم ومهلة وحماية SSRF."},
     {"tool": "http_get", "status": "available", "detail": "GET لخدمات API عامة بنفس حماية fetch_url."},
     {"tool": "create_file", "status": "available_sandbox", "detail": "إنشاء ملفات داخل sandbox الخادم فقط (path + content)."},
@@ -2774,6 +3028,7 @@ class Handler(BaseHTTPRequestHandler):
                     "provider": row["provider"] if row else None,
                     "model": row["model"] if row else None,
                     "vision": vision_status(),
+                    "search": search_status(),
                     "provider_configured": provider_configured(),
                                             "vision_configured": vision_configured(),
                     "tools": TOOL_STATUS,
