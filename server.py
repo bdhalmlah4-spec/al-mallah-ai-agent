@@ -296,6 +296,11 @@ def init_db():
             access_token_enc TEXT, refresh_token_enc TEXT,
             account_id TEXT, account_name TEXT, scopes TEXT,
             extra_enc TEXT, connected INTEGER DEFAULT 0, updated TEXT);
+        CREATE TABLE IF NOT EXISTS connector_config(
+            owner_key TEXT DEFAULT 'owner', connector TEXT, name TEXT,
+            url TEXT, config_enc TEXT, connected INTEGER DEFAULT 0,
+            account_name TEXT, updated TEXT,
+            PRIMARY KEY(owner_key, connector));
         CREATE TABLE IF NOT EXISTS content_drafts(
             id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT, kind TEXT,
             title TEXT, body TEXT, scheduled_for TEXT, status TEXT,
@@ -939,7 +944,9 @@ _SOURCE_NAMES = [
     ("un.org", "الأمم المتحدة"), ("bbc.com", "BBC"), ("bbc.co.uk", "BBC"),
     ("icc-cpi.int", "المحكمة الجنائية الدولية"), ("reuters.com", "رويترز"),
     ("apnews.com", "AP"), ("who.int", "منظمة الصحة العالمية"),
-    ("gov.sa", "جهة حكومية سعودية"), ("gov.eg", "جهة حكومية مصرية"),
+    ("absher.sa", "أبشر"), ("my.gov.sa", "المنصة الوطنية الموحدة"),
+    ("moi.gov.sa", "وزارة الداخلية السعودية"), ("gov.sa", "جهة حكومية سعودية"),
+    ("gov.eg", "جهة حكومية مصرية"),
     ("skynewsarabia.com", "سكاي نيوز عربية"), ("alarabiya.net", "العربية"),
     ("dw.com", "DW"), ("france24.com", "فرانس 24"), ("cnn.com", "CNN"),
     ("thedailystar.net", "ذا ديلي ستار"),
@@ -953,7 +960,8 @@ _TRUSTED_HOSTS = ("bbc.com", "bbc.co.uk", "aljazeera.net", "reuters.com",
 _WEAK_HOST_HINTS = ("howstuffworks", "modeldiplomat", "blogspot",
                     "wordpress.com", "medium.com", "quora.com",
                     "reddit.com", "pinterest.", "tumblr.com")
-_OFFICIAL_HOSTS = ("icc-cpi.int", "un.org", "who.int", "gov.sa", "gov.eg",
+_OFFICIAL_HOSTS = ("icc-cpi.int", "un.org", "who.int", "gov.sa", "absher.sa",
+                   "my.gov.sa", "gov.eg",
                    "gov.uk", "europa.eu", "worldbank.org", "imf.org")
 _DECEASED_OR_CLOSED = ("قذافي", "gaddafi", "صدام حسين", "saddam hussein",
                        "ميلوسيفيتش", "milosevic", "عمر البشير سقط")
@@ -1028,6 +1036,90 @@ def _is_historical_result(query, result):
     return bool(year and year < 2016)
 
 
+
+_GOV_PROCEDURE_RE = re.compile(
+    r"(ازاي|إزاي|كيف|خطوات|طريقة|نقل|انقل|تجديد|إصدار|اصدار|استخراج|حجز|"
+    r"تسجيل|توثيق|تصديق|إلغاء|الغاء|تعديل|تحديث).{0,60}"
+    r"(لوحة|لوحه|سيارة|سياره|مركبة|رخصة|رخصه|جواز|هوية|هويه|إقامة|اقامة|"
+    r"أبشر|ابشر|مرور|حكومي|حكومية|السعودية|السعوديه|تأشيرة|تاشيرة|سجل|"
+    r"بلدية|وزارة|منصة حكومية)|"
+    r"(أبشر|ابشر|المرور|منصة حكومية|خدمة حكومية)", re.I)
+
+def _is_gov_procedure(message):
+    return bool(_GOV_PROCEDURE_RE.search(str(message or "")))
+
+def _is_official_result(result):
+    host = (urllib.parse.urlparse(str(result.get("url") or "")).hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in _OFFICIAL_HOSTS)
+
+def _verify_source_links(results, timeout=4.0):
+    """Drop definitely-dead source links (404/410) before showing them.
+    Network errors keep the result (not proof of death); only a clear
+    404/410 from the site itself removes it."""
+    def alive(r):
+        url = str(r.get("url") or "")
+        if not re.match(r"(?i)^https?://", url):
+            return False
+        try:
+            _validate_public_url(url)
+        except Exception:
+            return False
+        for method in ("HEAD", "GET"):
+            try:
+                req = urllib.request.Request(url, method=method, headers={
+                    "User-Agent": "Mozilla/5.0 (compatible; MADARAI/1.0)",
+                    "Accept-Language": "ar,en"})
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return int(getattr(resp, "status", 200) or 200) < 400
+            except urllib.error.HTTPError as e:
+                if e.code in (404, 410):
+                    return False
+                if method == "GET":
+                    return e.code < 500
+            except Exception:
+                if method == "GET":
+                    return True
+        return True
+    items = list(results or [])
+    if not items:
+        return items
+    with ThreadPoolExecutor(max_workers=min(6, len(items))) as pool:
+        flags = list(pool.map(alive, items))
+    kept = [r for r, ok in zip(items, flags) if ok]
+    return kept
+
+def _gov_steps_template(message, results):
+    """Practical steps from official snippets; never evasive when an
+    official source exists, never inventing steps it does not show."""
+    official = [r for r in results if _is_official_result(r)]
+    pool = official or list(results or [])
+    steps = []
+    for r in pool:
+        snip = _clean_snippet(r.get("snippet"), r.get("title"))
+        for cand in re.split(r"(?<=[.!؟])\s+|؛\s+|\n+", snip or ""):
+            cand = cand.strip(" -–—:،")
+            if 18 <= len(cand) <= 240 and cand not in steps:
+                steps.append(cand)
+            if len(steps) >= 6:
+                break
+        if len(steps) >= 6:
+            break
+    lines = []
+    if official:
+        lines.append("من المصدر الرسمي (%s)، الخطوات العملية:" % _source_name(official[0]))
+    else:
+        lines.append("الخطوات العملية من المصادر المتاحة:")
+    if steps:
+        lines.extend("%d) %s." % (i + 1, st.rstrip(".")) for i, st in enumerate(steps))
+    else:
+        lines.append("افتح رابط المصدر الرسمي تحت وكمل الخدمة من هناك خطوة بخطوة؛ "
+                     "الصفحة نفسها معروضة قدامك في المتصفح.")
+    lines.append("لو ظهرت رسوم أو شروط مختلفة في حسابك، المعتمد هو اللي يظهر لك في المنصة الرسمية وقت التنفيذ.")
+    block = _short_sources_block(pool)
+    if block:
+        lines.append(block)
+    return "\n".join(lines)
+
 def _rank_search_results(query, results):
     """Official/recent first; old or deceased-person items are dropped
     when current alternatives exist, never presented as current."""
@@ -1044,7 +1136,7 @@ def _rank_search_results(query, results):
             continue
         host = (urllib.parse.urlparse(r["url"]).hostname or "").lower()
         if any(host == h or host.endswith("." + h) for h in _OFFICIAL_HOSTS):
-            score += 4
+            score += 10
         elif any(host == h or host.endswith("." + h) for h in _TRUSTED_HOSTS):
             score += 2
         if _is_weak_source(r):
@@ -1544,6 +1636,8 @@ def _search_template_answer(message, results, intent=None):
     lines = []
     intent = intent or _search_intent(message)
     scope = _entity_scope(message)
+    if _is_gov_procedure(message) and results:
+        return _gov_steps_template(message, results)
     # The warrants template serves names/count questions ONLY. A
     # when/where/yesno question about a warrant goes through the
     # general path, so no count/names tail is ever appended to it.
@@ -1646,6 +1740,9 @@ def _polish_search_reply(text, message, results, intent=None):
                 (scope == "heads_current" and re.search(
                     r"وزراء\s*:|قادة عسكريون\s*:|رؤساء سابقون\s*:", raw)):
             return _search_template_answer(message, results, intent)
+    if _is_gov_procedure(message) and any(_is_official_result(r) for r in results) and \
+            re.search(r"لا تثبت|مش حاسم|غير حاسم|لا تحسم|مش هجزم", raw):
+        return _gov_steps_template(message, results)
     visible = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", raw)
     if (len(visible.split()) > 150 or "Breadcrumb" in raw
             or re.search(r"%D[0-9A-Fa-f]{2}", visible)
@@ -2274,6 +2371,76 @@ _SETUP_STEPS = {
         ("connect", "الخطوة دي: اضغط «اربط إعلانات جوجل» في بطاقته عندي واختار الحساب صاحب صلاحية الإعلانات ووافق. بعتلي لقطة النتيجة."),
         ("verify", "قولي «خلصت» وأنا هتحقق من الربط. أي حملة تتعمل موقوفة أولًا، ومش هتشتغل بميزانية إلا بموافقتك الصريحة على الميزانية."),
     ],
+    "gmail": [
+        ("dev", "هقودك خطوة خطوة لربط Gmail. الخطوة 1: افتح الرابط ده:\n```\nhttps://console.cloud.google.com/apis/credentials\n```\nوفعّل Gmail API من المكتبة واعمل عميل OAuth ويب. بصراحة: صلاحيات Gmail قد تحتاج تحقق Google قبل الاستخدام العام. بعتلي لقطة اللي هيظهر."),
+        ("redirect", "الخطوة دي: الصق رابط إعادة التوجيه ده في خانته:\n```\nhttps://al-mallah-ai-agent.onrender.com/auth/gmail/callback\n```\nواحفظ. بعتلي لقطة تأكيد من غير سر."),
+        ("save", "الخطوة دي: الصق معرف العميل والسر بنفسك في لوحة تحكم المالك، بطاقة Gmail، واضغط حفظ. ما تبعتليش السر؛ قولي «حفظت» بس."),
+        ("connect", "الخطوة دي: اضغط «اربط Gmail» واختار حسابك ووافق على الصلاحيات. بعتلي لقطة النتيجة."),
+        ("verify", "قولي «خلصت» وأنا هتحقق من الربط. مش هبعت إيميل إلا بموافقتك على النص والمستلم."),
+    ],
+    "google_drive": [
+        ("dev", "هقودك خطوة خطوة لربط Google Drive. الخطوة 1: افتح الرابط ده:\n```\nhttps://console.cloud.google.com/apis/credentials\n```\nوفعّل Drive API واعمل عميل OAuth ويب. بعتلي لقطة اللي هيظهر."),
+        ("redirect", "الخطوة دي: الصق رابط إعادة التوجيه ده:\n```\nhttps://al-mallah-ai-agent.onrender.com/auth/google_drive/callback\n```\nواحفظ. بعتلي لقطة من غير سر."),
+        ("save", "الخطوة دي: الصق معرف العميل والسر بنفسك في لوحة تحكم المالك، بطاقة Drive، واضغط حفظ. ما تبعتليش السر."),
+        ("connect", "الخطوة دي: اضغط «اربط Google Drive» ووافق على حسابك. بعتلي لقطة النتيجة."),
+        ("verify", "قولي «خلصت» وأنا هتحقق من الربط بنفسي."),
+    ],
+    "google_calendar": [
+        ("dev", "هقودك خطوة خطوة لربط Google Calendar. الخطوة 1: افتح الرابط ده:\n```\nhttps://console.cloud.google.com/apis/credentials\n```\nوفعّل Calendar API واعمل عميل OAuth ويب. بعتلي لقطة اللي هيظهر."),
+        ("redirect", "الخطوة دي: الصق رابط إعادة التوجيه ده:\n```\nhttps://al-mallah-ai-agent.onrender.com/auth/google_calendar/callback\n```\nواحفظ. بعتلي لقطة من غير سر."),
+        ("save", "الخطوة دي: الصق معرف العميل والسر بنفسك في لوحة تحكم المالك، بطاقة التقويم، واضغط حفظ. ما تبعتليش السر."),
+        ("connect", "الخطوة دي: اضغط «اربط Google Calendar» ووافق على حسابك. بعتلي لقطة النتيجة."),
+        ("verify", "قولي «خلصت» وأنا هتحقق. مش هعمل حدث بدعوات إلا بموافقتك."),
+    ],
+    "search_console": [
+        ("dev", "هقودك خطوة خطوة لربط Search Console. الخطوة 1: افتح الرابط ده:\n```\nhttps://console.cloud.google.com/apis/credentials\n```\nوفعّل Search Console API واعمل عميل OAuth ويب بحساب مالك المواقع الموثقة. بعتلي لقطة اللي هيظهر."),
+        ("redirect", "الخطوة دي: الصق رابط إعادة التوجيه ده:\n```\nhttps://al-mallah-ai-agent.onrender.com/auth/search_console/callback\n```\nواحفظ. بعتلي لقطة من غير سر."),
+        ("save", "الخطوة دي: الصق معرف العميل والسر بنفسك في لوحة تحكم المالك، بطاقة Search Console، واضغط حفظ. ما تبعتليش السر."),
+        ("connect", "الخطوة دي: اضغط «اربط Search Console» ووافق على الحساب. بعتلي لقطة النتيجة."),
+        ("verify", "قولي «خلصت» وأنا هتحقق وأعرض مواقعك الموثقة."),
+    ],
+    "google_maps": [
+        ("dev", "هقودك خطوة خطوة لربط خرائط جوجل. الخطوة 1: افتح الرابط ده:\n```\nhttps://console.cloud.google.com/apis/credentials\n```\nوفعّل Places API واعمل مفتاح API. بصراحة: قد تحتاج فوترة Google. بعتلي لقطة من غير المفتاح."),
+        ("save", "الخطوة دي: الصق مفتاح خرائط جوجل بنفسك في لوحة تحكم المالك، بطاقة خرائط جوجل، واضغط حفظ. ما تبعتليش المفتاح؛ قولي «حفظت» بس."),
+        ("verify", "قولي «خلصت» وأنا هتحقق ببحث مكان تجريبي."),
+    ],
+    "linkedin": [
+        ("dev", "هقودك خطوة خطوة لربط لينكدإن. الخطوة 1: افتح الرابط ده:\n```\nhttps://www.linkedin.com/developers/apps\n```\nواعمل تطبيق وفعّل Sign In وShare on LinkedIn. بصراحة: النشر قد يحتاج مراجعة LinkedIn. بعتلي لقطة اللي هيظهر."),
+        ("redirect", "الخطوة دي: الصق رابط إعادة التوجيه ده:\n```\nhttps://al-mallah-ai-agent.onrender.com/auth/linkedin/callback\n```\nواحفظ. بعتلي لقطة من غير سر."),
+        ("save", "الخطوة دي: الصق معرف العميل والسر بنفسك في لوحة تحكم المالك، بطاقة لينكدإن، واضغط حفظ. ما تبعتليش السر."),
+        ("connect", "الخطوة دي: اضغط «اربط لينكدإن» ووافق في صفحة LinkedIn الرسمية. بعتلي لقطة النتيجة."),
+        ("verify", "قولي «خلصت» وأنا هتحقق. مش هنشر إلا بموافقتك على النص."),
+    ],
+    "mostaql": [
+        ("open", "هقودك خطوة خطوة لاستخدام مستقل. الخطوة 1: افتح الرابط ده:\n```\nhttps://mostaql.com/projects\n```\nوسجّل دخولك بنفسك هناك. ما تبعتليش كلمة سرك ولا رمزك. بعتلي لقطة المشروعات أو قولّي بتدور على شغل إيه."),
+        ("search", "الخطوة دي: قولّي كلمات المشروعات اللي عايزها وأنا أبحث وأقرأ البريف وأطابق عرضك مع طلب العميل بالضبط."),
+        ("offer", "الخطوة دي: هراجع معاك نص العرض والسعر والمدة، ومش هيتبعت إلا بموافقتك الصريحة عليهم. الأتمتة المخالفة لسياسات مستقل قد تعرض حسابك للحظر."),
+    ],
+    "nafezly": [
+        ("open", "هقودك خطوة خطوة لاستخدام نفذلي. الخطوة 1: افتح الرابط ده:\n```\nhttps://nafezly.com/projects\n```\nوسجّل دخولك بنفسك هناك. ما تبعتليش كلمة سرك ولا رمزك. بعتلي لقطة المشروعات أو قولّي بتدور على شغل إيه."),
+        ("search", "الخطوة دي: قولّي كلمات المشروعات وأنا أبحث وأقرأ البريف وأجهز عرضًا مطابقًا."),
+        ("offer", "الخطوة دي: نراجع النص والسعر والمدة معًا، والإرسال بموافقتك الصريحة بس. الأتمتة المخالفة قد تعرض حسابك للحظر."),
+    ],
+    "khamsat": [
+        ("open", "هقودك خطوة خطوة لاستخدام خمسات. الخطوة 1: افتح الرابط ده:\n```\nhttps://khamsat.com/community/requests\n```\nوسجّل دخولك بنفسك هناك. ما تبعتليش كلمة سرك ولا رمزك. بعتلي لقطة الطلبات أو قولّي بتدور على شغل إيه."),
+        ("search", "الخطوة دي: قولّي نوع الخدمة وأنا أبحث في الطلبات وأقرأ المطلوب وأجهز ردًا مطابقًا."),
+        ("offer", "الخطوة دي: نراجع النص والسعر معًا، والإرسال بموافقتك الصريحة بس. الأتمتة المخالفة قد تعرض حسابك للحظر."),
+    ],
+    "whatsapp": [
+        ("dev", "هقودك خطوة خطوة لربط واتساب للأعمال. الخطوة 1: افتح الرابط ده:\n```\nhttps://developers.facebook.com/apps/\n```\nواعمل تطبيق أعمال وأضف WhatsApp واربط رقم أعمالك. بعتلي لقطة اللي هيظهر من غير توكن."),
+        ("save", "الخطوة دي: الصق توكن WhatsApp Cloud API ومعرف رقم الهاتف بنفسك في لوحة تحكم المالك، بطاقة واتساب، واضغط حفظ. ما تبعتليش التوكن؛ قولي «حفظت» بس."),
+        ("verify", "قولي «خلصت» وأنا هتحقق من الرقم. مش هبعت رسالة إلا بموافقتك على النص والرقم."),
+    ],
+    "telegram": [
+        ("bot", "هقودك خطوة خطوة لربط تيليجرام. الخطوة 1: افتح تيليجرام وابحث عن BotFather واعمل بوت جديد بنفسك. ما تبعتليش توكن البوت. بعتلي لقطة من غير التوكن أو قولّي «عملته»."),
+        ("save", "الخطوة دي: الصق توكن البوت بنفسك في لوحة تحكم المالك، بطاقة تيليجرام، واضغط حفظ. قولي «حفظت» بس."),
+        ("verify", "قولي «خلصت» وأنا هتحقق من البوت. مش هبعت رسالة إلا بموافقتك."),
+    ],
+    "custom_site": [
+        ("url", "هقودك خطوة خطوة لربط أي موقع. الخطوة 1: حط رابط الموقع العام اللي عايز تستخدمه، وأنا أفتحه قدامك في المتصفح الحي. تسجيل الدخول دايمًا بنفسك، وما تبعتش كلمة سر أو رمز."),
+        ("login", "الخطوة دي: لو الموقع طلب دخول أو تحقق، كمله بنفسك من الرابط وبعتلي لقطة اللي هيظهر بعدها، وأنا أكمل من هناك خطوة واحدة."),
+        ("use", "الخطوة دي: قولّي عايز تعمل إيه في الموقع بالضبط، وأنا أنفذ المتاح وأقف عند أي إرسال/نشر/دفع/حذف لموافقتك الصريحة."),
+    ],
     "provider": [
         ("start", "هقودك خطوة خطوة. الخطوة 1: افتح الدرج ← الإعدادات ← بطاقة «مزود الذكاء الاصطناعي» وبعتلي لقطة الشاشة من غير ما يظهر أي مفتاح."),
         ("values", "الخطوة دي: املأ الخانات بالقيم اللي هديهالك في صناديق نسخ حسب المزود اللي اخترته، والصق مفتاحك بنفسك في خانة المفتاح واضغط زر الربط البنفسجي. ما تبعتليش المفتاح ولا لقطة فيها المفتاح؛ قولي «اتربط» بس."),
@@ -2291,6 +2458,18 @@ _SETUP_STEPS = {
     ],
 }
 _SETUP_SERVICE_WORDS = [
+    ("mostaql", r"مستقل|mostaql"),
+    ("nafezly", r"نفذلي|nafezly"),
+    ("khamsat", r"خمسات|khamsat"),
+    ("whatsapp", r"واتساب|whatsapp"),
+    ("telegram", r"تيليجرام|telegram"),
+    ("linkedin", r"لينكدإن|لينكدان|linkedin"),
+    ("gmail", r"gmail|جيميل|بريد جوجل"),
+    ("google_drive", r"google drive|درايف|drive"),
+    ("google_calendar", r"google calendar|تقويم جوجل|كالندر"),
+    ("search_console", r"search console|سيرش كونسول|كونسول البحث"),
+    ("google_maps", r"خرائط جوجل|google maps|خرائط"),
+    ("custom_site", r"أي موقع|اي موقع|موقع مخصص|موقع تاني|موقع ثاني|custom site"),
     ("google_ads", r"إعلانات\s*(جوجل|يوتيوب)|google\s*ads|adwords"),
     ("facebook", r"فيسبوك|الفيسبوك|facebook|\bfb\b|ميتا|meta"),
     ("youtube", r"يوتيوب|youtube"),
@@ -2904,7 +3083,7 @@ def _fb_graph(method, path, params=None, token=None):
         headers["Content-Type"] = "application/x-www-form-urlencoded"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace")[:1000]
@@ -3054,6 +3233,26 @@ PLATFORMS = {
         "scopes": "https://www.googleapis.com/auth/adwords",
         "review_note": "التنفيذ يحتاج Developer Token معتمدًا من Google وحساب إعلانات وصلاحية وصول؛ الحملات تُنشأ موقوفة ولا تعمل بميزانية إلا بموافقة صريحة.",
     },
+    "gmail": {"name": "Gmail", "dev_url": "https://console.cloud.google.com/apis/credentials",
+        "auth_url": "https://accounts.google.com/o/oauth2/v2/auth", "token_url": "https://oauth2.googleapis.com/token",
+        "scopes": "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send",
+        "review_note": "صلاحيات Gmail حساسة وقد تحتاج تحقق Google قبل الاستخدام العام؛ الإرسال بموافقة صريحة فقط."},
+    "google_drive": {"name": "Google Drive", "dev_url": "https://console.cloud.google.com/apis/credentials",
+        "auth_url": "https://accounts.google.com/o/oauth2/v2/auth", "token_url": "https://oauth2.googleapis.com/token",
+        "scopes": "https://www.googleapis.com/auth/drive.readonly",
+        "review_note": "قراءة Drive بعد OAuth رسمي؛ أي رفع/حذف يحتاج صلاحية أوسع وموافقة صريحة."},
+    "google_calendar": {"name": "Google Calendar", "dev_url": "https://console.cloud.google.com/apis/credentials",
+        "auth_url": "https://accounts.google.com/o/oauth2/v2/auth", "token_url": "https://oauth2.googleapis.com/token",
+        "scopes": "https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/calendar.events",
+        "review_note": "قراءة التقويم وإنشاء أحداث بعد OAuth؛ إنشاء حدث بدعوات يحتاج موافقة صريحة."},
+    "search_console": {"name": "Google Search Console", "dev_url": "https://console.cloud.google.com/apis/credentials",
+        "auth_url": "https://accounts.google.com/o/oauth2/v2/auth", "token_url": "https://oauth2.googleapis.com/token",
+        "scopes": "https://www.googleapis.com/auth/webmasters.readonly",
+        "review_note": "قراءة أداء المواقع الموثقة في حسابك فقط بعد OAuth رسمي."},
+    "linkedin": {"name": "لينكدإن", "dev_url": "https://www.linkedin.com/developers/apps",
+        "auth_url": "https://www.linkedin.com/oauth/v2/authorization", "token_url": "https://www.linkedin.com/oauth/v2/accessToken",
+        "scopes": "openid profile email w_member_social",
+        "review_note": "النشر يحتاج منتج Share on LinkedIn ومراجعة LinkedIn؛ القبول مش مضمون."},
 }
 PUBLIC_BASE_FALLBACK = "https://al-mallah-ai-agent.onrender.com"
 
@@ -3098,7 +3297,8 @@ def platform_status(platform, public_base=""):
 
 def all_platform_statuses(public_base=""):
     return [platform_status(p, public_base) for p in
-            ("facebook", "instagram", "tiktok", "x", "youtube", "google_ads")]
+            ("facebook", "instagram", "tiktok", "x", "youtube", "google_ads",
+             "gmail", "google_drive", "google_calendar", "search_console", "linkedin")]
 
 def platform_oauth_state(platform):
     exp = str(int(time.time()) + 600)
@@ -3125,7 +3325,7 @@ def _platform_extra(row):
             return {}
     return {}
 
-def _platform_http(method, url, data=None, headers=None, json_body=None):
+def _platform_http(method, url, data=None, headers=None, json_body=None, timeout=30):
     hdrs = {"Accept": "application/json"}
     hdrs.update(headers or {})
     body = None
@@ -3137,7 +3337,7 @@ def _platform_http(method, url, data=None, headers=None, json_body=None):
         hdrs["Content-Type"] = "application/x-www-form-urlencoded"
     req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace")[:800]
@@ -3208,6 +3408,12 @@ def tool_platform_account_info(args):
         st = items[0].get("statistics") or {}
         return "قناة يوتيوب: %s، مشتركون: %s، فيديوهات: %s" % (
             sn.get("title"), st.get("subscriberCount", "?"), st.get("videoCount", "?"))
+    if platform in ("gmail", "google_drive", "google_calendar", "search_console"):
+        d = _platform_http("GET", "https://www.googleapis.com/oauth2/v2/userinfo", headers=auth)
+        return "حساب Google مربوط لـ%s: %s" % (PLATFORMS[platform]["name"], d.get("email") or d.get("name") or "حساب موثق")
+    if platform == "linkedin":
+        d = _platform_http("GET", "https://api.linkedin.com/v2/userinfo", headers=auth)
+        return "حساب لينكدإن: %s" % (d.get("name") or d.get("email") or "حساب موثق")
     # google_ads
     row = platform_row(platform)
     extra = _platform_extra(row)
@@ -3225,8 +3431,8 @@ def tool_platform_post(args):
     media_url = str(args.get("media_url") or args.get("image_url") or args.get("video_url") or "").strip()
     if platform == "facebook":
         return tool_facebook_post({"message": text, "link": media_url})
-    if platform not in PLATFORMS or platform == "google_ads":
-        raise ToolError("حدد منصة نشر: instagram أو tiktok أو x أو youtube.")
+    if platform not in PLATFORMS or platform in ("google_ads", "gmail", "google_drive", "google_calendar", "search_console"):
+        raise ToolError("حدد منصة نشر: instagram أو tiktok أو x أو youtube أو linkedin.")
     _platform_token(platform)  # honest not-connected error first
     if platform == "x" and not text:
         raise ToolError("يلزم نص التغريدة.")
@@ -3290,6 +3496,18 @@ def platform_execute_approved(action, payload):
             return {"started": True, "platform": "tiktok",
                     "publish_id": (d.get("data") or {}).get("publish_id"),
                     "note": "بدأ الرفع خاصًا SELF_ONLY حتى اعتماد مراجعة TikTok للنشر العام."}
+        if platform == "linkedin":
+            me = _platform_http("GET", "https://api.linkedin.com/v2/userinfo", headers=auth)
+            sub = me.get("sub") or ""
+            if not sub:
+                raise ToolError("لينكدإن مربوط لكن معرف العضو غير ظاهر؛ أعد الربط.")
+            d = _platform_http("POST", "https://api.linkedin.com/rest/posts",
+                headers={**auth, "LinkedIn-Version": "202401", "X-Restli-Protocol-Version": "2.0.0"},
+                json_body={"author": "urn:li:person:" + sub, "commentary": text,
+                           "visibility": "PUBLIC", "distribution": {"feedDistribution": "MAIN_FEED"},
+                           "lifecycleState": "PUBLISHED"})
+            audit("platform_post_published", "linkedin")
+            return {"published": True, "platform": "linkedin", "id": d.get("id")}
         if platform == "youtube":
             raise ToolError("رفع يوتيوب يحتاج ملف فيديو فعليًا يُرفع من الجهاز/الخادم، لا رابطًا فقط؛ المسودة محفوظة ولم يُنشر شيء.")
     if action == "google_ads_campaign":
@@ -3320,6 +3538,438 @@ def platform_execute_approved(action, payload):
     return None
 
 
+# ---------- UNIVERSAL CONNECTORS + BROWSER ENGINE + FREELANCE ----------
+# Official OAuth/API where it exists; otherwise live browser with the
+# USER logging in himself (passwords/codes never accepted or stored),
+# explicit approval before send/publish/pay/delete/agree, hard stop at
+# captcha/verification/blocks. Connector memory keyed by owner_key.
+BROWSER_CONNECTORS = {
+    "mostaql": {"name": "مستقل", "url": "https://mostaql.com/projects", "method": "browser",
+        "note": "لا API عام رسمي؛ البحث وقراءة البريف بالمتصفح الحي، وتسجيل الدخول بنفسك، والإرسال بموافقة صريحة على النص والسعر. الأتمتة المخالفة قد تعرض الحساب للحظر."},
+    "nafezly": {"name": "نفذلي", "url": "https://nafezly.com/projects", "method": "browser",
+        "note": "لا API عام رسمي؛ البحث وقراءة البريف بالمتصفح الحي، وتسجيل الدخول بنفسك، والإرسال بموافقة صريحة على النص والسعر. الأتمتة المخالفة قد تعرض الحساب للحظر."},
+    "khamsat": {"name": "خمسات", "url": "https://khamsat.com/community/requests", "method": "browser",
+        "note": "لا API عام رسمي؛ البحث وقراءة الطلبات بالمتصفح الحي، وتسجيل الدخول بنفسك، والإرسال بموافقة صريحة. الأتمتة المخالفة قد تعرض الحساب للحظر."},
+    "whatsapp": {"name": "واتساب للأعمال", "url": "https://developers.facebook.com/apps/", "method": "api_key",
+        "note": "الإرسال الرسمي عبر WhatsApp Cloud API برقم أعمال وتوكن تحفظه بنفسك في لوحة المالك؛ الإرسال بموافقة صريحة على النص والرقم."},
+    "telegram": {"name": "تيليجرام", "url": "https://core.telegram.org/bots", "method": "api_key",
+        "note": "عبر بوت رسمي تنشئه عند BotFather وتحفظ توكنه بنفسك في لوحة المالك؛ الإرسال بموافقة صريحة."},
+    "google_maps": {"name": "خرائط جوجل", "url": "https://console.cloud.google.com/apis/credentials", "method": "api_key",
+        "note": "بحث أماكن بمفتاح Google Maps تحفظه بنفسك في لوحة المالك (قد يحتاج فوترة Google)؛ من غير مفتاح أبحث بمصادر عامة وأقول ذلك."},
+}
+FREELANCE_SITES = {"mostaql": "mostaql.com", "nafezly": "nafezly.com", "khamsat": "khamsat.com"}
+
+def connector_row(connector, owner_key="owner"):
+    try:
+        return q1("SELECT * FROM connector_config WHERE owner_key=? AND connector=?", (owner_key, connector))
+    except Exception:
+        return None
+
+def _connector_cfg(row):
+    if row and row["config_enc"]:
+        try:
+            return json.loads(decrypt_text(row["config_enc"]))
+        except Exception:
+            return {}
+    return {}
+
+def connector_status(connector, public_base="", owner_key="owner"):
+    if connector == "facebook" or connector in PLATFORMS:
+        st = platform_status(connector, public_base)
+        st.update({"connector": connector, "method": "oauth"})
+        return st
+    if connector.startswith("custom:"):
+        row = connector_row(connector, owner_key)
+        return {"connector": connector, "name": row["name"] if row else connector,
+                "url": row["url"] if row else "", "method": "browser",
+                "connected": bool(row and row["connected"]), "app_configured": bool(row),
+                "note": "موقع مخصص: يفتح في المتصفح الحي، وتسجيل الدخول بنفسك، والإجراءات الحساسة بموافقة صريحة."}
+    meta = BROWSER_CONNECTORS[connector]
+    row = connector_row(connector, owner_key)
+    connected = bool(row and row["connected"])
+    return {"connector": connector, "platform": connector, "name": meta["name"],
+            "url": (row["url"] if row and row["url"] else meta["url"]),
+            "method": meta["method"], "connected": connected,
+            "app_configured": bool(row and row["config_enc"]),
+            "account_name": row["account_name"] if row else None,
+            "review_note": meta["note"],
+            "note": ("مربوط/مهيأ فعلًا." if connected else
+                     "غير مربوط بعد؛ التجهيز والبحث وقراءة الصفحات العامة متاحة، والتنفيذ داخل الحساب بعد ربطك/دخولك بنفسك وموافقتك.")}
+
+def all_connector_statuses(public_base="", owner_key="owner"):
+    out = [connector_status(p, public_base, owner_key) for p in
+           ("facebook", "instagram", "tiktok", "x", "youtube", "google_ads",
+            "gmail", "google_drive", "google_calendar", "search_console", "linkedin")]
+    out += [connector_status(c, public_base, owner_key) for c in BROWSER_CONNECTORS]
+    try:
+        for row in q("SELECT connector FROM connector_config WHERE owner_key=? AND connector LIKE 'custom:%' ORDER BY updated DESC", (owner_key,)):
+            out.append(connector_status(row["connector"], public_base, owner_key))
+    except Exception:
+        pass
+    return out
+
+def tool_connector_status(args):
+    name = str(args.get("connector") or args.get("platform") or "").strip().lower()
+    aliases = {"مستقل": "mostaql", "نفذلي": "nafezly", "خمسات": "khamsat", "واتساب": "whatsapp",
+               "تيليجرام": "telegram", "لينكدإن": "linkedin", "لينكدان": "linkedin",
+               "جيميل": "gmail", "درايف": "google_drive", "تقويم": "google_calendar", "خرائط": "google_maps"}
+    name = aliases.get(name, name)
+    if name and (name in PLATFORMS or name == "facebook" or name in BROWSER_CONNECTORS or name.startswith("custom:")):
+        st = connector_status(name)
+        return "%s: %s (%s). %s" % (st["name"], "مربوط" if st["connected"] else "غير مربوط",
+                                    st["method"], st.get("review_note") or st["note"])
+    return "\n".join("%s: %s (%s)" % (st["name"], "مربوط" if st["connected"] else "غير مربوط", st["method"])
+                     for st in all_connector_statuses())
+
+_SENSITIVE_BROWSER_RE = re.compile(
+    r"إرسال|ارسال|نشر|انشر|شراء|اشتري|دفع|ادفع|حذف|احذف|تأكيد الطلب|submit|send|publish|"
+    r"buy|pay|checkout|delete|confirm order|agree|تقديم العرض|أرسل العرض|ارسل العرض", re.I)
+_CAPTCHA_RE = re.compile(
+    r"captcha|recaptcha|hcaptcha|تحقق أنك إنسان|لست روبوت|not a robot|verify you are human|"
+    r"أدخل رمز التحقق|enter the code|two.factor|المصادقة الثنائية|تم حظر|access denied|blocked", re.I)
+
+def _browser_steps(args):
+    steps = args.get("steps") or args.get("actions") or []
+    if isinstance(steps, str):
+        try:
+            steps = json.loads(steps)
+        except Exception:
+            steps = []
+    if not steps and args.get("url"):
+        steps = [{"action": "goto", "url": args["url"]}]
+        if args.get("click"):
+            steps.append({"action": "click", "text": args["click"]})
+        if args.get("fill"):
+            steps.append({"action": "fill", "label": args.get("label", ""), "value": args["fill"]})
+        if args.get("scroll"):
+            steps.append({"action": "scroll"})
+    return [st for st in steps if isinstance(st, dict)][:20]
+
+def _browser_sensitive(steps):
+    for st in steps:
+        act = str(st.get("action") or "").lower()
+        if act in ("submit", "send", "publish", "pay", "buy", "delete"):
+            return True
+        if act == "click" and _SENSITIVE_BROWSER_RE.search(str(st.get("text") or st.get("selector") or "")):
+            return True
+        if act == "fill" and re.search(r"password|كلمة السر|كلمة المرور",
+                                       str(st.get("label") or st.get("selector") or ""), re.I):
+            return True
+    return False
+
+def tool_browser_action(args, approved=False):
+    """General live-browser engine: goto/click/fill/scroll/upload/download
+    on any public site, screenshot per step. Sensitive final actions
+    create an approval first; captcha/login/block stops for the user.
+    Passwords are never accepted or typed."""
+    steps = _browser_steps(args)
+    if not steps:
+        raise ToolError("يلزم steps أو url لتشغيل المتصفح العام.")
+    for st in steps:
+        blob = json.dumps(st, ensure_ascii=False).lower()
+        if '"password"' in blob:
+            raise ToolError("مش بقبل كلمات سر في المحادثة أو الأدوات؛ سجّل دخولك بنفسك في المتصفح.")
+    if _browser_sensitive(steps) and not approved:
+        shown = "تنفيذ خطوات متصفح حساسة: " + "; ".join(
+            "%s %s" % (st.get("action"), str(st.get("text") or st.get("url") or "")[:80]) for st in steps)
+        return _platform_request_approval("browser_action", {"steps": steps}, shown)
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        raise ToolError("المتصفح الآلي غير مثبت على الخادم: ثبّت playwright ومتصفح Chromium.")
+    results = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        try:
+            page = browser.new_page(viewport={"width": 900, "height": 1200})
+            for i, st in enumerate(steps):
+                act = str(st.get("action") or "").lower()
+                if act == "goto":
+                    url = str(st.get("url") or "").strip()
+                    if not re.match(r"(?i)^https?://", url):
+                        url = "https://" + url
+                    _validate_public_url(url)
+                    _emit_browser("browser_start", title=url, url=url, status="بيفتح الموقع قدامك…")
+                    page.goto(url, timeout=30000, wait_until="domcontentloaded")
+                elif act == "click":
+                    if st.get("selector"):
+                        page.click(str(st["selector"]), timeout=10000)
+                    else:
+                        page.get_by_text(str(st.get("text") or ""), exact=False).first.click(timeout=10000)
+                    page.wait_for_timeout(800)
+                elif act == "fill":
+                    label = str(st.get("label") or "")
+                    if re.search(r"password|كلمة السر|كلمة المرور", label, re.I):
+                        results.append("وقفت: خانة كلمة سر؛ اكتبها بنفسك.")
+                        break
+                    if st.get("selector"):
+                        page.fill(str(st["selector"]), str(st.get("value") or ""), timeout=10000)
+                    else:
+                        page.get_by_label(label, exact=False).first.fill(str(st.get("value") or ""), timeout=10000)
+                elif act == "press":
+                    page.keyboard.press(str(st.get("key") or "Enter")); page.wait_for_timeout(800)
+                elif act == "scroll":
+                    page.mouse.wheel(0, int(st.get("amount") or 900)); page.wait_for_timeout(500)
+                elif act == "upload":
+                    path = _sandbox_path(str(st.get("file") or ""))
+                    if not os.path.isfile(path):
+                        raise ToolError("ملف الرفع غير موجود في sandbox.")
+                    page.set_input_files(str(st.get("selector") or "input[type=file]"), path)
+                elif act == "download":
+                    with page.expect_download(timeout=15000) as dl_info:
+                        if st.get("selector"):
+                            page.click(str(st["selector"]))
+                        else:
+                            page.get_by_text(str(st.get("text") or "تحميل"), exact=False).first.click()
+                    dl = dl_info.value
+                    name = os.path.basename(dl.suggested_filename or "download.bin")
+                    dl.save_as(_sandbox_path(name))
+                    results.append("نزّلت الملف في sandbox: " + name)
+                elif act in ("submit", "send", "publish", "pay", "buy", "delete"):
+                    if st.get("selector"):
+                        page.click(str(st["selector"]), timeout=10000)
+                    elif st.get("text"):
+                        page.get_by_text(str(st["text"]), exact=False).first.click(timeout=10000)
+                    page.wait_for_timeout(1200)
+                elif act == "wait":
+                    page.wait_for_timeout(min(int(st.get("ms") or 1000), 5000))
+                else:
+                    results.append("خطوة غير معروفة اتخطت: " + act); continue
+                _validate_public_url(page.url)
+                title = page.title()
+                body = ""
+                try:
+                    body = page.inner_text("body")[:3000]
+                except Exception:
+                    pass
+                shot = _page_screenshot(page)
+                _emit_browser("browser_update", title=title or page.url, url=page.url,
+                              status="خطوة %d من %d خلصت" % (i + 1, len(steps)), screenshot=shot)
+                if _CAPTCHA_RE.search(title + "\n" + body):
+                    _emit_browser("browser_done", title=title or page.url, url=page.url,
+                                  status="وقفت عند تحقق/حظر — محتاج تدخلك", screenshot=shot)
+                    return ("وقفت عند كابتشا/تحقق/حظر في «%s» ومش هتجاوزه. افتح الرابط بنفسك "
+                            "وكمل التحقق أو تسجيل الدخول، وبعدين قولّي أكمل إيه.\nالرابط: %s"
+                            % (title or page.url, page.url))
+                if re.search(r"تسجيل الدخول|sign in|log in", title, re.I) and re.search(r"كلمة السر|password", body, re.I):
+                    _emit_browser("browser_done", title=title or page.url, url=page.url,
+                                  status="صفحة تسجيل دخول — دخولك بنفسك", screenshot=shot)
+                    return ("دي صفحة تسجيل دخول «%s». سجّل دخولك بنفسك من الرابط (مش هطلب كلمة سرك "
+                            "ولا رمزك)، وبعدها قولّي أكمل إيه.\nالرابط: %s\n\n%s"
+                            % (title or page.url, page.url, body[:1500]))
+                results.append("خطوة %d (%s): %s — %s" % (i + 1, act, title, page.url))
+            title = page.title()
+            text = ""
+            try:
+                text = page.inner_text("body")[:6000]
+            except Exception:
+                pass
+            _emit_browser("browser_done", title=title or page.url, url=page.url,
+                          status="خلصت خطوات المتصفح", screenshot=_page_screenshot(page))
+            audit("browser_action_done", page.url[:200])
+            return "\n".join(results) + "\n\nعنوان الصفحة: %s\nالرابط: %s\n\n%s" % (title, page.url, text)
+        finally:
+            browser.close()
+
+def _freelance_platform(args):
+    name = str(args.get("platform") or "").strip().lower()
+    name = {"مستقل": "mostaql", "نفذلي": "nafezly", "خمسات": "khamsat"}.get(name, name)
+    if name not in FREELANCE_SITES:
+        raise ToolError("حدد المنصة: mostaql أو nafezly أو khamsat.")
+    return name
+
+def tool_freelance_search(args):
+    platform = _freelance_platform(args)
+    query = str(args.get("query") or args.get("keywords") or "").strip()
+    if not query:
+        raise ToolError("يلزم كلمات بحث المشروعات.")
+    return tool_web_search({"query": "site:%s %s" % (FREELANCE_SITES[platform], query)})
+
+def tool_freelance_brief(args):
+    url = str(args.get("url") or "").strip()
+    if not url:
+        raise ToolError("يلزم رابط المشروع لقراءة البريف.")
+    return tool_browser_open({"url": url})
+
+def tool_freelance_offer_draft(args):
+    platform = _freelance_platform(args)
+    brief = str(args.get("brief") or args.get("text") or "").strip()
+    if len(brief) < 20:
+        raise ToolError("ابعت نص بريف المشروع أو رابطه أولًا عشان العرض يطابق طلب العميل.")
+    bm = re.search(r"(\d[\d,\.]*)\s*(\$|دولار|ريال|SAR|USD)", brief, re.I)
+    budget = "%s %s" % (bm.group(1), bm.group(2)) if bm else ""
+    dm = re.search(r"(\d+)\s*(يوم|أيام|ايام|days?)", brief, re.I)
+    days = dm.group(1) if dm else ""
+    return ("مسودة عرض %s مطابقة للبريف (لسه ما اتبعتتش):\n"
+            "أهلًا بيك، قرأت طلبك كاملًا وأقدر أنفذه كما هو موصوف: %s\n"
+            "اللي هسلمه: نفس المخرجات المطلوبة في البريف دون إضافة خدمات خارج النطاق، مع تحديثات مرحلية ومراجعة قبل التسليم النهائي.\n"
+            "السعر المقترح: %s — راجعه واعتمده بنفسك، لا أنزل عن سعرك المعتمد.\n"
+            "المدة المقترحة: %s — أكدها قبل الإرسال.\n"
+            "الإرسال الفعلي من حسابك بعد تسجيل دخولك بنفسك وموافقتك الصريحة على النص والسعر النهائيين؛ "
+            "الأتمتة المخالفة لسياسات المنصة قد تعرض حسابك للحظر."
+            % (BROWSER_CONNECTORS[platform]["name"], brief[:280],
+               budget or "حدده أنت (البريف لا يذكر ميزانية واضحة)",
+               (days + " يوم") if days else "حددها أنت (البريف لا يذكر مدة واضحة)"))
+
+def tool_freelance_submit(args):
+    platform = _freelance_platform(args)
+    text = str(args.get("text") or args.get("offer") or "").strip()
+    price = str(args.get("price") or "").strip()
+    url = str(args.get("url") or "").strip()
+    if not text or not price:
+        raise ToolError("يلزم نص العرض النهائي والسعر النهائي لطلب موافقة الإرسال.")
+    return _platform_request_approval(
+        "freelance_submit", {"platform": platform, "text": text, "price": price, "url": url},
+        "إرسال عرض %s بسعر %s: %s%s" % (BROWSER_CONNECTORS[platform]["name"], price,
+         text[:300], (" | " + url) if url else ""))
+
+def tool_gmail(args):
+    action = str(args.get("action") or "list").lower()
+    token = _platform_token("gmail")
+    auth = {"Authorization": "Bearer " + token}
+    if action == "send":
+        to = str(args.get("to") or "").strip(); subject = str(args.get("subject") or "").strip()
+        body = str(args.get("body") or "").strip()
+        if not to or not body:
+            raise ToolError("يلزم to وbody لطلب موافقة إرسال Gmail.")
+        return _platform_request_approval("gmail_send", {"to": to, "subject": subject, "body": body},
+            "إرسال Gmail إلى %s بعنوان «%s»: %s" % (to, subject, body[:300]))
+    query = str(args.get("query") or "").strip()
+    url = "https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=10"
+    if query:
+        url += "&q=" + urllib.parse.quote(query)
+    d = _platform_http("GET", url, headers=auth)
+    ids = [m.get("id") for m in d.get("messages") or []]
+    return "رسائل Gmail المطابقة (%d): %s" % (len(ids), ", ".join(ids) or "لا شيء")
+
+def tool_google_drive(args):
+    token = _platform_token("google_drive")
+    query = str(args.get("query") or "").strip()
+    url = ("https://www.googleapis.com/drive/v3/files?pageSize=20"
+           "&fields=files(id,name,mimeType,modifiedTime,webViewLink)")
+    if query:
+        url += "&q=" + urllib.parse.quote("name contains '%s'" % query.replace("'", ""))
+    d = _platform_http("GET", url, headers={"Authorization": "Bearer " + token})
+    files = d.get("files") or []
+    if not files:
+        return "لا ملفات Drive مطابقة ظاهرة."
+    return "\n".join("- %s (%s) %s" % (f.get("name"), f.get("mimeType"), f.get("webViewLink") or "") for f in files)
+
+def tool_google_calendar(args):
+    action = str(args.get("action") or "list").lower()
+    token = _platform_token("google_calendar")
+    auth = {"Authorization": "Bearer " + token}
+    if action == "create":
+        title = str(args.get("title") or "").strip()
+        start = str(args.get("start") or "").strip(); end = str(args.get("end") or "").strip()
+        if not title or not start or not end:
+            raise ToolError("يلزم title وstart وend بصيغة ISO لطلب موافقة إنشاء حدث.")
+        return _platform_request_approval("calendar_create",
+            {"title": title, "start": start, "end": end, "attendees": str(args.get("attendees") or "")},
+            "إنشاء حدث تقويم «%s» من %s إلى %s" % (title, start, end))
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    url = ("https://www.googleapis.com/calendar/v3/calendars/primary/events"
+           "?maxResults=15&singleEvents=true&orderBy=startTime&timeMin=" + urllib.parse.quote(now_iso))
+    d = _platform_http("GET", url, headers=auth)
+    items = d.get("items") or []
+    if not items:
+        return "لا أحداث قادمة ظاهرة في التقويم الأساسي."
+    return "\n".join("- %s: %s" % (e.get("summary"),
+                     (e.get("start") or {}).get("dateTime") or (e.get("start") or {}).get("date")) for e in items)
+
+def tool_search_console(args):
+    token = _platform_token("search_console")
+    auth = {"Authorization": "Bearer " + token}
+    site = str(args.get("site") or args.get("site_url") or "").strip()
+    if not site:
+        d = _platform_http("GET", "https://www.googleapis.com/webmasters/v3/sites", headers=auth)
+        sites = [e.get("siteUrl") for e in d.get("siteEntry") or []]
+        return "مواقع Search Console الموثقة: " + (", ".join(sites) or "لا شيء ظاهر")
+    end = datetime.now(timezone.utc).date()
+    start = end - timedelta(days=int(args.get("days") or 28))
+    d = _platform_http("POST", "https://www.googleapis.com/webmasters/v3/sites/%s/searchAnalytics/query"
+                       % urllib.parse.quote(site, safe=""), headers=auth,
+                       json_body={"startDate": start.isoformat(), "endDate": end.isoformat(),
+                                  "dimensions": ["query"], "rowLimit": 15})
+    rows = d.get("rows") or []
+    if not rows:
+        return "لا بيانات أداء ظاهرة لـ%s في الفترة دي." % site
+    return "\n".join("- %s: نقرات %s، ظهور %s، موضع %.1f" % (
+        (r.get("keys") or [""])[0], r.get("clicks"), r.get("impressions"),
+        float(r.get("position") or 0)) for r in rows)
+
+def tool_google_maps(args):
+    query = str(args.get("query") or "").strip()
+    if not query:
+        raise ToolError("يلزم query بحث الأماكن.")
+    key = _connector_cfg(connector_row("google_maps")).get("api_key", "")
+    if not key:
+        return ("خرائط جوجل غير مربوطة بمفتاح بعد، فده بحث عام بمصادر لا نتائج خرائط رسمية:\n"
+                + tool_web_search({"query": query + " خرائط عنوان ساعات العمل"}))
+    d = _platform_http("GET", "https://maps.googleapis.com/maps/api/place/textsearch/json?query="
+                       + urllib.parse.quote(query) + "&key=" + urllib.parse.quote(key))
+    places = d.get("results") or []
+    if not places:
+        return "لا أماكن ظاهرة في خرائط جوجل لهذا البحث."
+    return "\n".join("- %s — %s (تقييم %s)" % (pl.get("name"), pl.get("formatted_address"),
+                     pl.get("rating", "؟")) for pl in places[:8])
+
+def tool_messaging_send(args):
+    connector = str(args.get("platform") or "").strip().lower()
+    connector = {"واتساب": "whatsapp", "تيليجرام": "telegram"}.get(connector, connector)
+    text = str(args.get("text") or args.get("message") or "").strip()
+    target = str(args.get("to") or args.get("chat_id") or "").strip()
+    if connector not in ("whatsapp", "telegram") or not text or not target:
+        raise ToolError("حدد platform (whatsapp/telegram) والهدف والنص.")
+    row = connector_row(connector)
+    if not row or not row["connected"]:
+        raise ToolError("%s غير مربوط بعد؛ اربطه من لوحة تحكم المالك أولًا." % BROWSER_CONNECTORS[connector]["name"])
+    return _platform_request_approval(connector + "_send",
+        {"to": target, "chat_id": target, "text": text},
+        "إرسال %s إلى %s: %s" % (BROWSER_CONNECTORS[connector]["name"], target, text[:300]))
+
+def connector_execute_approved(action, payload):
+    if action == "browser_action":
+        return {"browser": tool_browser_action(payload, approved=True)}
+    if action == "freelance_submit":
+        audit("freelance_offer_approved_ready", payload.get("platform", ""))
+        return {"ready_to_submit": True, "platform": payload.get("platform"),
+                "note": ("العرض معتمد وجاهز بالنص والسعر النهائيين. الإرسال يتم من حسابك بعد "
+                         "تسجيل دخولك بنفسك في المتصفح الحي؛ لم أدّعِ إرسالًا لم يحدث، ولا أخزن كلمة سرك.")}
+    if action == "gmail_send":
+        token = _platform_token("gmail")
+        raw = base64.urlsafe_b64encode(
+            ("To: %s\r\nSubject: %s\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n%s"
+             % (payload.get("to"), payload.get("subject"), payload.get("body"))).encode("utf-8")).decode()
+        d = _platform_http("POST", "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+                           headers={"Authorization": "Bearer " + token}, json_body={"raw": raw})
+        audit("gmail_sent", str(d.get("id")))
+        return {"sent": True, "id": d.get("id")}
+    if action == "calendar_create":
+        token = _platform_token("google_calendar")
+        body = {"summary": payload.get("title"), "start": {"dateTime": payload.get("start")},
+                "end": {"dateTime": payload.get("end")}}
+        if payload.get("attendees"):
+            body["attendees"] = [{"email": e.strip()} for e in str(payload["attendees"]).split(",") if e.strip()]
+        d = _platform_http("POST", "https://www.googleapis.com/calendar/v3/calendars/primary/events",
+                           headers={"Authorization": "Bearer " + token}, json_body=body)
+        audit("calendar_event_created", str(d.get("id")))
+        return {"created": True, "id": d.get("id"), "link": d.get("htmlLink")}
+    if action in ("telegram_send", "whatsapp_send"):
+        connector = "telegram" if action == "telegram_send" else "whatsapp"
+        cfg = _connector_cfg(connector_row(connector))
+        if connector == "telegram":
+            d = _platform_http("POST", "https://api.telegram.org/bot%s/sendMessage" % cfg.get("bot_token", ""),
+                               json_body={"chat_id": payload.get("chat_id"), "text": payload.get("text")})
+            return {"sent": bool(d.get("ok")), "platform": "telegram"}
+        d = _platform_http("POST", "https://graph.facebook.com/v22.0/%s/messages" % cfg.get("phone_number_id", ""),
+                           headers={"Authorization": "Bearer " + cfg.get("access_token", "")},
+                           json_body={"messaging_product": "whatsapp", "to": payload.get("to"),
+                                      "type": "text", "text": {"body": payload.get("text")}})
+        return {"sent": True, "platform": "whatsapp", "id": (d.get("messages") or [{}])[0].get("id")}
+    return None
+
+
 TOOLS = {
     "web_search": tool_web_search,
     "fetch_url": tool_fetch_url,
@@ -3345,6 +3995,15 @@ TOOLS = {
     "platform_account_info": tool_platform_account_info,
     "platform_post": tool_platform_post,
     "google_ads_campaign": tool_google_ads_campaign,
+    "connector_status": tool_connector_status,
+    "browser_action": tool_browser_action,
+    "freelance_search": tool_freelance_search,
+    "freelance_brief": tool_freelance_brief,
+    "freelance_offer_draft": tool_freelance_offer_draft,
+    "freelance_submit": tool_freelance_submit,
+    "gmail": tool_gmail, "google_drive": tool_google_drive,
+    "google_calendar": tool_google_calendar, "search_console": tool_search_console,
+    "google_maps": tool_google_maps, "messaging_send": tool_messaging_send,
 }
 
 TOOL_STATUS = [
@@ -3362,7 +4021,7 @@ TOOL_STATUS = [
     {"tool": "memory_search", "status": "available", "detail": "بحث في ذاكرة الوكيل."},
     {"tool": "schedule_task", "status": "available", "detail": "جدولة على الخادم؛ تستمر ما دام الخادم شغالًا."},
     {"tool": "notify", "status": "available_local_record", "detail": "تسجيل إشعار؛ دفع الهاتف يحتاج FCM."},
-    {"tool": "browser_open", "status": "available_if_installed", "detail": "متصفح Chromium حقيقي للقراءة والتنقل فقط عبر Playwright؛ يحتاج تثبيته على الخادم، ولا يسجل دخولًا ولا يرسل نماذج."},
+    {"tool": "browser_open", "status": "available_if_installed", "detail": "متصفح Chromium حقيقي يفتح أي موقع عام بلقطة وعنوان ورابط؛ تسجيل الدخول بنفسك دائمًا."},
     {"tool": "facebook_page_info", "status": "available_if_connected", "detail": "معلومات صفحة فيسبوك بعد OAuth رسمي ناجح فقط."},
     {"tool": "facebook_list_posts", "status": "available_if_connected", "detail": "منشورات الصفحة بعد الربط الرسمي."},
     {"tool": "facebook_list_comments", "status": "available_if_connected", "detail": "تعليقات منشور بعد الربط الرسمي."},
@@ -3372,6 +4031,18 @@ TOOL_STATUS = [
     {"tool": "platform_account_info", "status": "available_if_connected", "detail": "قراءة حساب منصة بعد OAuth رسمي ناجح فقط."},
     {"tool": "platform_post", "status": "approval_required", "detail": "نشر على منصة مربوطة بعد موافقة صريحة على النص/الملف فقط."},
     {"tool": "google_ads_campaign", "status": "approval_required", "detail": "إنشاء حملة إعلانات جوجل موقوفة بعد موافقة على الميزانية؛ التشغيل موافقة منفصلة."},
+    {"tool": "connector_status", "status": "available", "detail": "حالة كل الموصلات: جوجل وفيسبوك وانستجرام وتيك توك وX ولينكدإن ومستقل ونفذلي وخمسات وواتساب وتيليجرام وخرائط ومواقع مخصصة."},
+    {"tool": "browser_action", "status": "approval_for_sensitive", "detail": "متصفح عام: فتح ونقر وكتابة نماذج وتمرير ورفع/تنزيل على أي موقع عام؛ الحساس بموافقة، وكابتشا/دخول يوقف لتدخل المستخدم."},
+    {"tool": "freelance_search", "status": "available_limited", "detail": "بحث مشروعات مستقل/نفذلي/خمسات بمصادر؛ لا API رسمي."},
+    {"tool": "freelance_brief", "status": "available_if_installed", "detail": "قراءة بريف مشروع من رابطه في المتصفح الحي."},
+    {"tool": "freelance_offer_draft", "status": "available", "detail": "مسودة عرض مطابقة للبريف مع سعر/مدة مقترحين؛ لا تُرسل وحدها."},
+    {"tool": "freelance_submit", "status": "approval_required", "detail": "إرسال عرض بعد موافقة على النص والسعر النهائيين ودخول المستخدم بنفسه؛ لا ادعاء إرسال بلا تنفيذ."},
+    {"tool": "gmail", "status": "available_if_connected", "detail": "قراءة/بحث Gmail بعد OAuth؛ الإرسال بموافقة صريحة."},
+    {"tool": "google_drive", "status": "available_if_connected", "detail": "بحث ملفات Drive بعد OAuth رسمي."},
+    {"tool": "google_calendar", "status": "available_if_connected", "detail": "أحداث التقويم بعد OAuth؛ الإنشاء بموافقة."},
+    {"tool": "search_console", "status": "available_if_connected", "detail": "مواقع وأداء Search Console بعد OAuth رسمي."},
+    {"tool": "google_maps", "status": "available_if_connected", "detail": "بحث أماكن خرائط جوجل بمفتاح المالك؛ من غيره بحث عام معلن."},
+    {"tool": "messaging_send", "status": "approval_required", "detail": "إرسال واتساب أعمال/تيليجرام بوت بعد الربط وموافقة على النص والهدف."},
 ]
 
 
@@ -3412,6 +4083,9 @@ def validate_tool_args(name, args):
         url = _first_str(args, ["url", "link", "href", "address", "website"])
         if not url or not re.match(r"(?i)^https?://", url):
             errors.append(name + ": الرابط لازم يبدأ بـ http:// أو https://")
+    elif name == "browser_action":
+        if not _browser_steps(args):
+            errors.append("browser_action: لازم steps أو url")
     elif name == "web_search":
         if not _first_str(args, ["query", "q", "search", "text"]):
             errors.append("web_search: لازم query واضح")
@@ -3434,7 +4108,7 @@ def run_tool(name, args, context=""):
         # Network tools are never retried wholesale: re-running a failed
         # multi-source search doubled its cost and blew the chat budget.
         rem = _remaining()
-        if name in ("web_search", "fetch_url", "http_get", "browser_open") or (rem is not None and rem < 8):
+        if name in ("web_search", "fetch_url", "http_get", "browser_open", "browser_action") or (rem is not None and rem < 8):
             record_error("فشل أداة " + name, str(first),
                          "راجع المدخلات أو الاتصال ثم أعد المحاولة بأمان.")
             return {"tool": name, "status": "error",
@@ -4350,7 +5024,9 @@ def _capabilities_reply():
         "محادثة وكتابة وتلخيص وترجمة وتجهيز خطط ومسودات",
         "بحث بمصادر وتلخيصها قصير",
         "إنشاء مواقع وملفات وعرضها قدامك في المتصفح الحي",
-        "إرشاد ربط الحسابات خطوة بخطوة من لقطاتك (فيسبوك وانستجرام وتيك توك وX ويوتيوب وإعلانات جوجل)",
+        "إرشاد ربط الحسابات خطوة بخطوة من لقطاتك (جوجل بكل خدماته وفيسبوك وانستجرام وتيك توك وX ولينكدإن ومستقل ونفذلي وخمسات وواتساب وتيليجرام وأي موقع)",
+        "متصفح عام يفتح أي موقع وينقر ويكتب نماذج ويرفع/ينزل ملفات قدامك، ويقف عند كابتشا أو تسجيل دخول لتدخلك",
+        "بحث مشروعات مستقل/نفذلي/خمسات وقراءة البريف وتجهيز عرض مطابق، والإرسال بموافقتك على النص والسعر",
         "خطط محتوى وتقوية صفحات وخطط إعلانات جوجل ويوتيوب ومسودات مجدولة من غير ربط",
         "ذاكرة وتعلم من تصحيحاتك وتطبيقها",
         ("تحليل الصور اللي تبعتها (مزود الرؤية مربوط)" if has_vision
@@ -4360,7 +5036,7 @@ def _capabilities_reply():
         can.append("الردود الحالية محلية لحد ما تربط مزود ذكاء")
     cannot = [
         "تنفيذ في حسابات غير مربوطة (المنصات المربوطة فعلًا: %s)" % (
-            "، ".join(st["name"] for st in all_platform_statuses() if st["connected"]) or "لا شيء بعد"),
+            "، ".join(st["name"] for st in all_connector_statuses() if st["connected"]) or "لا شيء بعد"),
         "نشر أو إرسال أو دفع أو شراء أو حذف مهم بلا موافقتك الصريحة",
         "توليد فيديو متحرك بلا أداة فيديو مربوطة (أجهز السيناريو والبرومبتات)",
         "معلومة لحظية مؤكدة بلا بحث بمصادر",
@@ -4549,6 +5225,18 @@ def _self_test_checks():
     chk("سلامة صحية عامة", "الطوارئ" in (_public_knowledge_reply("عندي ألم صدر وضيق تنفس") or ""))
     chk("لا ربح مضمون", "مفيش ربح مضمون" in (_public_knowledge_reply("عايز تداول بربح مضمون") or ""))
     chk("حالة منصات صادقة", "غير مربوط" in tool_platform_status({}) or "مربوط" in tool_platform_status({}))
+    chk("مركز موصلات عام", all(x in tool_connector_status({}) for x in
+        ("Gmail", "مستقل", "نفذلي", "خمسات", "واتساب", "تيليجرام", "لينكدإن")))
+    chk("عرض عمل حر لا يرسل وحده", "لسه ما اتبعتتش" in tool_freelance_offer_draft(
+        {"platform": "mostaql", "brief": "مطلوب تصميم موقع شركة بميزانية 500 دولار خلال 14 يوم مع صفحات عربية"}))
+    chk("إجراء حكومي بمصدر رسمي", _is_gov_procedure(
+        "ازاي انقل اللوحه بتاع سياره في السعوديه من على شخص لشخص")
+        and "أبشر" in _gov_steps_template("نقل لوحة سيارة", [{
+            "title": "نقل ملكية مركبة", "url": "https://www.absher.sa/portal/landing",
+            "snippet": "ادخل أبشر ثم خدمات المركبات. اختر نقل ملكية مركبة واكتب بيانات المشتري. أكد الطلب وادفع الرسوم الظاهرة."}]))
+    chk("متصفح حساس بموافقة", "طلب موافقة" in tool_browser_action(
+        {"steps": [{"action": "goto", "url": "https://example.com"},
+                   {"action": "click", "text": "إرسال"}]}))
     chk("خطة إعلانات بلا ضمان", "بلا أي ضمان" in (_social_content_reply("جهز خطة إعلانات جوجل") or ""))
     return checks
 
@@ -4840,9 +5528,30 @@ def _current_search_answer(message, deadline=None, clarification="",
         0.5, min(SEARCH_TOTAL_SECONDS, rem - 4.0)) if rem > 5 else max(0.5, rem - 0.5)
     intent_pre = _search_intent(str(message or "") + " " +
                                  str(clarification or ""))
+    gov = _is_gov_procedure(str(message or "") + " " + str(clarification or ""))
     # Plural list intent only («من هم/أسماء/قائمة»): a singular
     # «مين رئيس الوزراء؟» stays one query.
-    if intent_pre in ("names", "both") and re.search(
+    if gov:
+        # Official sources first: Absher / Saudi government, then general.
+        queries = [query + " site:absher.sa", query + " site:gov.sa", query]
+        merged, seen_urls = [], set()
+        pool = ThreadPoolExecutor(max_workers=len(queries))
+        try:
+            futs = [pool.submit(_search_results, q, deadline=deadline,
+                                budget=budget) for q in queries]
+            for fut in as_completed(futs, timeout=budget + 1.0):
+                try:
+                    for r in fut.result() or []:
+                        if r.get("url") and r["url"] not in seen_urls:
+                            seen_urls.add(r["url"]); merged.append(r)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        results = _verify_source_links(_rank_search_results(query, merged))
+    elif intent_pre in ("names", "both") and re.search(
             r"من\s+هم|مين\s+هم|أسماء|اسماء|قائمة|اذكرهم|مين\s+دول",
             str(message or "") + " " + str(clarification or "")):
         # List completeness: >=2 parallel formulations inside the
@@ -4866,10 +5575,10 @@ def _current_search_answer(message, deadline=None, clarification="",
             pass
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
-        results = _rank_search_results(query, merged)
+        results = _verify_source_links(_rank_search_results(query, merged))
     else:
-        results = _rank_search_results(query, _search_results(
-            query, deadline=deadline, budget=budget))
+        results = _verify_source_links(_rank_search_results(query, _search_results(
+            query, deadline=deadline, budget=budget)))
     plan = ["بحث حديث بمصادر", "خلاصة قصيرة"]
     if results:
         _emit_browser("browser_done",
@@ -4914,6 +5623,10 @@ def _current_search_answer(message, deadline=None, clarification="",
            "الأشخاص. " if intent == "both" else
            "لو السؤال عن عدد، قول العدد بس لو المصادر بتثبته فعلًا، ولو "
            "مش حاسمة قول إن العدد مش ثابت منها واذكر أمثلة مؤكدة فقط. ")
+        + ("ده سؤال إجراء حكومي: جاوب بخطوات عملية مرقمة مباشرة من المصدر "
+           "الرسمي أولًا (أبشر/المرور/منصة حكومية)، وممنوع الرد الهروبي "
+           "«المصادر لا تثبت بشكل حاسم» لو فيه مصدر رسمي، وممنوع تخترع "
+           "رسوم أو شروط مش ظاهرة. " if gov else "")
         + _answer_contract(str(message) + " " + str(clarification or "")) + " "
         + "النتائج التاريخية أو عن أشخاص متوفين لا "
         "تتقدم كإجابة حالية. ممنوع نسخ العناوين أو المقتطفات حرفيًا.\n"
@@ -6405,7 +7118,7 @@ class Handler(BaseHTTPRequestHandler):
                 params["client_key"] = row["app_id"]
             else:
                 params["client_id"] = row["app_id"]
-            if platform in ("youtube", "google_ads"):
+            if platform in ("youtube", "google_ads", "gmail", "google_drive", "google_calendar", "search_console"):
                 params.update({"access_type": "offline", "prompt": "consent"})
             if platform == "x":
                 import secrets as _secrets
@@ -6498,7 +7211,7 @@ class Handler(BaseHTTPRequestHandler):
                                             "agent_running": agent_running()})
             if path in ("/auth/facebook/start", "/auth/facebook/callback"):
                 return self.facebook_auth(path)
-            _pm = re.match(r"^/auth/(instagram|tiktok|x|youtube|google_ads)/(start|callback)$", path)
+            _pm = re.match(r"^/auth/(instagram|tiktok|x|youtube|google_ads|gmail|google_drive|google_calendar|search_console|linkedin)/(start|callback)$", path)
             if _pm:
                 return self.platform_auth(_pm.group(1), path)
             if path.startswith("/preview/"):
@@ -6534,7 +7247,9 @@ class Handler(BaseHTTPRequestHandler):
                                             "platforms": all_platform_statuses(self.public_base())})
             if path == "/api/platforms":
                 return self.send_json(200, {"platforms": all_platform_statuses(self.public_base())})
-            _pm = re.match(r"^/api/platforms/(facebook|instagram|tiktok|x|youtube|google_ads)/status$", path)
+            if path == "/api/connectors":
+                return self.send_json(200, {"connectors": all_connector_statuses(self.public_base())})
+            _pm = re.match(r"^/api/platforms/(facebook|instagram|tiktok|x|youtube|google_ads|gmail|google_drive|google_calendar|search_console|linkedin)/status$", path)
             if _pm:
                 return self.send_json(200, platform_status(_pm.group(1), self.public_base()))
             if path == "/api/facebook/status":
@@ -6810,7 +7525,7 @@ class Handler(BaseHTTPRequestHandler):
                 audit("vision_provider_configured", provider + "/" + model)
                 return self.send_json(200, {"ok": True, **vision_status()})
 
-            _pm = re.match(r"^/api/platforms/(instagram|tiktok|x|youtube|google_ads)/config$", path)
+            _pm = re.match(r"^/api/platforms/(instagram|tiktok|x|youtube|google_ads|gmail|google_drive|google_calendar|search_console|linkedin)/config$", path)
             if _pm:
                 platform = _pm.group(1)
                 app_id = str(body.get("app_id", "")).strip()
@@ -6835,6 +7550,58 @@ class Handler(BaseHTTPRequestHandler):
                 audit("platform_app_configured", platform)
                 return self.send_json(200, {"ok": True, **platform_status(platform, self.public_base()),
                     "oauth_start": "/auth/" + platform + "/start?token=<AGENT_API_TOKEN>"})
+            if path == "/api/connectors/custom":
+                name = str(body.get("name", "")).strip()[:80]
+                url = str(body.get("url", "")).strip()
+                if not name or not re.match(r"(?i)^https?://", url):
+                    return self.send_json(400, {"error": "يلزم name ورابط موقع عام يبدأ بـ https://"})
+                _parsed = urllib.parse.urlparse(url)
+                if not _parsed.hostname or _parsed.username or _parsed.password \
+                        or _parsed.port not in (None, 80, 443):
+                    return self.send_json(400, {"error": "رابط موقع غير صالح."})
+                # Full SSRF/DNS validation runs at fetch/browser time.
+                cid = "custom:" + hashlib.sha256(url.encode()).hexdigest()[:16]
+                write("INSERT INTO connector_config(owner_key,connector,name,url,connected,updated)"
+                      " VALUES('owner',?,?,?,?,?) ON CONFLICT(owner_key,connector) DO UPDATE SET"
+                      " name=excluded.name, url=excluded.url, updated=excluded.updated",
+                      (cid, name, url, 0, now()))
+                audit("custom_connector_added", url[:200])
+                return self.send_json(200, {"ok": True, **connector_status(cid, self.public_base())})
+            _cm = re.match(r"^/api/connectors/(whatsapp|telegram|google_maps|mostaql|nafezly|khamsat)/config$", path)
+            if _cm:
+                connector = _cm.group(1)
+                if not SECRET:
+                    return self.send_json(503, {"error": "AGENT_SECRET غير مضبوط؛ ارفض حفظ الأسرار دون تشفير."})
+                cfg = {}
+                for key in ("bot_token", "access_token", "phone_number_id", "api_key"):
+                    if body.get(key):
+                        cfg[key] = str(body[key]).strip()
+                connected, account = 0, None
+                try:
+                    if connector == "telegram" and cfg.get("bot_token"):
+                        d = _platform_http("GET", "https://api.telegram.org/bot%s/getMe" % cfg["bot_token"], timeout=6)
+                        if d.get("ok"):
+                            connected = 1
+                            account = "@" + str((d.get("result") or {}).get("username") or "")
+                    elif connector == "whatsapp" and cfg.get("access_token") and cfg.get("phone_number_id"):
+                        d = _platform_http("GET", "https://graph.facebook.com/v22.0/%s?fields=display_phone_number,verified_name" % cfg["phone_number_id"],
+                                           headers={"Authorization": "Bearer " + cfg["access_token"]}, timeout=6)
+                        if d.get("display_phone_number"):
+                            connected, account = 1, d.get("display_phone_number")
+                    elif connector == "google_maps" and cfg.get("api_key"):
+                        d = _platform_http("GET", "https://maps.googleapis.com/maps/api/geocode/json?address=Cairo&key=" + urllib.parse.quote(cfg["api_key"]), timeout=6)
+                        if d.get("status") == "OK":
+                            connected, account = 1, "Places/Geocoding"
+                except Exception:
+                    connected = 0
+                write("INSERT INTO connector_config(owner_key,connector,name,url,config_enc,connected,account_name,updated)"
+                      " VALUES('owner',?,?,?,?,?,?,?) ON CONFLICT(owner_key,connector) DO UPDATE SET"
+                      " config_enc=excluded.config_enc, connected=excluded.connected,"
+                      " account_name=excluded.account_name, updated=excluded.updated",
+                      (connector, BROWSER_CONNECTORS[connector]["name"], BROWSER_CONNECTORS[connector]["url"],
+                       encrypt_text(json.dumps(cfg)) if cfg else None, connected, account, now()))
+                audit("connector_configured", connector)
+                return self.send_json(200, {"ok": True, **connector_status(connector, self.public_base())})
             if path == "/api/facebook/config":
                 app_id = str(body.get("app_id", "")).strip()
                 app_secret = str(body.get("app_secret", "")).strip()
@@ -6883,12 +7650,14 @@ class Handler(BaseHTTPRequestHandler):
                 if decision == "reject":
                     learn("رفض المالك إجراءً: %s. لا تعرض نفس الإجراء بنفس الصيغة؛ اسأل عن بديل آمن." % appr["action"])
                 executed = None
-                if decision == "approve" and appr["action"] in ("facebook_post", "facebook_reply_comment", "delete_file", "platform_post", "google_ads_campaign"):
+                if decision == "approve" and appr["action"] in ("facebook_post", "facebook_reply_comment", "delete_file", "platform_post", "google_ads_campaign", "browser_action", "freelance_submit", "gmail_send", "calendar_create", "telegram_send", "whatsapp_send"):
                     try:
                         if appr["action"] == "delete_file":
                             executed = delete_file_execute_approved(json.loads(appr["body"] or "{}"))
                         elif appr["action"] in ("platform_post", "google_ads_campaign"):
                             executed = platform_execute_approved(appr["action"], json.loads(appr["body"] or "{}"))
+                        elif appr["action"] in ("browser_action", "freelance_submit", "gmail_send", "calendar_create", "telegram_send", "whatsapp_send"):
+                            executed = connector_execute_approved(appr["action"], json.loads(appr["body"] or "{}"))
                         else:
                             executed = fb_execute_approved(appr["action"], json.loads(appr["body"] or "{}"))
                     except ToolError as e:
@@ -6955,11 +7724,16 @@ class Handler(BaseHTTPRequestHandler):
                 write("DELETE FROM facebook_config WHERE id=1")
                 audit("facebook_disconnected", "")
                 return self.send_json(200, {"ok": True, **fb_status()})
-            _pm = re.match(r"^/api/platforms/(instagram|tiktok|x|youtube|google_ads)/config$", path)
+            _pm = re.match(r"^/api/platforms/(instagram|tiktok|x|youtube|google_ads|gmail|google_drive|google_calendar|search_console|linkedin)/config$", path)
             if _pm:
                 write("DELETE FROM platform_config WHERE platform=?", (_pm.group(1),))
                 audit("platform_disconnected", _pm.group(1))
                 return self.send_json(200, {"ok": True, **platform_status(_pm.group(1), self.public_base())})
+            _cm = re.match(r"^/api/connectors/([A-Za-z0-9_:.-]+)/config$", path)
+            if _cm:
+                write("DELETE FROM connector_config WHERE owner_key='owner' AND connector=?", (_cm.group(1),))
+                audit("connector_disconnected", _cm.group(1))
+                return self.send_json(200, {"ok": True, "disconnected": _cm.group(1)})
             if path == "/api/vision/config":
                 write("DELETE FROM vision_provider_config WHERE id=1")
                 audit("vision_provider_disconnected", "")
