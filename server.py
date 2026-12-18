@@ -196,8 +196,14 @@ def init_db():
         CREATE TABLE IF NOT EXISTS search_usage(
             provider TEXT, month TEXT, count INTEGER DEFAULT 0,
             updated TEXT, PRIMARY KEY(provider, month));
+        CREATE TABLE IF NOT EXISTS pending_questions(
+            conversation_id TEXT PRIMARY KEY, original TEXT,
+            clarification TEXT, created TEXT, updated TEXT);
         INSERT OR IGNORE INTO agent_state(id, running) VALUES(1, 1);
         """)
+        cols = [r[1] for r in c.execute("PRAGMA table_info(messages)").fetchall()]
+        if "conversation_id" not in cols:
+            c.execute("ALTER TABLE messages ADD COLUMN conversation_id TEXT")
 
 
 def q(sql, args=()):
@@ -1922,8 +1928,8 @@ def local_plan(message, file_text=None):
     elif url_match and any(w in m for w in ["اقرأ", "افتح", "هات", "لخّص", "لخص", "رابط"]):
         plan = ["جلب نص الرابط العام", "عرض المحتوى"]
         calls = [("fetch_url", {"url": url_match.group(0)})]
-    elif any(w in m for w in ["ابحث", "بحث", "دور على", "دوّر"]):
-        query = re.sub(r"^(ابحث|بحث|دور على|دوّر على)[:\s]*", "", m)
+    elif any(w in m for w in ["ابحث", "بحث", "دور على", "دوّر"]) or _needs_current_search(m):
+        query = _search_query_for(re.sub(r"^(ابحث|بحث|دور على|دوّر على)[:\s]*", "", m))
         plan = ["بحث عام على الإنترنت", "عرض المصادر"]
         calls = [("web_search", {"query": query or m})]
     elif _wants_website(m) and any(w in m for w in ["اعمل", "جهز", "جهّز", "أنشئ", "انشئ", "اصنع", "ابني", "عايز", "عاوز", "اعرض", "افتح", "وريني", "شوف"]):
@@ -2229,6 +2235,219 @@ def _wants_explicit_search(message):
     return any(w in str(message or "") for w in _EXPLICIT_SEARCH_WORDS)
 
 
+# ---------- Pending clarification + topic isolation + current search ----------
+# Live failure 2026-12-18 16:21: Abd asked about heads of state under
+# international arrest warrants, the agent asked a correct clarifying
+# question, Abd confirmed «مضبوط ايوه», and the reply mixed in the
+# previous hair-product topic. A short confirmation must resume the
+# ORIGINAL question in the same conversation; image/product memory is
+# injected only on an explicit image/product reference.
+
+_CONFIRM_WORDS = {"ايوه", "أيوه", "ايوا", "أيوا", "مضبوط", "مظبوط", "صح",
+                  "تمام", "نعم", "اه", "آه", "بالظبط", "بالضبط", "هو ده",
+                  "هي دي", "كده", "أكيد", "اكيد", "yes", "ok", "okay"}
+_NEGATE_WORDS = {"لا", "لأ", "مش كده", "مش ده", "غلط", "no"}
+
+
+def _normalize_short(message):
+    m = re.sub(r"[؟?!.،,؛:]+", " ", str(message or "").strip().lower())
+    return re.sub(r"\s+", " ", m).strip()
+
+
+def _is_confirmation(message):
+    m = _normalize_short(message)
+    if not m or len(m) > 30:
+        return False
+    parts = set(m.split())
+    return m in _CONFIRM_WORDS or bool(parts & _CONFIRM_WORDS) and \
+        parts <= (_CONFIRM_WORDS | {"يا", "عبد", "كده", "بالظبط"})
+
+
+def _is_negation(message):
+    return _normalize_short(message) in _NEGATE_WORDS
+
+
+def save_pending_question(original, clarification, conversation_id=None):
+    write("INSERT INTO pending_questions(conversation_id,original,clarification,"
+          "created,updated) VALUES(?,?,?,?,?) "
+          "ON CONFLICT(conversation_id) DO UPDATE SET original=excluded.original,"
+          "clarification=excluded.clarification,updated=excluded.updated",
+          (_conversation_key(conversation_id), str(original or "")[:1000],
+           str(clarification or "")[:1000], now(), now()))
+    audit("pending_question_saved", _conversation_key(conversation_id))
+
+
+def latest_pending_question(conversation_id=None):
+    row = q1("SELECT * FROM pending_questions WHERE conversation_id=?",
+             (_conversation_key(conversation_id),))
+    if not row or not (row.get("original") or "").strip():
+        return None
+    return {"original": row["original"], "clarification": row.get("clarification") or ""}
+
+
+def clear_pending_question(conversation_id=None):
+    write("DELETE FROM pending_questions WHERE conversation_id=?",
+          (_conversation_key(conversation_id),))
+
+
+def _pending_from_history(conversation_id=None):
+    """Reconstruct a clarification awaiting confirmation from this
+    conversation's own messages (covers state from before the pending
+    table existed). The current confirmation message is already stored,
+    so look at the agent question before it and the user question
+    before that."""
+    rows = q("SELECT role,body FROM messages "
+             "WHERE COALESCE(conversation_id,'default')=? "
+             "ORDER BY id DESC LIMIT 8",
+             (_conversation_key(conversation_id),))[::-1]
+    # Drop the trailing confirmation itself.
+    while rows and rows[-1]["role"] == "user" and \
+            (_is_confirmation(rows[-1]["body"]) or _is_negation(rows[-1]["body"])):
+        rows.pop()
+    if len(rows) >= 2 and rows[-1]["role"] == "agent" and \
+            ("؟" in rows[-1]["body"] or "?" in rows[-1]["body"]):
+        for row in reversed(rows[:-1]):
+            if row["role"] == "user" and row["body"].strip():
+                return {"original": row["body"],
+                        "clarification": rows[-1]["body"]}
+    return None
+
+
+_CURRENT_SEARCH_PATTERNS = [
+    r"مذكرات?\s+(اعتقال|توقيف)|المحكمة الجنائية|icc\b",
+    r"(رئيس|رؤساء)\s+(دولة|دول).*(اعتقال|محظور|ممنوع|سفر|محكمة)",
+    r"(محظور|ممنوع).*(يخرج|يسافر|السفر|جواله|بلده)",
+    r"\b(أخبار|اخبار|آخر أخبار|احدث|أحدث|نتيجة مباراة|حالة الجو|الطقس)\b",
+    r"(اليوم|دلوقتي|الآن|الان|حاليًا|حاليا|حالياً).*(كم|مين|من هو|من هي|سعر|نتيجة|رئيس|وزير)",
+    r"(مين|من هو|من هي)\s+(رئيس|وزير|مدرب|محافظ|ملك|أمير|رئيس وزراء|قائد)",
+    r"كم\s+(عدد|رئيس|رؤساء|دولة|دول|سكان|مذكرة|مذكرات|هدف|أهداف|بطولة|مستخدم|شركة|جنيه|ريال|دولار)",
+    r"(سعر|قيمة)\s+(الدولار|الذهب|البيتكوين|الريال|الجنيه|اليورو)",
+    r"(انتخابات|عقوبات جديدة|قانون جديد|قرار جديد|استقال|توفي|اعتقل|أُعلن|اعلن)",
+]
+_STABLE_NO_SEARCH = [
+    r"كم\s+(يوم|أيام|ايام)\s+في\s+(السنة|السنه|الأسبوع|الاسبوع|الشهر)",
+    r"كم\s+ساعة|كم\s+عمرك|عامل ايه|ازيك|إزيك|اخبارك|أخبارك",
+    r"^\s*[\d\s+\-*/x×().=]+\s*$",
+]
+
+
+def _needs_current_search(message):
+    """Smart auto-search: current/numeric/news/price/who-is-now questions
+    search even without «ابحث». Stable facts and ordinary chat do not."""
+    m = str(message or "").strip()
+    if not m or any(re.search(p, m, re.I) for p in _STABLE_NO_SEARCH):
+        return False
+    if _wants_explicit_search(m):
+        return True
+    return any(re.search(p, m, re.I) for p in _CURRENT_SEARCH_PATTERNS)
+
+
+def _search_query_for(message, clarification=""):
+    m = str(message or "").strip()
+    both = m + " " + str(clarification or "")
+    if re.search(r"(رئيس|رؤساء).*(دولة|دول)", both) and \
+            re.search(r"اعتقال|محكمة جنائية|محظور|ممنوع|سفر", both):
+        return ("رؤساء دول عليهم مذكرات اعتقال من المحكمة الجنائية الدولية "
+                "ICC arrest warrants sitting heads of state list")
+    qtext = re.sub(r"^(بقول لك|بقولك|قول لي|قولي|ايه|إيه)\s+", "", m)
+    qtext = re.sub(r"\s+", " ", qtext).strip(" ؟?")
+    if clarification and _needs_current_search(clarification) and \
+            clarification.strip() not in qtext:
+        qtext = (qtext + " " + clarification.strip(" ؟?"))[:300]
+    return qtext[:300] or m[:300]
+
+
+def _topic_guard(reply, message, conversation_id=None, image_attached=False):
+    """Last guard against topic mixing: when the current message does
+    not reference the previous image/product, strip any line/sentence
+    carrying that topic's entities or its template phrases."""
+    text = clean_user_reply(reply)
+    if not text or image_attached or references_previous_image(message):
+        return text
+    banned = ["فعالية المنتجين", "فعاليته لحالة", "طبيب جلدية",
+              "تساقط مستمر", "مكملات للشعر", "المنتجين"]
+    try:
+        prior = latest_image_analysis(conversation_id)
+    except Exception:
+        prior = None
+    if prior:
+        for p in prior.get("products") or []:
+            for key in ("name",):
+                if p.get(key):
+                    banned.append(str(p[key]))
+            for ing in p.get("ingredients") or []:
+                banned.append(str(ing))
+    banned = [b for b in banned if b and b.lower() not in str(message or "").lower()]
+    if not banned:
+        return text
+    kept, removed = [], False
+    for chunk in re.split(r"(?<=[.!؟?])\s+|\n+", text):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if any(b.lower() in chunk.lower() for b in banned):
+            removed = True
+            continue
+        kept.append(chunk)
+    if not removed:
+        return text
+    out = "\n".join(kept).strip()
+    return out if len(out) >= 20 else ""
+
+
+def _current_search_answer(message, deadline=None, clarification="",
+                           conversation_id=None):
+    """Direct current-question path: one chained search (Google ->
+    Tavily -> no-key, monthly caps inside _search_results), then ONE
+    short synthesis from sources only. No planner, no image memory,
+    no product template. Honest when nothing reliable is found."""
+    query = _search_query_for(message, clarification)
+    _emit("search", "بيبحث…")
+    rem = _remaining(deadline)
+    budget = SEARCH_TOTAL_SECONDS if rem is None else max(
+        0.5, min(SEARCH_TOTAL_SECONDS, rem - 4.0)) if rem > 5 else max(0.5, rem - 0.5)
+    results = _search_results(query, deadline=deadline, budget=budget)
+    plan = ["بحث حديث بمصادر", "خلاصة قصيرة"]
+    if not results:
+        reply = ("بحثت، لكن لم أجد مصدرًا موثوقًا ذا صلة واضحة، "
+                 "فمش هجزم برقم أو معلومة غير ثابتة.")
+        return (reply, plan, [], "search", 0, 0, 0.0)
+    sources = "\n".join("%d. %s — %s\n%s" % (i, r["title"], r["url"],
+                                             str(r.get("snippet") or "")[:220])
+                         for i, r in enumerate(results[:4], 1))
+    template = "اللي لقيته في المصادر:\n" + sources
+    if not provider_configured():
+        return (clean_user_reply(template), plan, [], "search", 0, 0, 0.0)
+    prompt = (
+        "جاوب بالعربي في 4-6 سطور كحد أقصى، من المصادر دي بس، من غير Markdown "
+        "ومن غير نجوم ومن غير أي موضوع تاني. لو السؤال عن عدد أو أسماء، قول "
+        "العدد والأسماء بس لو المصادر بتثبتهم فعلًا، ولو المصادر مش حاسمة قول "
+        "إن العدد مش ثابت من المصادر دي. حط المصادر مرقمة بروابطها في الآخر.\n"
+        "السؤال: " + str(message)[:300]
+        + ("\nالتوضيح المؤكد من المستخدم: " + clarification[:300] if clarification else "")
+        + "\nالمصادر:\n" + sources)
+    rem = _remaining(deadline)
+    wait = 8.0 if rem is None else min(8.0, rem)
+    if wait < 0.2:
+        return (clean_user_reply(template), plan, [], "search", 0, 0, 0.0)
+    try:
+        _emit("thinking", "بيفكر…")
+        text, inp, out, provider = _call_with_wall_timeout(
+            lambda: call_provider(prompt, deadline=time.monotonic() + wait,
+                                  max_tokens=300, timeout=wait,
+                                  max_attempts=1), wait)
+        row = provider_row()
+        cost = record_usage(provider, row["model"], inp, out)
+        reply = _topic_guard(text, message, conversation_id)
+        if reply:
+            return (reply[:1600], plan, [], provider, inp, out, cost)
+    except Exception as e:
+        record_error("تعذّر تلخيص البحث الحالي",
+                     getattr(e, "detail", "") or str(e),
+                     "رُدّ بالمصادر نفسها من غير تلخيص.")
+    return (clean_user_reply(template), plan, [], "search", 0, 0, 0.0)
+
+
 _IMAGE_TASK_WORDS = ["اعمل", "جهز", "جهّز", "أنشئ", "انشئ", "صمم", "اكتب ملف",
                      "انشر", "ابعت", "أرسل", "ارسل للعميل", "احذف", "عدّل الصورة",
                      "عدل الصورة", "حوّل الصورة", "حول الصورة", "جدول", "موقع",
@@ -2450,8 +2669,38 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
             return (image_memory_answer(prior_image, detail=_wants_detail(message)),
                     ["استرجاع تحليل الصورة السابقة", "جواب قصير"],
                     [], "image_memory", 0, 0, 0.0)
+    # Pending clarification: a short confirmation resumes the ORIGINAL
+    # question in this conversation — never a new topic, never the
+    # previous image/product memory.
+    if not image_base64 and (_is_confirmation(message) or _is_negation(message)):
+        pending = latest_pending_question(conversation_id) or \
+            _pending_from_history(conversation_id)
+        if pending:
+            clear_pending_question(conversation_id)
+            if _is_negation(message):
+                return ("تمام، مش ده قصدك. قولّي قصدك إيه بالظبط وأنا أجاوبك عليه.",
+                        ["إلغاء السؤال المعلّق"], [], "pending_question", 0, 0, 0.0)
+            original = pending["original"]
+            clarification = pending["clarification"]
+            _ctx.effective_message = original
+            if _needs_current_search(original) or _needs_current_search(clarification):
+                return _current_search_answer(original, deadline=deadline,
+                                              clarification=clarification,
+                                              conversation_id=conversation_id)
+            message = original + "\n(المستخدم أكد التوضيح: " + clarification + ")"
+    # Current/numeric/news questions search directly, even without
+    # «ابحث», unless they reference the previous image (handled above)
+    # or are task-like work for the planner.
+    if not image_base64 and not references_previous_image(message) \
+            and _needs_current_search(message) \
+            and not any(w in message for w in _IMAGE_TASK_WORDS):
+        return _current_search_answer(message, deadline=deadline,
+                                      conversation_id=conversation_id)
     recent = [{"role": r["role"], "body": str(r["body"])[:300]}
-              for r in q("SELECT role,body FROM messages ORDER BY id DESC LIMIT 6")[::-1]]
+              for r in q("SELECT role,body FROM messages "
+                         "WHERE COALESCE(conversation_id,'default')=? "
+                         "ORDER BY id DESC LIMIT 6",
+                         (_conversation_key(conversation_id),))[::-1]]
     memories = [{"kind": r["kind"], "body": str(r["body"])[:200]}
                 for r in q("SELECT kind,body FROM memory ORDER BY id DESC LIMIT 5")]
     prompt = (
@@ -2597,6 +2846,16 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
         reply = reply.replace("الصورة وصلتني، بس", "").replace("الصورة وصلتني", "").strip()
     if image_note and image_note.strip() not in reply:
         reply = image_note + reply
+    # A clarifying question with no tools parks the original question;
+    # the owner's short confirmation resumes it (see above).
+    if not calls and not image_base64 and ("؟" in reply or "?" in reply):
+        save_pending_question(message, reply, conversation_id)
+    elif calls:
+        clear_pending_question(conversation_id)
+    if not image_base64 and not references_previous_image(message):
+        guarded = _topic_guard(reply, message, conversation_id)
+        if guarded:
+            reply = guarded
     return reply, plan, calls, provider, inp, out, cost
 
 
@@ -2607,6 +2866,7 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
         _ctx.deadline = time.monotonic() + CHAT_BUDGET_SECONDS
         _ctx.timing = {}
         _ctx.fast_search_done = None
+        _ctx.effective_message = ""
         _ctx.vision_products = []
         _ctx.vision_other = ""
         _ctx.last_emit = None
@@ -2628,7 +2888,8 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                 "task_id": None, "approval_id": None, "provider_used": "none",
                 "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}}
 
-    write("INSERT INTO messages(role,body,created) VALUES('user',?,?)", (message, now()))
+    write("INSERT INTO messages(role,body,created,conversation_id) VALUES('user',?,?,?)",
+          (message, now(), _conversation_key(conversation_id)))
     task_id = write("INSERT INTO tasks(title,command,status,plan,result,created,updated) VALUES(?,?,?,NULL,NULL,?,?)",
                     (message[:120], message, "running", now(), now()))
 
@@ -2663,7 +2924,8 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
               ("waiting_approval" if approval_id else "completed_with_errors",
                json.dumps(["طلب موافقة على الحذف", "الحذف بعد الموافقة فقط"], ensure_ascii=False),
                redact(reply)[:6000], now(), task_id))
-        write("INSERT INTO messages(role,body,created) VALUES('agent',?,?)", (redact(reply)[:6000], now()))
+        write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
+              (redact(reply)[:6000], now(), _conversation_key(conversation_id)))
         audit("task_completed", "task=%d delete_file approval=%s" % (task_id, approval_id))
         return {"reply": reply, "plan": ["طلب موافقة على الحذف", "الحذف بعد الموافقة فقط"],
                 "steps": steps, "task_id": task_id, "approval_id": approval_id,
@@ -2683,7 +2945,8 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
         audit("approval_requested", message[:300])
         reply = ("ده إجراء حساس، فما نفذتوش. أنشأت طلب موافقة رقم %d. "
                  "وافق أو ارفض من مركز الموافقات؛ عدم الرد لا يعني موافقة." % approval_id)
-        write("INSERT INTO messages(role,body,created) VALUES('agent',?,?)", (reply, now()))
+        write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
+              (reply, now(), _conversation_key(conversation_id)))
         return {"reply": reply, "plan": ["إيقاف التنفيذ", "طلب موافقة صريحة", "التنفيذ بعد الموافقة فقط"],
                 "steps": steps + [{"tool": "approval_gate", "status": "waiting",
                                    "detail": "طلب موافقة رقم %d" % approval_id}],
@@ -2694,7 +2957,10 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
     usage = {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}
     reply_prefix = ""
     if provider_configured() or (image_base64 and vision_configured()) \
-            or (not image_base64 and references_previous_image(message)):
+            or (not image_base64 and references_previous_image(message)) \
+            or (not image_base64 and _needs_current_search(message)) \
+            or (not image_base64 and (_is_confirmation(message) or _is_negation(message))
+                and latest_pending_question(conversation_id)):
         try:
             reply_prefix, plan, calls, provider_used, inp, out, cost = provider_plan(
                 message, image_base64, image_mime, file_text, deadline=_deadline(),
@@ -2772,7 +3038,12 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
     reply = clean_user_reply(reply_prefix)
     if user_facing:
         reply += "\n\n" + "\n\n".join(user_facing)
-    if getattr(_ctx, "fast_search_done", None) is None and \
+    # Product/medical caveats belong ONLY to an image/product topic.
+    # A general/current search must never inherit them (live mixing
+    # failure 2026-12-18: heads-of-state question, hair-product reply).
+    effective = getattr(_ctx, "effective_message", "") or message
+    product_topic = bool(image_base64) or references_previous_image(effective)
+    if product_topic and getattr(_ctx, "fast_search_done", None) is None and \
             any(s["tool"] == "web_search" and s["status"] == "done" for s in steps):
         reply += ("\n\nاللي لسه مش ثابت من المصادر دي وحدها: فعالية أي منتج أو "
                   "مناسبته لحالة معينة. دي منتجات/مكملات للشعر، فخد بالك من "
@@ -2786,15 +3057,24 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
     if getattr(_ctx, "fast_search_done", None) is None and \
             any(s["tool"] == "web_search" for s in failed) and \
             not any(s["tool"] == "web_search" and s["status"] == "done" for s in steps):
-        reply += ("\n\nبحثت، لكن لم أجد مصدرًا موثوقًا ذا صلة واضحة، "
-                  "فمش هجزم بفعالية المنتجين. اللي فوق هو اللي ظهر في الصورة فعلًا، "
-                  "ولو فيه تساقط مستمر أو أعراض الأفضل مراجعة طبيب جلدية.")
+        if product_topic:
+            reply += ("\n\nبحثت، لكن لم أجد مصدرًا موثوقًا ذا صلة واضحة، "
+                      "فمش هجزم بفعالية المنتجين. اللي فوق هو اللي ظهر في الصورة فعلًا، "
+                      "ولو فيه تساقط مستمر أو أعراض الأفضل مراجعة طبيب جلدية.")
+        else:
+            reply += ("\n\nبحثت، لكن لم أجد مصدرًا موثوقًا ذا صلة واضحة، "
+                      "فمش هجزم برقم أو معلومة غير ثابتة.")
     elif failed and getattr(_ctx, "fast_search_done", None) is None:
         reply += "\n\nفيه جزء ما كملش، فالرد ده مبني على اللي وصل فعلًا بس."
     reply = clean_user_reply(reply)
+    if not product_topic:
+        guarded = _topic_guard(reply, effective, conversation_id)
+        reply = guarded or ("بحثت، لكن لم أجد مصدرًا موثوقًا ذا صلة واضحة، "
+                            "فمش هجزم برقم أو معلومة غير ثابتة.")
     write("UPDATE tasks SET status=?,plan=?,result=?,updated=? WHERE id=?",
           (status, json.dumps(plan, ensure_ascii=False), redact(reply)[:6000], now(), task_id))
-    write("INSERT INTO messages(role,body,created) VALUES('agent',?,?)", (redact(reply)[:6000], now()))
+    write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
+          (redact(reply)[:6000], now(), _conversation_key(conversation_id)))
     # SELF-IMPROVEMENT: record outcome lesson; never change safety rules/code.
     if failed:
         learn("مهمة %d: فشلت خطوات %s. السبب المسجل في سجل الأخطاء. التحسين: التحقق من المدخلات/الاتصال قبل إعادة المحاولة."
