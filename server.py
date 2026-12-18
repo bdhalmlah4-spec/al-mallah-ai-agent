@@ -43,6 +43,13 @@ MAX_FETCH = 512 * 1024
 CHAT_BUDGET_SECONDS = float(os.environ.get("AGENT_CHAT_BUDGET_SECONDS", "45"))
 SEARCH_TOTAL_SECONDS = 7.0
 SEARCH_SOURCE_SECONDS = 5.0
+# Simple image questions get ONE bounded path (vision -> template or one
+# short synthesis; search only when explicitly asked). These caps are
+# wall-clock, enforced with a join timeout as well as socket timeouts.
+IMAGE_VISION_TIMEOUT = 8.0
+IMAGE_SYNTHESIS_TIMEOUT = 8.0
+IMAGE_TOTAL_NO_SEARCH_SECONDS = 20.0
+IMAGE_TOTAL_SEARCH_SECONDS = 30.0
 # Optional real search provider, server-side key only (never in the APK):
 # SEARCH_PROVIDER=tavily|brave|exa and SEARCH_API_KEY in server env.
 SEARCH_PROVIDER = os.environ.get("SEARCH_PROVIDER", "").strip().lower()
@@ -57,6 +64,10 @@ def _deadline():
 
 def _emit(stage, text="", partial=""):
     cb = getattr(_ctx, "progress", None)
+    key = (text, partial)
+    if key == getattr(_ctx, "last_emit", None):
+        return
+    _ctx.last_emit = key
     if cb:
         try:
             cb({"type": "partial" if partial else "status", "stage": stage,
@@ -540,11 +551,15 @@ def _search_api_results(query, timeout):
     return []
 
 
-def _search_results(query):
+def _search_results(query, deadline=None, budget=None):
     """Relevant results only, from the configured search provider when
     present, else all no-key sources in parallel under one total cap."""
-    rem = _remaining()
-    total = SEARCH_TOTAL_SECONDS if rem is None else max(2.0, min(SEARCH_TOTAL_SECONDS, rem - 2))
+    rem = _remaining(deadline)
+    total = SEARCH_TOTAL_SECONDS
+    if budget is not None:
+        total = min(total, max(0.5, budget))
+    if rem is not None:
+        total = min(total, max(0.5, rem))
     started = time.monotonic()
     api_results = _search_api_results(query, timeout=total)
     relevant, seen = [], set()
@@ -556,7 +571,13 @@ def _search_results(query):
     if relevant:
         _stage("search", started)
         return [r for _s, r in sorted(relevant, key=lambda x: -x[0])[:5]]
-    per_source = max(2.0, min(SEARCH_SOURCE_SECONDS, total))
+    # The API attempt already consumed part of the same budget; the
+    # no-key fallback gets only what is left, never a second full cap.
+    total = total - (time.monotonic() - started)
+    if total < 0.5:
+        _stage("search", started)
+        return []
+    per_source = max(0.5, min(SEARCH_SOURCE_SECONDS, total))
 
     def fetch(name, template, parser):
         url = template % urllib.parse.quote(query)
@@ -1256,7 +1277,7 @@ DEFAULT_BASE = {
 RETRYABLE_PROVIDER_CODES = (429, 500, 502, 503)
 PROVIDER_BUSY_MESSAGE = "المزود مشغول دلوقتي، جرّب تاني بعد شوية."
 PROVIDER_TIMEOUT = 18          # seconds per provider attempt (text)
-PROVIDER_IMAGE_TIMEOUT = 12    # seconds for the single vision attempt
+PROVIDER_IMAGE_TIMEOUT = 8     # seconds for the single vision attempt
 IMAGE_FALLBACK_NOTE = ("الصورة وصلتني، بس النموذج المربوط حاليًا مقدرش يحلّلها بصريًا، "
                        "فمش هقدر أجزم بمحتواها. ")
 IMAGE_FALLBACK_PROMPT = (
@@ -1273,11 +1294,14 @@ def _post_json(url, payload, headers, timeout=PROVIDER_TIMEOUT, max_attempts=2, 
     only ever sees a simple Arabic message, never raw provider JSON."""
     body_bytes = json.dumps(payload).encode("utf-8")
     last_detail = ""
+    base_timeout = timeout
     for attempt in range(max_attempts):
         rem = _remaining(deadline)
+        timeout = base_timeout
         if rem is not None:
-            if rem < 3:
+            if rem < 0.5:
                 raise ProviderError(PROVIDER_BUSY_MESSAGE, "chat budget exhausted before provider call")
+            # Socket timeout never exceeds the remaining wall budget.
             timeout = min(timeout, rem)
         req = urllib.request.Request(
             url, data=body_bytes, method="POST",
@@ -1343,7 +1367,7 @@ def provider_supports_image():
     return True
 
 
-def call_provider(prompt, image_base64=None, image_mime=None, row=None, deadline=None, max_tokens=800):
+def call_provider(prompt, image_base64=None, image_mime=None, row=None, deadline=None, max_tokens=800, timeout=None, max_attempts=None):
     """Returns (text, input_tokens, output_tokens, provider_name).
     `row` selects an explicit config (e.g. the separate vision provider);
     default is the text provider."""
@@ -1363,8 +1387,8 @@ def call_provider(prompt, image_base64=None, image_mime=None, row=None, deadline
         data = _post_json(base + "/chat/completions",
                           {"model": model, "max_tokens": max_tokens, "messages": [{"role": "user", "content": content}]},
                           {"Authorization": "Bearer " + key},
-                          timeout=PROVIDER_IMAGE_TIMEOUT if image_base64 else PROVIDER_TIMEOUT,
-                          max_attempts=1 if image_base64 else 2, deadline=deadline)
+                          timeout=timeout if timeout is not None else (PROVIDER_IMAGE_TIMEOUT if image_base64 else PROVIDER_TIMEOUT),
+                          max_attempts=max_attempts if max_attempts is not None else (1 if image_base64 else 2), deadline=deadline)
         text = data["choices"][0]["message"]["content"]
         usage = data.get("usage") or {}
         return text, int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0)), provider
@@ -1378,8 +1402,8 @@ def call_provider(prompt, image_base64=None, image_mime=None, row=None, deadline
                           {"model": model, "max_tokens": max_tokens,
                            "messages": [{"role": "user", "content": content}]},
                           {"x-api-key": key, "anthropic-version": "2023-06-01"},
-                          timeout=PROVIDER_IMAGE_TIMEOUT if image_base64 else PROVIDER_TIMEOUT,
-                          max_attempts=1 if image_base64 else 2, deadline=deadline)
+                          timeout=timeout if timeout is not None else (PROVIDER_IMAGE_TIMEOUT if image_base64 else PROVIDER_TIMEOUT),
+                          max_attempts=max_attempts if max_attempts is not None else (1 if image_base64 else 2), deadline=deadline)
         text = "".join(part.get("text", "") for part in data.get("content", []) if part.get("type") == "text")
         usage = data.get("usage") or {}
         return text, int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0)), provider
@@ -1391,8 +1415,8 @@ def call_provider(prompt, image_base64=None, image_mime=None, row=None, deadline
         data = _post_json("%s/models/%s:generateContent" % (base, urllib.parse.quote(model)),
                           {"contents": [{"parts": parts}], "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.2}},
                           {"x-goog-api-key": key},
-                          timeout=PROVIDER_IMAGE_TIMEOUT if image_base64 else PROVIDER_TIMEOUT,
-                          max_attempts=1 if image_base64 else 2, deadline=deadline)
+                          timeout=timeout if timeout is not None else (PROVIDER_IMAGE_TIMEOUT if image_base64 else PROVIDER_TIMEOUT),
+                          max_attempts=max_attempts if max_attempts is not None else (1 if image_base64 else 2), deadline=deadline)
         cand = (data.get("candidates") or [{}])[0]
         text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []))
         usage = data.get("usageMetadata") or {}
@@ -1416,12 +1440,12 @@ VISION_ANALYSIS_PROMPT = (
     '"ingredients":["مكون ظاهر"],"claim":"الادعاء الظاهر باختصار"}],'
     '"other":"حاجة مهمة غير منتج في سطر واحد أو فارغ"}\n'
     "ممنوع وصف المشهد أو الغرفة أو واجهة التطبيق أو الأرقام والإيموجي، وممنوع نسخ كل النصوص. "
-    "ممنوع اختراع اسم أو مكون مش ظاهر. منتجان كحد أقصى و6 مكونات لكل منتج.\nطلب المستخدم: ")
+    "ممنوع اختراع اسم أو مكون مش ظاهر. منتجان كحد أقصى و3 مكونات أهم لكل منتج.\nطلب المستخدم: ")
 VISION_OCR_PROMPT = (
     "انسخ النص الظاهر في الصورة حرفيًا وباختصار منظم، من غير وصف مشهد ومن غير اختراع.\nطلب المستخدم: ")
 
 
-def _parse_vision_products(text):
+def _parse_vision_products(text, max_ingredients=3):
     try:
         start, end = text.index("{"), text.rindex("}") + 1
         obj = json.loads(text[start:end])
@@ -1431,27 +1455,55 @@ def _parse_vision_products(text):
                 products.append({
                     "name": str(p["name"]).strip()[:80],
                     "type": str(p.get("type") or "").strip()[:60],
-                    "ingredients": [str(i).strip()[:40] for i in (p.get("ingredients") or [])[:6] if str(i).strip()],
+                    "ingredients": [str(i).strip()[:40] for i in (p.get("ingredients") or [])[:max_ingredients] if str(i).strip()],
                     "claim": str(p.get("claim") or "").strip()[:120]})
         return products, str(obj.get("other") or "").strip()[:160]
     except Exception:
         return [], ""
 
 
-def _vision_summary(products, other=""):
+def _vision_summary(products, other="", max_ingredients=3):
     lines = []
     for p in products:
         line = p["name"]
         if p["type"]:
             line += " — " + p["type"]
         if p["ingredients"]:
-            line += ". المكونات الظاهرة: " + "، ".join(p["ingredients"])
+            line += ". أهم المكونات الظاهرة: " + "، ".join(p["ingredients"][:max_ingredients])
         if p["claim"]:
             line += ". الادعاء الظاهر: " + p["claim"]
         lines.append(line)
     if other and not products:
         lines.append(other)
     return "\n".join(lines)
+
+
+_DETAIL_WORDS = ["بالتفصيل", "تفاصيل", "كل المكونات", "المكونات كاملة",
+                 "المكونات كلها", "اشرح بالتفصيل", "full ingredients"]
+
+
+def _wants_detail(message):
+    return any(w in str(message or "") for w in _DETAIL_WORDS)
+
+
+def _call_with_wall_timeout(fn, wait):
+    """Run fn() but never wait past `wait` seconds of wall clock, even
+    if the socket drips slowly. The abandoned call keeps its own socket
+    timeout (<= the same budget) and its result is discarded."""
+    box = {}
+    def run():
+        try:
+            box["result"] = fn()
+        except BaseException as e:  # re-raised in the caller thread
+            box["error"] = e
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(max(0.05, wait))
+    if t.is_alive():
+        raise TimeoutError("wall-clock cap exceeded")
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
 
 
 def _conversation_key(value=None):
@@ -1506,7 +1558,7 @@ def explicitly_previous_image(message):
                                 "قبلها", "الصورة القديمة", "الصوره القديمه"])
 
 
-def image_memory_answer(analysis, prefix="دي من الصورة اللي بعتها قبل كده في نفس المحادثة:"):
+def image_memory_answer(analysis, prefix="دي من الصورة اللي بعتها قبل كده في نفس المحادثة:", detail=False):
     """Short direct answer about the remembered box/product: what it is,
     what the label claims, and what is not proven. No diagnosis/promise."""
     products = analysis.get("products") or []
@@ -1517,7 +1569,7 @@ def image_memory_answer(analysis, prefix="دي من الصورة اللي بعت
             if p.get("type"):
                 line += " — " + p["type"]
             if p.get("ingredients"):
-                line += ". المكونات الظاهرة: " + "، ".join(p["ingredients"])
+                line += ". أهم المكونات الظاهرة: " + "، ".join(p["ingredients"][:(6 if detail else 3)])
             if p.get("claim"):
                 line += ". الادعاء الظاهر على العلبة: " + p["claim"]
             lines.append(line + ".")
@@ -1535,33 +1587,56 @@ def image_memory_context(analysis):
               "وممنوع تطلب إعادة إرسال الصورة أو اسم المنتج، وممنوع تخترع معلومة مش فيه.")
 
 
-def analyze_image_with_vision(message, image_base64, image_mime, deadline=None):
+def analyze_image_with_vision(message, image_base64, image_mime, deadline=None,
+                              timeout=None, detail=False):
     """Short structured extraction only (product/brand/ingredients/claim),
-    unless the user explicitly asked for full OCR."""
+    unless the user explicitly asked for full OCR. One attempt, wall-clock
+    capped; no retries stack time in the image path."""
     row = vision_row()
     if not row or not row.get("api_key_enc"):
         raise ToolError("لا يوجد مزود رؤية مضبوط.")
     ocr = any(w in message for w in ["انسخ النص", "اقرأ كل النص", "اقرا كل النص", "النص كامل", "ocr"])
     started = time.monotonic()
     _emit("vision", "بيشوف الصورة…")
-    text, inp, out, provider = call_provider(
-        (VISION_OCR_PROMPT if ocr else VISION_ANALYSIS_PROMPT) + message,
-        image_base64, image_mime, row=row, deadline=deadline,
-        max_tokens=700 if ocr else 260)
+    cap = IMAGE_VISION_TIMEOUT if timeout is None else timeout
+    rem = _remaining(deadline)
+    wait = cap if rem is None else min(cap, rem)
+    if wait < 0.2:
+        raise ProviderError("تحليل الصورة اتأخر، جرّب تبعتها تاني بعد شوية.",
+                            "vision budget exhausted before call")
+    prompt = (VISION_OCR_PROMPT if ocr else VISION_ANALYSIS_PROMPT) + message[:300]
+    if detail and not ocr:
+        prompt = prompt.replace("3 مكونات أهم", "6 مكونات")
+    call_deadline = time.monotonic() + wait
+    try:
+        text, inp, out, provider = _call_with_wall_timeout(
+            lambda: call_provider(prompt, image_base64, image_mime, row=row,
+                                  deadline=call_deadline,
+                                  max_tokens=700 if ocr else (320 if detail else 200),
+                                  timeout=wait, max_attempts=1), wait)
+    except TimeoutError:
+        _stage("vision", started)
+        raise ProviderError("تحليل الصورة اتأخر، جرّب تبعتها تاني بعد شوية.",
+                            "vision wall-clock cap %.1fs exceeded" % wait)
+    except Exception:
+        _stage("vision", started)
+        raise
     _stage("vision", started)
     if not str(text or "").strip():
         raise ProviderError("مزود الرؤية رد فاضي، جرّب تاني بعد شوية.",
                             "vision provider returned empty analysis")
     cost = record_usage(provider, row["model"], inp, out, row=row)
     audit("vision_analysis_done", provider + "/" + str(row["model"]))
+    max_ing = 6 if detail else 3
     if ocr:
         _ctx.vision_products = []
         summary = str(text).strip()[:2500]
         save_image_analysis(summary, [], "", message)
         return summary, inp, out, provider, cost
-    products, other = _parse_vision_products(str(text))
+    products, other = _parse_vision_products(str(text), max_ingredients=max_ing)
     _ctx.vision_products = products
-    summary = _vision_summary(products, other) or str(text).strip()[:600]
+    _ctx.vision_other = other
+    summary = _vision_summary(products, other, max_ing) or str(text).strip()[:600]
     save_image_analysis(summary, products, other, message)
     return summary, inp, out, provider, cost
 
@@ -1890,109 +1965,224 @@ def clean_user_reply(text):
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
-_SEARCH_INTENT = ["ابحث", "بحث", "دور", "مفيد", "سعر", "تقييم", "كويس", "ينفع"]
+# Search only on an explicit ask. «مفيد/كويس/ينفع» alone is answered
+# from the label claim + "not proven", never by silently searching.
+_EXPLICIT_SEARCH_WORDS = ["ابحث", "بحث عن", "دور على", "دوّر", "سعر", "أسعار",
+                          "تقييم", "ريفيو", "قارن", "search"]
 
 
-def _fast_image_answer(message, image_base64, image_mime, deadline):
-    """Product path for image+search: structured vision -> parallel
-    search -> ONE short synthesis. No OCR dump, no second planning call,
-    no tool-output concatenation. Target: complete in ~15-20s typical."""
+def _wants_explicit_search(message):
+    return any(w in str(message or "") for w in _EXPLICIT_SEARCH_WORDS)
+
+
+_IMAGE_TASK_WORDS = ["اعمل", "جهز", "جهّز", "أنشئ", "انشئ", "صمم", "اكتب ملف",
+                     "انشر", "ابعت", "أرسل", "ارسل للعميل", "احذف", "عدّل الصورة",
+                     "عدل الصورة", "حوّل الصورة", "حول الصورة", "جدول", "موقع",
+                     "احفظ", "تذكّر", "تذكر", "ذكّرني", "ذكرني", "نفّذ", "نفذ"]
+_IMAGE_QUESTION_WORDS = ["بتاعة", "بتاع", "الصورة", "الصوره", "العلبة", "العلبه",
+                         "المنتج", "دي ايه", "ده ايه", "ايه ده", "إيه ده", "ما هذا",
+                         "استخدام", "مكونات", "مفيد", "ينفع", "كويس", "سعر",
+                         "تقييم", "ابحث", "بحث", "اقرأ", "اقرا", "انسخ", "حلل",
+                         "اشرح", "وصف", "ترجم", "لايه", "لإيه", "ديت"]
+
+
+def _is_simple_image_question(message):
+    """Identification/use/ingredients/OCR/efficacy questions about the
+    attached image. Anything task-like still goes to the planner."""
+    m = str(message or "").strip()
+    if any(w in m for w in _IMAGE_TASK_WORDS):
+        return False
+    return len(m) <= 40 or any(w in m for w in _IMAGE_QUESTION_WORDS)
+
+
+_SEARCH_OFFER_WORDS = ["تحب أبحث", "تحب ابحث", "لو عايز أبحث", "لو عايز ابحث",
+                       "أبحث لك", "ابحث لك", "ممكن أبحث", "ممكن ابحث"]
+
+
+def _trim_image_reply(text, detail=False):
+    lines = []
+    for line in clean_user_reply(text).splitlines():
+        if any(w in line for w in _SEARCH_OFFER_WORDS):
+            continue
+        lines.append(line)
+    return "\n".join(lines[:(12 if detail else 6)]).strip()[:1600 if detail else 900]
+
+
+def _image_template(products, analysis, results=None, detail=False,
+                    searched=False):
+    """Instant clean answer built only from structured vision data
+    (and real sources when a search was explicitly asked for)."""
+    max_ing = 6 if detail else 3
+    lines = []
+    if products:
+        names = " و".join(p["name"] for p in products)
+        lines.append("دي " + names + ".")
+        for p in products[:2]:
+            line = p["name"]
+            if p.get("type"):
+                line += " — " + p["type"]
+            if p.get("ingredients"):
+                line += "، وأهم مكوناته الظاهرة: " + "، ".join(p["ingredients"][:max_ing])
+            lines.append(line + ".")
+            if p.get("claim") and not searched and len(lines) < 5:
+                lines.append("المكتوب عليه: " + p["claim"] + ".")
+    elif analysis:
+        lines.append(str(analysis).strip()[:400])
+    if searched:
+        if results:
+            lines += ["المصدر: %s — %s" % (r["title"], r["url"])
+                      for r in results[:2]]
+        else:
+            lines.append("بحثت ولم أجد مصدرًا موثوقًا ذا صلة واضحة، ففعاليته مش ثابتة عندي.")
+    if products:
+        lines.append("اللي مش ثابت من العلبة وحدها: فعاليته لحالة معينة؛ ده وصف للي ظاهر، مش وعد علاجي.")
+    return _trim_image_reply("\n".join(lines), detail=detail)
+
+
+def _fast_image_answer(message, image_base64, image_mime, deadline,
+                       search=False):
+    """THE single path for a simple image question:
+    structured vision (<=8s) -> instant template from vision data, or
+    ONE short synthesis (<=8s) when search results / unstructured vision
+    need phrasing. No planner, no tools, no retries. Total wall cap:
+    20s without search, 30s with explicit search. On synthesis
+    timeout/failure the template is returned immediately."""
     started = time.monotonic()
-    analysis, vin, vout, _vp, vcost = analyze_image_with_vision(
-        message, image_base64, image_mime, deadline=deadline)
+    total_cap = IMAGE_TOTAL_SEARCH_SECONDS if search else IMAGE_TOTAL_NO_SEARCH_SECONDS
+    own_deadline = started + total_cap
+    if deadline is not None:
+        own_deadline = min(own_deadline, deadline)
+    detail = _wants_detail(message)
+    ocr = any(w in message for w in ["انسخ النص", "اقرأ كل النص", "اقرا كل النص", "النص كامل", "ocr"])
+    timing = getattr(_ctx, "timing", None)
+    if timing is not None:
+        timing.setdefault("search", 0.0)
+        timing.setdefault("synthesis", 0.0)
+    _emit("vision", "بيشوف الصورة…")
+    try:
+        analysis, vin, vout, _vp, vcost = analyze_image_with_vision(
+            message, image_base64, image_mime, deadline=own_deadline,
+            timeout=IMAGE_VISION_TIMEOUT, detail=detail)
+    except Exception as e:
+        # Vision timed out/failed: honest short reply inside the cap,
+        # never a planner/search stack on top of a failed vision call.
+        record_error("تعذّر تحليل الصورة في المسار السريع",
+                     getattr(e, "detail", "") or str(e),
+                     "رُدّ بصراحة داخل سقف الصورة؛ جرّب تاني بعد شوية.")
+        _stage("total", started)
+        audit("chat_timing", json.dumps(getattr(_ctx, "timing", {}), ensure_ascii=False))
+        reply = IMAGE_FALLBACK_NOTE + "جرّب تبعتها تاني بعد شوية."
+        return (reply, ["رؤية منظمة"], [], "vision", 0, 0, 0.0)
     products = getattr(_ctx, "vision_products", []) or []
     names = " و".join(p["name"] for p in products)
-    _emit("search", "بيبحث عن المنتج…",
-          partial=("شفت: " + names + "\nبيبحث دلوقتي عن الفائدة والمصادر…") if names else "")
-    queries = []
-    for p in products[:2]:
-        q = '"%s"' % p["name"]
-        if p["ingredients"]:
-            q += " " + " ".join(p["ingredients"][:3])
-        queries.append(q)
-    if not queries:
-        queries = vision_search_queries(analysis, message)
+    # First visible text right after vision, before any search/synthesis.
+    first_text = ("شفت: " + names) if names else str(analysis).strip()[:200]
     results = []
-    if queries:
-        pool = ThreadPoolExecutor(max_workers=len(queries))
-        try:
-            futs = [pool.submit(_search_results, q) for q in queries]
-            for fut in as_completed(futs, timeout=SEARCH_TOTAL_SECONDS + 2):
-                try:
-                    for r in fut.result():
-                        if r["url"] not in [x["url"] for x in results]:
-                            results.append(r)
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-    results = results[:5]
-    _ctx.fast_search_done = bool(results)
-    _emit("synthesis", "بيجهز الخلاصة…")
-    sources = "\n".join("%d. %s — %s\n%s" % (i, r["title"], r["url"], r.get("snippet", "")[:220])
+    if search and not ocr:
+        _emit("search", "بيبحث…", partial=first_text)
+        queries = []
+        for p in products[:2]:
+            q = '"%s"' % p["name"]
+            if p.get("ingredients"):
+                q += " " + " ".join(p["ingredients"][:3])
+            queries.append(q)
+        if not queries:
+            queries = vision_search_queries(analysis, message)
+        # Reserve time for synthesis; search gets only what is left.
+        reserve = min(IMAGE_SYNTHESIS_TIMEOUT,
+                      max(0.0, own_deadline - time.monotonic() - 1.0))
+        search_budget = max(0.5, min(SEARCH_TOTAL_SECONDS,
+                                     own_deadline - time.monotonic() - reserve))
+        search_deadline = time.monotonic() + search_budget
+        s_started = time.monotonic()
+        if queries:
+            pool = ThreadPoolExecutor(max_workers=len(queries))
+            try:
+                futs = [pool.submit(_search_results, q,
+                                    deadline=search_deadline,
+                                    budget=search_budget) for q in queries]
+                for fut in as_completed(futs, timeout=search_budget):
+                    try:
+                        for r in fut.result():
+                            if r["url"] not in [x["url"] for x in results]:
+                                results.append(r)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+        _stage("search", s_started)
+        results = results[:3]
+    _ctx.fast_search_done = bool(results) if search else None
+    template = _image_template(products, analysis, results, detail=detail,
+                               searched=search)
+    if ocr:
+        _stage("total", started)
+        audit("chat_timing", json.dumps(getattr(_ctx, "timing", {}), ensure_ascii=False))
+        return (clean_user_reply(analysis)[:2500], ["رؤية منظمة"], [],
+                "vision", vin, vout, vcost)
+    # Structured products and no search: the template IS the answer.
+    # No second provider call at all — this is what kills the 50s path.
+    need_synthesis = bool(search or not products)
+    if not need_synthesis or not provider_configured():
+        _emit("thinking", "بيفكر…", partial=first_text)
+        _stage("total", started)
+        audit("chat_timing", json.dumps(getattr(_ctx, "timing", {}), ensure_ascii=False))
+        plan = ["رؤية منظمة", "بحث متوازٍ", "خلاصة قصيرة"] if search else ["رؤية منظمة", "جواب قصير"]
+        return (template, plan, [], "vision", vin, vout, vcost)
+    _emit("thinking", "بيفكر…", partial=first_text)
+    sources = "\n".join("%d. %s — %s\n%s" % (i, r["title"], r["url"], r.get("snippet", "")[:140])
                          for i, r in enumerate(results, 1))
-    reply = ""
-    inp = out = 0
-    cost = vcost
-    provider = "vision"
-    if provider_configured():
-        prompt = (
-            "اكتب ردًا عربيًا قصيرًا مباشرًا (130 كلمة كحد أقصى) من غير أي Markdown ومن غير نجوم.\n"
-            "الشكل: سطر خلاصة أولًا، ثم سطر لكل منتج (إيه هو وفائدته المحتملة)، "
-            "ثم سطر: اللي لسه مش ثابت، ثم المصادر مرقمة بروابطها إن وجدت، "
-            "ثم تحذير قصير لو منتج صحي. ممنوع اختراع فعالية أو سعر أو معلومة مش في المدخلات. "
-            "لو مفيش مصادر قول صراحة إن البحث لم يجد مصدرًا موثوقًا وإن الحكم على الفعالية مش ثابت.\n"
-            "طلب المستخدم: " + message + "\nالظاهر في الصورة:\n" + analysis +
-            "\nنتائج البحث:\n" + (sources or "لا مصادر ذات صلة."))
+    prompt = (
+        ("اكتب ردًا عربيًا مباشرًا في 12 سطرًا كحد أقصى، من غير Markdown ومن غير نجوم. "
+         "6 مكونات لكل منتج كحد أقصى، وممنوع عرض بحث لاحق. " if detail else
+         "اكتب ردًا عربيًا قصيرًا مباشرًا في 4-6 سطور كحد أقصى، من غير Markdown ومن غير نجوم. "
+         "أهم 3 مكونات لكل منتج كحد أقصى، وممنوع عرض بحث لاحق. ")
+        + "ممنوع اختراع فعالية أو سعر أو معلومة مش في المدخلات. "
+        + ("لو مفيش مصادر قول إن البحث لم يجد مصدرًا موثوقًا وإن الفعالية مش ثابتة، وحط المصادر مرقمة بروابطها إن وجدت. "
+           if search else "قول اللي المنتج بتاعه والمكتوب عليه، وإن فعاليته مش ثابتة من العلبة وحدها. ")
+        + "\nطلب المستخدم: " + message[:200]
+        + "\nالظاهر في الصورة:\n" + analysis[:700]
+        + ("\nنتائج البحث:\n" + (sources or "لا مصادر ذات صلة.") if search else ""))
+    rem = own_deadline - time.monotonic()
+    wait = min(IMAGE_SYNTHESIS_TIMEOUT, rem)
+    reply, inp, out, cost, provider = "", 0, 0, vcost, "vision"
+    if wait >= 0.2:
+        s_started = time.monotonic()
+        row = provider_row()
         try:
-            s_started = time.monotonic()
-            text, inp, out, provider = call_provider(prompt, deadline=deadline, max_tokens=500)
-            _stage("synthesis", s_started)
-            row = provider_row()
+            text, inp, out, provider = _call_with_wall_timeout(
+                lambda: call_provider(prompt, deadline=time.monotonic() + wait,
+                                      max_tokens=220 if detail else 180,
+                                      timeout=wait, max_attempts=1), wait)
             cost += record_usage(provider, row["model"], inp, out)
-            reply = clean_user_reply(text)[:2200]
+            reply = _trim_image_reply(text, detail=detail)
             if reply.startswith("{") and '"reply"' in reply:
                 try:
-                    reply = clean_user_reply(json.loads(reply).get("reply", ""))[:2200]
+                    reply = _trim_image_reply(json.loads(reply).get("reply", ""), detail=detail)
                 except Exception:
                     reply = ""
         except Exception as e:
-            record_error("تعذّر تلخيص طلب الصورة", getattr(e, "detail", "") or str(e),
+            # Slow/failed synthesis: template now, no waiting, no retry.
+            record_error("تعذّر تلخيص طلب الصورة",
+                         getattr(e, "detail", "") or str(e),
                          "استُخدم قالب قصير من تحليل الصورة والمصادر.")
+            reply, inp, out, provider = "", 0, 0, "vision"
+        _stage("synthesis", s_started)
     if not reply:
-        lines = []
-        if products:
-            lines.append("الخلاصة: اللي في الصورة " + names + ".")
-            for p in products:
-                line = p["name"]
-                if p["type"]:
-                    line += " — " + p["type"]
-                if p["ingredients"]:
-                    line += "، ومكوناته الظاهرة: " + "، ".join(p["ingredients"])
-                lines.append(line + ".")
-        else:
-            lines.append(analysis)
-        if results:
-            lines.append("المصادر:")
-            lines += ["%d. %s\n%s" % (i, r["title"], r["url"])
-                      for i, r in enumerate(results, 1)]
-            lines.append("اللي لسه مش ثابت: فعالية المنتج لحالة معينة من المصادر دي وحدها.")
-        else:
-            lines.append("بحثت ولم أجد مصدرًا موثوقًا ذا صلة واضحة، ففعالية المنتج مش ثابتة عندي.")
-        lines.append("لو فيه تساقط مستمر أو حساسية، الأفضل مراجعة طبيب جلدية قبل الاعتماد عليه.")
-        reply = "\n".join(lines)
+        reply = template
     _stage("total", started)
     audit("chat_timing", json.dumps(getattr(_ctx, "timing", {}), ensure_ascii=False))
-    return (clean_user_reply(reply), ["رؤية منظمة", "بحث متوازٍ", "خلاصة قصيرة"],
-            [], provider, vin + inp, vout + out, cost)
+    plan = ["رؤية منظمة", "بحث متوازٍ", "خلاصة قصيرة"] if search else ["رؤية منظمة", "جواب قصير"]
+    return (reply, plan, [], provider, vin + inp, vout + out, cost)
 
 
 
 def provider_plan(message, image_base64=None, image_mime=None, file_text=None, deadline=None, conversation_id=None):
-    if image_base64 and vision_configured() and any(w in message for w in _SEARCH_INTENT):
-        return _fast_image_answer(message, image_base64, image_mime, deadline)
+    if image_base64 and vision_configured() and _is_simple_image_question(message):
+        return _fast_image_answer(message, image_base64, image_mime, deadline,
+                                  search=_wants_explicit_search(message))
     # Follow-up about an earlier image in the same conversation: answer
     # from the saved structured analysis; never claim a new image arrived
     # and never ask the owner to resend what the agent already analyzed.
@@ -2002,8 +2192,8 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
         if not prior_image:
             return ("لسه ما وصلتنيش صورة في المحادثة دي. ابعت صورة العلبة مرة واحدة وأنا أقولك هي إيه وبتاعة إيه.",
                     ["طلب الصورة مرة واحدة"], [], "image_memory", 0, 0, 0.0)
-        if not any(w in message for w in ["ابحث", "بحث", "دور", "سعر", "تقييم"]):
-            return (image_memory_answer(prior_image),
+        if not _wants_explicit_search(message):
+            return (image_memory_answer(prior_image, detail=_wants_detail(message)),
                     ["استرجاع تحليل الصورة السابقة", "جواب قصير"],
                     [], "image_memory", 0, 0, 0.0)
     recent = [{"role": r["role"], "body": str(r["body"])[:300]}
@@ -2061,7 +2251,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
         # for it when the owner asked for a search/evaluation.
         calls = []
         plan = ["تحليل الصورة بمزود الرؤية"]
-        if any(w in message for w in ["ابحث", "بحث", "دور", "مفيد", "سعر", "تقييم"]):
+        if _wants_explicit_search(message):
             queries = vision_search_queries(vision_analysis, message)
             calls = [("web_search", {"query": q}) for q in queries]
             plan.append("بحث ويب عن الظاهر في الصورة")
@@ -2078,7 +2268,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
                          getattr(e, "detail", "") or str(e),
                          "رُدّ بتحليل الصورة الفعلي كإجابة جزئية صادقة.")
             calls = []
-            if any(w in message for w in ["ابحث", "بحث", "دور", "مفيد", "سعر", "تقييم"]):
+            if _wants_explicit_search(message):
                 queries = vision_search_queries(vision_analysis, message)
                 calls = [("web_search", {"query": q}) for q in queries]
             return ("حللت الصورة بمزود الرؤية:\n" + vision_analysis +
@@ -2142,7 +2332,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
                 % (reason, len(str(text2 or "")), redact(str(text2 or ""))[:300]))
         audit("provider_reask_recovered", "simple re-ask parsed after: " + reason[:300])
     reply, plan, calls = parsed
-    if vision_analysis and any(w in message for w in ["ابحث", "بحث", "دور", "مفيد", "سعر", "تقييم"]):
+    if vision_analysis and _wants_explicit_search(message):
         queries = vision_search_queries(vision_analysis, message)
         if queries:
             calls = [c for c in calls if c[0] != "web_search"] + \
@@ -2164,6 +2354,8 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
         _ctx.timing = {}
         _ctx.fast_search_done = None
         _ctx.vision_products = []
+        _ctx.vision_other = ""
+        _ctx.last_emit = None
         _ctx.conversation_id = _conversation_key(conversation_id)
         try:
             return _orchestrate_inner(message, image_base64, image_mime,
