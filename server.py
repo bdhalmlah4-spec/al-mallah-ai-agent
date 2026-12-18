@@ -423,6 +423,11 @@ def repair_tool_args(name, args, context=""):
         return args
     if name in ("browser_open", "fetch_url", "http_get"):
         return repair_url_args(args, context)
+    if name == "delete_file":
+        args = dict(args or {})
+        args["name"] = _clean_sandbox_name(_first_str(args, ["name", "filename", "path", "file"]))
+        args["path"] = "sandbox/" + args["name"] if args["name"] else ""
+        return args
     if name == "read_file":
         args = dict(args or {})
         args["name"] = _clean_sandbox_name(_first_str(args, ["name", "filename", "path", "file"])) or "index.html"
@@ -472,6 +477,38 @@ def tool_list_files(args):
         for name in files:
             out.append(os.path.relpath(os.path.join(dirpath, name), root))
     return "\n".join(sorted(out)) if out else "مجلد sandbox فارغ."
+
+
+def tool_delete_file(args):
+    """Delete a sandbox file ONLY after Abd's explicit approval.
+    Merged from the proposed server.py, but approval-gated instead of
+    deleting immediately like the proposal did."""
+    raw = _first_str(args or {}, ["path", "filename", "name", "file"])
+    name = _clean_sandbox_name(raw)
+    if not name:
+        raise ToolError("delete_file: لازم path جوّه sandbox (مثال: sandbox/index.html)")
+    if not os.path.isfile(_sandbox_path(name)):
+        raise ToolError("delete_file: الملف مش موجود: sandbox/" + name)
+    approval_id = write(
+        "INSERT INTO approvals(action,reason,body,status,created) VALUES(?,?,?,?,?)",
+        ("delete_file", "حذف ملف من sandbox يحتاج موافقة صريحة من عبد",
+         json.dumps({"path": name}, ensure_ascii=False), "pending", now()))
+    audit("delete_file_approval_requested", "approval=%d path=%s" % (approval_id, name))
+    return ("ما حذفتش لسه. أنشأت طلب موافقة رقم %d لحذف الملف sandbox/%s. "
+            "وافق من مركز الموافقات عشان أحذفه فعلًا؛ عدم الرد لا يعني موافقة."
+            % (approval_id, name))
+
+
+def delete_file_execute_approved(payload):
+    name = _clean_sandbox_name((payload or {}).get("path", ""))
+    if not name:
+        raise ToolError("delete_file: مسار الحذف ناقص.")
+    path = _sandbox_path(name)  # re-validate inside sandbox at execution time
+    if not os.path.isfile(path):
+        raise ToolError("delete_file: الملف مش موجود: sandbox/" + name)
+    os.remove(path)
+    audit("delete_file_deleted", "path=%s" % name)
+    return {"deleted": True, "path": "sandbox/" + name}
 
 
 def tool_preview(args):
@@ -733,6 +770,7 @@ TOOLS = {
     "preview": tool_preview,
     "read_file": tool_read_file,
     "list_files": tool_list_files,
+    "delete_file": tool_delete_file,
     "analyze_text": tool_analyze_text,
     "memory_save": tool_memory_save,
     "memory_search": tool_memory_search,
@@ -755,6 +793,7 @@ TOOL_STATUS = [
     {"tool": "preview", "status": "available_sandbox", "detail": "معاينة ملف sandbox وإرجاع رابط /preview/ للعرض داخل المحادثة (path)."},
     {"tool": "read_file", "status": "available_sandbox", "detail": "قراءة ملفات sandbox فقط."},
     {"tool": "list_files", "status": "available_sandbox", "detail": "عرض ملفات sandbox."},
+    {"tool": "delete_file", "status": "approval_required", "detail": "حذف ملف من sandbox بعد موافقة عبد الصريحة فقط؛ لا يحذف مباشرة أبدًا."},
     {"tool": "analyze_text", "status": "available", "detail": "تحليل نصي محلي."},
     {"tool": "memory_save", "status": "available", "detail": "حفظ في ذاكرة الوكيل."},
     {"tool": "memory_search", "status": "available", "detail": "بحث في ذاكرة الوكيل."},
@@ -793,6 +832,12 @@ def validate_tool_args(name, args):
             errors.append("browser_open: لازم url كامل")
         elif not re.match(r"(?i)^(https?://|file://)", url):
             errors.append("browser_open: الرابط لازم يبدأ بـ http:// أو https:// أو file://")
+    elif name == "delete_file":
+        path = _first_str(args, ["path", "filename", "name", "file"])
+        if not path:
+            errors.append("delete_file: لازم path جوّه sandbox (مثال: sandbox/index.html)")
+        elif not str(path).replace("\\", "/").lstrip("./").lower().startswith("sandbox/"):
+            errors.append("delete_file: path لازم يكون جوه sandbox (مثال: sandbox/index.html)")
     elif name == "read_file":
         path = _first_str(args, ["path", "filename", "name", "file"])
         if not path:
@@ -837,6 +882,32 @@ def run_tool(name, args, context=""):
             return {"tool": name, "status": "error",
                     "detail": "فيه مشكلة في الأداة، محتاج أصلحها: " + str(e)[:1900],
                     "args": shown, "validation_errors": validation_errors}
+
+
+def parse_tool_calls(text):
+    """Parse textual tool calls: [tool_name] {"arg": ...}
+    Merged from the proposed server.py as a fallback when the provider
+    replies in that format instead of our JSON plan. Uses a real JSON
+    decoder, so nested braces inside HTML content do not break parsing
+    (the proposal's non-greedy regex did). Unknown tools are kept so
+    run_tool rejects them visibly; sensitive tools (delete_file,
+    facebook_post, ...) still only create approval requests."""
+    text = str(text or "")
+    calls = []
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r"\[([A-Za-z_][A-Za-z0-9_]*)\]\s*", text):
+        rest = text[m.end():]
+        if not rest.startswith("{"):
+            continue
+        try:
+            args, _ = decoder.raw_decode(rest)
+        except Exception:
+            continue
+        if isinstance(args, dict):
+            calls.append((m.group(1), args))
+        if len(calls) >= 6:
+            break
+    return calls
 
 
 # ---------- AI PROVIDER MANAGER ----------
@@ -1044,7 +1115,8 @@ PERSONA = (
     "الأدوات المتاحة عندك حرفيًا كما في كود الخادم، والتزم بأسمائها بالظبط وممنوع تنادي أداة خارج القائمة دي؛ "
     "لو محتاج حاجة مش موجودة قول لعبد: «الأداة دي مش متاحة حاليًا» واقترح بديلًا بالأدوات الموجودة:\n"
     "- list_files: يعرض ملفات sandbox. - create_file وwrite_file (نفس الأداة باسمين): كتابة ملف داخل sandbox، لازم path + content. "
-    "- read_file: قراءة ملف، لازم path. - preview: معاينة ملف sandbox، لازم path جوّه sandbox. "
+    "- read_file: قراءة ملف، لازم path. - delete_file: حذف ملف sandbox بموافقة عبد الصريحة فقط، لازم path. "
+    "- preview: معاينة ملف sandbox، لازم path جوّه sandbox. "
     "- browser_open: فتح رابط للمعاينة/القراءة، لازم url كامل. - web_search: بحث ويب، لازم query. "
     "- fetch_url وhttp_get: جلب صفحة/API عامة، لازم url كامل https://. - analyze_text: تحليل نص، لازم text. "
     "- memory_save وmemory_search: الذاكرة طويلة المدى. - schedule_task: جدولة مهمة. - notify: إشعار داخلي. "
@@ -1055,7 +1127,10 @@ PERSONA = (
     "ممنوع تنادي create_file من غير path وcontent؛ لو مش عارف المحتوى جهّزه الأول بعدين نادِ الأداة.\n"
     "- browser_open لازم يتبعت معاه url رابط كامل يبدأ بـ http:// أو https:// أو file:///sandbox/index.html. "
     "ممنوع رابط ناقص أو من غير بروتوكول.\n"
-    "- read_file لازم معاه path كامل (مثال: sandbox/index.html). وfetch_url يلزمها url كامل https://، وweb_search يلزمها query واضح.\n"
+    "- read_file وdelete_file لازم معاهما path كامل جوّه sandbox (مثال: sandbox/index.html)، والحذف لا يتم إلا بعد موافقة عبد. "
+    "وfetch_url يلزمها url كامل https://، وweb_search يلزمها query واضح.\n"
+    "شكل النداء النصي المقبول أيضًا: [create_file] {\"path\": \"sandbox/index.html\", \"content\": \"...\"} "
+    "و[browser_open] {\"url\": \"https://example.com\"} و[list_files] {} — بنفس الباراميترات الإلزامية.\n"
     "بروتوكول بناء أي موقع إلزامي: 1) نادِ list_files الأول عشان تعرف إيه الموجود. "
     "2) جهّز محتوى HTML كامل (HTML5 + CSS داخلي + Responsive + Dark Mode). "
     "3) نادِ write_file (أو create_file) مع path: sandbox/index.html وcontent كامل. "
@@ -1101,7 +1176,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
         "browser_open{url يبدأ بـ http:// أو https:// أو file:///sandbox/index.html}، "
         "fetch_url{url كامل https://}، web_search{query}، read_file{path:\"sandbox/index.html\"}، list_files{}، "
         "memory_save{kind,body}، memory_search{query}، analyze_text{text}، schedule_task{command,minutes}، "
-        "notify{title,body}. لبناء موقع اتبع البروتوكول: list_files ثم write_file ثم preview ثم معاينة وسؤال موافقة قبل أي نشر.\n"
+        "notify{title,body}، delete_file{path:\"sandbox/index.html\"} (ينشئ طلب موافقة فقط ولا يحذف مباشرة). لبناء موقع اتبع البروتوكول: list_files ثم write_file ثم preview ثم معاينة وسؤال موافقة قبل أي نشر.\n"
         "الوقت الحالي: " + now() + ". اتحقق من حداثة أي معلومة قبل استخدامها، ولو مش متأكد قول «مش متأكد».\n"
         "لو الطلب غامض جوهريًا: tools فارغة وسؤال واحد بس في reply. لو مهمة كبيرة: plan في 3 نقط بالظبط وبعدين نفّذ.\n"
         "ذاكرة حية ذات صلة (بتواريخ تحديثها): " + json.dumps(memories, ensure_ascii=False) + "\n"
@@ -1112,9 +1187,23 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
     row = provider_row()
     cost = record_usage(provider, row["model"], inp, out)
     match = re.search(r"\{.*\}", text, re.S)
-    if not match:
-        raise ProviderError("المزود رد بشكل مش مفهوم، جرّب تاني بعد شوية.", "provider reply was not valid JSON")
-    data = json.loads(match.group(0))
+    data = None
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, dict) and ("tools" in parsed or "reply" in parsed):
+                data = parsed
+        except Exception:
+            data = None
+    if data is None:
+        # Fallback: provider used textual calls [tool] {json} instead of
+        # the JSON plan (format from Abd's proposed server.py).
+        textual = parse_tool_calls(text)
+        if not textual:
+            raise ProviderError("المزود رد بشكل مش مفهوم، جرّب تاني بعد شوية.", "provider reply was not valid JSON")
+        reply_text = re.sub(r"\[[A-Za-z_][A-Za-z0-9_]*\]\s*\{.*", "", text, flags=re.S).strip()
+        return (reply_text or "تمام، بنفذ دلوقتي.", ["تنفيذ النداءات النصية", "عرض النتيجة"],
+                textual, provider, inp, out, cost)
     plan = [str(p) for p in data.get("plan", [])][:10]
     calls = []
     for item in data.get("tools", [])[:6]:
@@ -1154,6 +1243,32 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
                           "detail": "حُفظت الصورة المرفقة في sandbox: " + name})
         except Exception as e:
             steps.append({"tool": "create_file", "status": "error", "detail": str(e)})
+
+    # Explicit sandbox-file deletion: route to delete_file so the approval
+    # is actually executable on approve, instead of a generic dead-end gate.
+    delete_match = re.search(
+        r"(?:احذف|امسح|شيل|delete)\s+(?:الملف\s+|ملف\s+)?(?:sandbox/)?([A-Za-z0-9._/-]+\.[A-Za-z0-9]+)",
+        message, re.I)
+    if delete_match:
+        step = run_tool("delete_file", {"path": "sandbox/" + delete_match.group(1)}, context=message)
+        steps.append(step)
+        m_id = re.search(r"طلب موافقة رقم (\d+)", step["detail"])
+        approval_id = int(m_id.group(1)) if m_id else None
+        reply = step["detail"]
+        write("UPDATE tasks SET status=?,plan=?,result=?,updated=? WHERE id=?",
+              ("waiting_approval" if approval_id else "completed_with_errors",
+               json.dumps(["طلب موافقة على الحذف", "الحذف بعد الموافقة فقط"], ensure_ascii=False),
+               redact(reply)[:6000], now(), task_id))
+        write("INSERT INTO messages(role,body,created) VALUES('agent',?,?)", (redact(reply)[:6000], now()))
+        audit("task_completed", "task=%d delete_file approval=%s" % (task_id, approval_id))
+        return {"reply": reply, "plan": ["طلب موافقة على الحذف", "الحذف بعد الموافقة فقط"],
+                "steps": steps, "task_id": task_id, "approval_id": approval_id,
+                "provider_used": "local_rules",
+                "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0},
+                "self_check": atlas_self_check(reply, steps),
+                "live_update": {"memory_updated": False, "updated_at": now(),
+                                "alert": approval_id is None,
+                                "note": "الحذف واقف عند موافقة عبد."}}
 
     # Approval gate first: sensitive actions are never executed directly.
     if is_sensitive(message):
@@ -1649,9 +1764,12 @@ class Handler(BaseHTTPRequestHandler):
                 if decision == "reject":
                     learn("رفض المالك إجراءً: %s. لا تعرض نفس الإجراء بنفس الصيغة؛ اسأل عن بديل آمن." % appr["action"])
                 executed = None
-                if decision == "approve" and appr["action"] in ("facebook_post", "facebook_reply_comment"):
+                if decision == "approve" and appr["action"] in ("facebook_post", "facebook_reply_comment", "delete_file"):
                     try:
-                        executed = fb_execute_approved(appr["action"], json.loads(appr["body"] or "{}"))
+                        if appr["action"] == "delete_file":
+                            executed = delete_file_execute_approved(json.loads(appr["body"] or "{}"))
+                        else:
+                            executed = fb_execute_approved(appr["action"], json.loads(appr["body"] or "{}"))
                     except ToolError as e:
                         return self.send_json(502, {"ok": False, "approval_id": approval_id,
                                                     "status": status, "error": str(e)})
