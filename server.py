@@ -198,6 +198,10 @@ def _page_screenshot(page):
         raw = page.screenshot(type="jpeg", quality=45, full_page=False)
         if not raw or len(raw) > 400 * 1024:
             return ""
+        # v41: a blank white/black page compresses to almost nothing
+        # with near-zero byte diversity; never ship it as a screenshot.
+        if len(raw) < 6000 and len(set(raw)) < 60:
+            return ""
         return base64.b64encode(raw).decode("ascii")
     except Exception as e:
         record_error("تعذّرت لقطة المتصفح", str(e),
@@ -2954,14 +2958,26 @@ _APIKEY_SERVICES = {
 _BROWSER_SERVICES = ("mostaql", "nafezly", "khamsat", "custom_site")
 
 def _card_public(card):
-    return {k: card.get(k) for k in
+    out = {k: card.get(k) for k in
             ("id", "kind", "service", "title", "body", "fields", "options",
              "action_url", "action_label", "status")}
+    # v41: one linking flow = one card on screen. The app replaces any
+    # earlier card with the same replace_key instead of stacking.
+    out["replace_key"] = "link:" + str(card.get("service") or "")
+    return out
 
 def create_card(kind, service, title, body="", fields=None, options=None,
                 action_url="", action_label="", context=None,
                 conversation_id=None):
-    """Persist + emit one in-chat card. Context holds no secrets."""
+    """Persist + emit one in-chat card. Context holds no secrets.
+    v41: a new card for the same conversation+service supersedes every
+    earlier pending card, so a flow never stacks useless cards."""
+    try:
+        write("UPDATE cards SET status='superseded',updated=? "
+              "WHERE conversation_id=? AND service=? AND status='pending'",
+              (now(), _conversation_key(conversation_id), service))
+    except Exception:
+        pass
     cid = write(
         "INSERT INTO cards(conversation_id,kind,service,title,body,"
         "fields_json,options_json,action_url,action_label,context_json,"
@@ -2978,6 +2994,8 @@ def create_card(kind, service, title, body="", fields=None, options=None,
     cards = getattr(_ctx, "cards", None)
     if cards is None:
         cards = _ctx.cards = []
+    cards[:] = [c for c in cards
+                if c.get("service") != service]
     cards.append(_card_public(card))
     cb = getattr(_ctx, "progress", None)
     if cb:
@@ -3153,17 +3171,19 @@ def _connect_card(service, conversation_id=None, public_base=""):
         action_url=_oauth_start_url(service, public_base),
         action_label="فتح المتصفح",
         context={"step": "oauth"}, conversation_id=conversation_id)
-    return "دي بطاقة ربط %s الآمنة؛ املأها وأنا أكمل بعدها بنفسي." % name
+    return "وافق في صفحة %s الرسمية من البطاقة اللي تحت." % name
 
 def _secure_card(service, conversation_id=None, public_base=""):
     name = _CARD_SERVICES.get(service, service)
     if service in _OAUTH_SERVICES:
-        fields = [_field("app_id", "معرف التطبيق / العميل", "text"),
-                  _field("app_secret", "سر التطبيق / العميل", "password")]
+        fields = [_field("app_id", "Client key (مفتاح تطبيق المطور)", "text"),
+                  _field("app_secret", "Client secret (سر تطبيق المطور)", "password")]
         if service == "google_ads":
             fields += [_field("developer_token", "Developer Token", "password"),
                        _field("customer_id", "رقم حساب الإعلانات", "text", False)]
-        body = "حط معرف التطبيق وسره هنا بس؛ هيتخزنوا مشفرين وأكمل بنفسي."
+        body = ("انسخ Client key وClient secret من صفحة تطبيقك في بوابة "
+                "مطوري %s. دي مش كلمة سر حسابك ولا اسم المستخدم؛ "
+                "ما تحطش باسورد حسابك هنا أبدًا." % name)
         action_url, action_label = _dev_url(service), "فتح المتصفح"
     elif service in _APIKEY_SERVICES:
         fields = [_field(k, label, t) for k, label, t in _APIKEY_SERVICES[service]]
@@ -3194,7 +3214,7 @@ def _secure_card(service, conversation_id=None, public_base=""):
                 fields=fields, action_url=action_url,
                 action_label=action_label, context={"step": "credentials"},
                 conversation_id=conversation_id)
-    return "دي بطاقة ربط %s الآمنة؛ حط بياناتك فيها بس وأنا أكمل بنفسي." % name
+    return "انسخ مفتاح تطبيق مطور %s في البطاقة اللي تحت." % name
 
 def _browser_login_card(service, conversation_id=None, public_base=""):
     name = _CARD_SERVICES.get(service, service)
@@ -3570,7 +3590,15 @@ def _save_card_credentials(service, values):
     v = {k: str(values.get(k) or "").strip() for k in values}
     if service == "facebook":
         if not v.get("app_id") or not v.get("app_secret"):
-            raise ToolError("حط معرف التطبيق وسره في البطاقة الأول.")
+            raise ToolError("حط Client key وClient secret في البطاقة الأول.")
+        for _k in ("app_id", "app_secret"):
+            _val = v[_k]
+            if ("@" in _val or " " in _val or len(_val) < 12
+                    or not re.fullmatch(r"[A-Za-z0-9_\-\.]+", _val)):
+                raise ToolError(
+                    "القيمة دي شكلها اسم مستخدم أو كلمة سر حساب، ودي ما "
+                    "تنفعش هنا ومش هخزنها. المطلوب معرف وسر تطبيق "
+                    "المطور من بوابة مطوري المنصة.")
         write("INSERT INTO facebook_config(id,app_id,app_secret_enc,connected,updated)"
               " VALUES(1,?,?,0,?) ON CONFLICT(id) DO UPDATE SET app_id=excluded.app_id,"
               " app_secret_enc=excluded.app_secret_enc, updated=excluded.updated",
@@ -3578,7 +3606,19 @@ def _save_card_credentials(service, values):
         return
     if service in PLATFORMS:
         if not v.get("app_id") or not v.get("app_secret"):
-            raise ToolError("حط معرف التطبيق/العميل وسره في البطاقة الأول.")
+            raise ToolError("حط Client key وClient secret في البطاقة الأول.")
+        # v41: Abd pasted his Facebook username/password here and
+        # nothing happened. Account logins are useless here and must
+        # never be stored: reject anything that looks like one.
+        for _k in ("app_id", "app_secret"):
+            _val = v[_k]
+            if ("@" in _val or " " in _val or len(_val) < 12
+                    or not re.fullmatch(r"[A-Za-z0-9_\-\.]+", _val)):
+                raise ToolError(
+                    "القيمة دي شكلها اسم مستخدم أو كلمة سر حساب، ودي ما "
+                    "تنفعش هنا ومش هخزنها. المطلوب Client key وClient "
+                    "secret من صفحة تطبيقك في بوابة مطوري المنصة؛ "
+                    "افتح المتصفح من البطاقة وانسخهم من هناك.")
         extra = {}
         if v.get("developer_token"):
             extra["developer_token"] = v["developer_token"]
@@ -3691,9 +3731,10 @@ def submit_card(card_id, body, public_base=""):
             audit("card_submitted", "card=%d kind=%s service=%s" % (int(card_id), kind, service))
             name = _CARD_SERVICES.get(service, service)
             if service in _OAUTH_SERVICES:
-                reply = "حفظت بيانات %s مشفرة. " % name + \
-                    _agent_browser_first(service, purpose="developer") + \
-                    _connect_card(service, conv, public_base)
+                _agent_browser_first(service, purpose="developer")
+                reply = ("حفظت مفتاح تطبيق %s مشفرًا. فاضل موافقتك "
+                         "الرسمية في البطاقة اللي تحت." % name)
+                _connect_card(service, conv, public_base)
             elif service in _APIKEY_SERVICES:
                 st = connector_status(service, public_base)
                 reply = ("حفظت بيانات %s مشفرة وفحصتها: %s." % (
@@ -3734,15 +3775,19 @@ def submit_card(card_id, body, public_base=""):
                             name, (" بحساب/صفحة «%s»" % st["account_name"]) if st.get("account_name") else "")
                         return 200, {"ok": True, "reply": reply, "cards": []}
                     if st.get("app_configured"):
-                        reply = ("تمام، دخلنا حسابك. أنا أكمل الربط الرسمي بنفسي. ") + \
-                            _agent_browser_first(service, purpose="developer") + \
-                            _connect_card(service, conv, public_base)
+                        _agent_browser_first(service, purpose="developer")
+                        reply = ("مفتاح تطبيق %s جاهز عندي. فاضل موافقتك "
+                                 "الرسمية في البطاقة اللي تحت." % name)
+                        _connect_card(service, conv, public_base)
                     else:
-                        reply = ("تمام، دخلنا حسابك الأول من غير ما تحتاج "
-                                 "باسورد محفوظ. دلوقتي أنا أكمل تجهيز الربط "
-                                 "الرسمي بنفسي، والبطاقة الجاية للسر بس. ") + \
-                            _agent_browser_first(service, purpose="developer") + \
-                            _secure_card(service, conv, public_base)
+                        _agent_browser_first(service, purpose="developer")
+                        reply = ("%s ما بيتربطش بتسجيل الدخول لوحده؛ "
+                                 "لازم تطبيق مطور باسمك وموافقة رسمية. "
+                                 "فتحت لك بوابة المطورين في المتصفح: "
+                                 "اعمل التطبيق هناك وانسخ Client key "
+                                 "وClient secret في البطاقة اللي تحت. "
+                                 "ما تحطش باسورد حسابك فيها." % name)
+                        _secure_card(service, conv, public_base)
                     return 200, {"ok": True, "reply": reply,
                                  "browser": getattr(_ctx, "browser_last", None),
                                  "cards": list(getattr(_ctx, "cards", []))}
@@ -3765,8 +3810,10 @@ def submit_card(card_id, body, public_base=""):
                     reply = "فحصت بنفسي: %s مربوط فعلًا%s. قولّي عايز تعمل إيه وأنا أنفذ." % (
                         name, (" بحساب/صفحة «%s»" % st["account_name"]) if st.get("account_name") else "")
                     return 200, {"ok": True, "reply": reply, "cards": []}
-                reply = ("فحصت: %s لسه مش مربوط. " % name) + \
-                    _connect_card(service, conv, public_base)
+                reply = ("فحصت: لسه ما وصلتنيش موافقة %s الرسمية، "
+                         "فالربط ما تمش. دوس «فتح المتصفح» في البطاقة "
+                         "ووافق هناك، وبعدين «تحقق من الربط وأكمل»." % name)
+                _connect_card(service, conv, public_base)
                 return 200, {"ok": True, "reply": reply,
                              "browser": getattr(_ctx, "browser_last", None),
                              "cards": list(getattr(_ctx, "cards", []))}
