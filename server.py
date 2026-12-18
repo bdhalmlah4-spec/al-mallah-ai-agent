@@ -413,8 +413,14 @@ def repair_url_args(args, context=""):
     return args
 
 def repair_tool_args(name, args, context=""):
-    if name == "create_file":
+    if name in ("create_file", "write_file"):
         return repair_create_file_args(args, context)
+    if name == "preview":
+        args = dict(args or {})
+        name2 = _clean_sandbox_name(_first_str(args, ["path", "filename", "name", "file"])) or "index.html"
+        args["name"] = name2
+        args["path"] = "sandbox/" + name2
+        return args
     if name in ("browser_open", "fetch_url", "http_get"):
         return repair_url_args(args, context)
     if name == "read_file":
@@ -466,6 +472,18 @@ def tool_list_files(args):
         for name in files:
             out.append(os.path.relpath(os.path.join(dirpath, name), root))
     return "\n".join(sorted(out)) if out else "مجلد sandbox فارغ."
+
+
+def tool_preview(args):
+    """Preview a sandbox file: returns its /preview/ path for the app."""
+    raw = _first_str(args or {}, ["path", "filename", "name", "file"])
+    if not raw or not str(raw).replace("\\", "/").lstrip("./").lower().startswith("sandbox/"):
+        raise ToolError("preview: لازم path جوّه sandbox (مثال: sandbox/index.html)")
+    name = _clean_sandbox_name(raw)
+    if not name or not os.path.isfile(_sandbox_path(name)):
+        raise ToolError("preview: الملف مش موجود: sandbox/" + name)
+    return ("عنوان الصفحة: معاينة %s\nالرابط النهائي: %s\n\n"
+            "الصفحة جاهزة للمعاينة الحية داخل المحادثة." % (name, preview_path_for(name)))
 
 
 def tool_analyze_text(args):
@@ -711,6 +729,8 @@ TOOLS = {
     "fetch_url": tool_fetch_url,
     "http_get": tool_http_get,
     "create_file": tool_create_file,
+    "write_file": tool_create_file,  # alias: same real tool, Abd's diagnosis name
+    "preview": tool_preview,
     "read_file": tool_read_file,
     "list_files": tool_list_files,
     "analyze_text": tool_analyze_text,
@@ -730,7 +750,9 @@ TOOL_STATUS = [
     {"tool": "web_search", "status": "available_limited", "detail": "بحث عام بلا مفتاح عبر DuckDuckGo؛ نتائج محدودة وقد تتغير الخدمة."},
     {"tool": "fetch_url", "status": "available", "detail": "جلب نص صفحة عامة بحد حجم ومهلة وحماية SSRF."},
     {"tool": "http_get", "status": "available", "detail": "GET لخدمات API عامة بنفس حماية fetch_url."},
-    {"tool": "create_file", "status": "available_sandbox", "detail": "إنشاء ملفات داخل sandbox الخادم فقط."},
+    {"tool": "create_file", "status": "available_sandbox", "detail": "إنشاء ملفات داخل sandbox الخادم فقط (path + content)."},
+    {"tool": "write_file", "status": "available_sandbox", "detail": "اسم بديل لنفس أداة create_file؛ يكتب ملفًا داخل sandbox (path + content)."},
+    {"tool": "preview", "status": "available_sandbox", "detail": "معاينة ملف sandbox وإرجاع رابط /preview/ للعرض داخل المحادثة (path)."},
     {"tool": "read_file", "status": "available_sandbox", "detail": "قراءة ملفات sandbox فقط."},
     {"tool": "list_files", "status": "available_sandbox", "detail": "عرض ملفات sandbox."},
     {"tool": "analyze_text", "status": "available", "detail": "تحليل نصي محلي."},
@@ -753,14 +775,18 @@ def validate_tool_args(name, args):
     run_tool repairs them as a safety net instead of failing the owner."""
     args = args or {}
     errors = []
-    if name == "create_file":
+    if name in ("create_file", "write_file"):
         path = _first_str(args, ["path", "filename", "file_name", "name", "file"])
         if not path:
-            errors.append("create_file: لازم path (مثال: sandbox/index.html)")
+            errors.append(name + ": لازم path (مثال: sandbox/index.html)")
         elif not str(path).replace("\\", "/").lstrip("./").lower().startswith("sandbox/"):
-            errors.append("create_file: path لازم يكون جوه sandbox (مثال: sandbox/index.html)")
+            errors.append(name + ": path لازم يكون جوه sandbox (مثال: sandbox/index.html)")
         if _first_str(args, ["content", "text", "body", "html", "data"]) == "":
-            errors.append("create_file: لازم content للملف")
+            errors.append(name + ": لازم content للملف")
+    elif name == "preview":
+        path = _first_str(args, ["path", "filename", "name", "file"])
+        if not path or not str(path).replace("\\", "/").lstrip("./").lower().startswith("sandbox/"):
+            errors.append("preview: لازم path جوّه sandbox (مثال: sandbox/index.html)")
     elif name == "browser_open":
         url = _first_str(args, ["url", "link", "href", "address", "website"])
         if not url:
@@ -1015,16 +1041,25 @@ PERSONA = (
     "- لا أوامر ضارة ولا اختراق أنظمة، ولا تسرّب بيانات عبد أو أسراره أبدًا.\n"
     "- خدمات وكالة الملاح للتسويق الرقمي أربع فقط: تصميم وإنشاء المواقع، إدارة حملات Google Ads، "
     "تحسين محركات البحث SEO، تصميم الشعارات والهويات البصرية. لا تخترع خدمات غيرها.\n"
+    "الأدوات المتاحة عندك حرفيًا كما في كود الخادم، والتزم بأسمائها بالظبط وممنوع تنادي أداة خارج القائمة دي؛ "
+    "لو محتاج حاجة مش موجودة قول لعبد: «الأداة دي مش متاحة حاليًا» واقترح بديلًا بالأدوات الموجودة:\n"
+    "- list_files: يعرض ملفات sandbox. - create_file وwrite_file (نفس الأداة باسمين): كتابة ملف داخل sandbox، لازم path + content. "
+    "- read_file: قراءة ملف، لازم path. - preview: معاينة ملف sandbox، لازم path جوّه sandbox. "
+    "- browser_open: فتح رابط للمعاينة/القراءة، لازم url كامل. - web_search: بحث ويب، لازم query. "
+    "- fetch_url وhttp_get: جلب صفحة/API عامة، لازم url كامل https://. - analyze_text: تحليل نص، لازم text. "
+    "- memory_save وmemory_search: الذاكرة طويلة المدى. - schedule_task: جدولة مهمة. - notify: إشعار داخلي. "
+    "- facebook_page_info وfacebook_list_posts وfacebook_list_comments: قراءة فيسبوك بعد الربط الرسمي فقط. "
+    "- facebook_post وfacebook_reply_comment: نشر/رد بموافقة عبد الصريحة فقط.\n"
     "طريقة استخدام الأدوات — شروط إلزامية قبل أي Tool Call، وممنوع تنادي أداة بباراميتر ناقص:\n"
-    "- create_file لازم يتبعت معاه path مسار كامل داخل sandbox (مثال: sandbox/index.html) وcontent محتوى الملف كامل. "
+    "- create_file وwrite_file لازم يتبعت معاهما path مسار كامل داخل sandbox (مثال: sandbox/index.html) وcontent محتوى الملف كامل. "
     "ممنوع تنادي create_file من غير path وcontent؛ لو مش عارف المحتوى جهّزه الأول بعدين نادِ الأداة.\n"
     "- browser_open لازم يتبعت معاه url رابط كامل يبدأ بـ http:// أو https:// أو file:///sandbox/index.html. "
     "ممنوع رابط ناقص أو من غير بروتوكول.\n"
     "- read_file لازم معاه path كامل (مثال: sandbox/index.html). وfetch_url يلزمها url كامل https://، وweb_search يلزمها query واضح.\n"
     "بروتوكول بناء أي موقع إلزامي: 1) نادِ list_files الأول عشان تعرف إيه الموجود. "
     "2) جهّز محتوى HTML كامل (HTML5 + CSS داخلي + Responsive + Dark Mode). "
-    "3) نادِ create_file مع path: sandbox/index.html وcontent كامل. "
-    "4) نادِ browser_open مع url: file:///sandbox/index.html. "
+    "3) نادِ write_file (أو create_file) مع path: sandbox/index.html وcontent كامل. "
+    "4) نادِ preview مع path: sandbox/index.html لعرض المعاينة (أو browser_open مع url: file:///sandbox/index.html). "
     "5) اعرض المعاينة على عبد واسأل: «شوف كده، موافق ولا نعدل؟» "
     "6) بعد الموافقة فقط انشر وابعت الرابط النهائي.\n"
     "لو الأداة رجعت error: اقرأ الرسالة، صلّح الباراميتر، وأعد المحاولة مرة واحدة؛ لو فشلت تاني قول لعبد بصراحة: "
@@ -1061,11 +1096,12 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
         '{"reply":"رد عربي واضح","plan":["خطوة"],"tools":[{"tool":"web_search","args":{"query":"..."}}]}\n'
         "الأدوات المسموحة فقط: " + ", ".join(sorted(TOOLS.keys())) + "\n"
         "لا تخترع أدوات. لا تنفذ دفعًا أو إرسالًا خارجيًا أو نشرًا أو حذفًا؛ هذه تحتاج موافقة مالكك.\n"
-        "وسائط الأدوات الإلزامية، ممنوع باراميتر ناقص: create_file{path:\"sandbox/index.html\",content كامل}، "
+        "وسائط الأدوات الإلزامية، ممنوع باراميتر ناقص وممنوع أداة خارج القائمة أعلاه: "
+        "create_file/write_file{path:\"sandbox/index.html\",content كامل}، preview{path:\"sandbox/index.html\"}، "
         "browser_open{url يبدأ بـ http:// أو https:// أو file:///sandbox/index.html}، "
         "fetch_url{url كامل https://}، web_search{query}، read_file{path:\"sandbox/index.html\"}، list_files{}، "
         "memory_save{kind,body}، memory_search{query}، analyze_text{text}، schedule_task{command,minutes}، "
-        "notify{title,body}. لبناء موقع اتبع البروتوكول: list_files ثم create_file ثم browser_open ثم معاينة وسؤال موافقة.\n"
+        "notify{title,body}. لبناء موقع اتبع البروتوكول: list_files ثم write_file ثم preview ثم معاينة وسؤال موافقة قبل أي نشر.\n"
         "الوقت الحالي: " + now() + ". اتحقق من حداثة أي معلومة قبل استخدامها، ولو مش متأكد قول «مش متأكد».\n"
         "لو الطلب غامض جوهريًا: tools فارغة وسؤال واحد بس في reply. لو مهمة كبيرة: plan في 3 نقط بالظبط وبعدين نفّذ.\n"
         "ذاكرة حية ذات صلة (بتواريخ تحديثها): " + json.dumps(memories, ensure_ascii=False) + "\n"
@@ -1164,11 +1200,11 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
         if step["status"] != "done":
             continue
         fixed = step.get("args") or {}
-        if name == "create_file" and fixed.get("name"):
+        if name in ("create_file", "write_file", "preview") and fixed.get("name"):
             rel = _clean_sandbox_name(fixed["name"])
             preview_event = {"url": preview_path_for(rel),
                              "title": "معاينة " + os.path.basename(rel), "file": rel}
-        if name in ("browser_open", "fetch_url", "http_get"):
+        if name in ("browser_open", "fetch_url", "http_get", "preview"):
             url = str(fixed.get("url", "")).strip()
             title = ""
             m = re.search(r"عنوان الصفحة:\s*(.+)", step["detail"])
@@ -1410,6 +1446,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         try:
+            if path == "/":
+                return self.send_json(200, {"ok": True, "agent": "الملاح AI",
+                                            "role": "task_executor",
+                                            "architecture": "harness:model+tools+memory+planning+verification",
+                                            "provider_configured": provider_configured(),
+                                            "agent_running": agent_running(),
+                                            "health": "/health",
+                                            "tools": sorted(TOOLS.keys())})
             if path == "/health":
                 return self.send_json(200, {"ok": True, "agent": "MY AUTONOMOUS AI AGENT",
                                             "provider_configured": provider_configured(),
