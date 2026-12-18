@@ -2135,6 +2135,161 @@ def _secret_request_guard(text):
         final.append(part)
     return "\n".join(final).strip() or guidance
 
+
+# ---------- Open a known/explicit site in the live browser ----------
+# Live failure 2026-12-18 17:52: «افتح موقع وكالة الملاح واعرضه قدامي»
+# was answered by listing an empty internal folder instead of opening
+# the agency's real public site. Opening an existing site is
+# deterministic: explicit link, a site known from memory/settings, or
+# Abd's official known sites open directly in the live browser; an
+# unknown named site is searched for its official page first, and no
+# URL is ever invented. Creating a NEW site keeps its own protocol.
+
+_KNOWN_SITES = [
+    ("وكالة الملاح", "https://www.almallahdigitalagency.online/",
+     r"وكالة\s+الملاح|الملاح\s+للتسويق|موقع\s+الوكالة|almallah\s*digital\s*agency"),
+    ("معلم الزجاج", "https://riyadhglassmirror.site/",
+     r"معلم\s+الزجاج|موقع\s+الزجاج|زجاج\s+الرياض|riyadh\s*glass"),
+    ("معلم بلاط", "https://riyadhceramic.space/",
+     r"معلم\s+بلاط|السيراميك\s+الجديد|موقع\s+أحمد|موقع\s+احمد|riyadh\s*ceramic"),
+    ("معلم السيراميك", "https://moallemceramic.store/",
+     r"معلم\s+السيراميك|السيراميك\s+القديم|موقع\s+عمار|moallem\s*ceramic"),
+]
+_OPEN_SITE_VERBS = re.compile(
+    r"افتح|فتح|اعرض|عرض|وريني|وريّني|ورّيني|شوف|ادخل|روح|زور|"
+    r"\bopen\b|\bshow\b|\bvisit\b|\bdisplay\b", re.I)
+_CREATE_SITE_VERBS = re.compile(
+    r"اعمل|جهز|جهّز|أنشئ|انشئ|إنشاء|انشاء|اصنع|ابني|ابنِ|صمم|صمّم|"
+    r"اعملي|جهزلي|جهّزلي|موقع\s+جديد|صفحة\s+هبوط\s+جديدة|"
+    r"\bcreate\b|\bbuild\b|\bmake\b.{0,20}\bwebsite\b", re.I)
+_URL_IN_TEXT_RE = re.compile(
+    r"https?://[^\s<>\"']+|www\.[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s<>\"']*)?|"
+    r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.(?:com|net|org|site|store|space|online|io|co|sa|eg|me|info|biz)(?:/[^\s<>\"']*)?",
+    re.I)
+_SITE_STOP_WORDS = {
+    "افتح", "فتح", "اعرض", "عرض", "وريني", "شوف", "ادخل", "روح", "زور",
+    "موقع", "الموقع", "ويب", "سايت", "صفحة", "رابط", "لينك", "قدامي",
+    "قدامى", "دلوقتي", "الآن", "الان", "لي", "ليه", "ليا", "علي", "على",
+    "في", "من", "ده", "دي", "هو", "هي", "واعرضه", "واعرضها", "واعرض",
+    "وافتحه", "وافتحها", "open", "show", "visit", "website", "site",
+    "the", "me", "please", "لو", "سمحت", "يا", "عبد",
+}
+
+
+def _extract_site_url(message):
+    m = _URL_IN_TEXT_RE.search(str(message or ""))
+    if not m:
+        return ""
+    url = m.group(0).rstrip(".,،؛;:!?؟)]}>\"'")
+    if not re.match(r"(?i)^https?://", url):
+        url = "https://" + url
+    return url
+
+
+def _known_site_from_memory(message):
+    """A site Abd already taught the agent: a memory row (not a task
+    log) holding a URL whose text shares the named site's words."""
+    words = [w for w in re.split(r"[^\w\u0600-\u06FF]+", str(message or "").lower())
+             if len(w) > 2 and w not in _SITE_STOP_WORDS]
+    if not words:
+        return None
+    try:
+        rows = q("SELECT kind,body FROM memory "
+                 "WHERE COALESCE(kind,'') NOT IN ('live_update','lesson') "
+                 "ORDER BY id DESC LIMIT 50")
+    except Exception:
+        return None
+    best = None
+    for row in rows:
+        body = str(row.get("body") or "")
+        url = _extract_site_url(body)
+        if not url:
+            continue
+        low = body.lower()
+        score = sum(1 for w in set(words) if w in low)
+        if score >= 2 and (best is None or score > best[0]):
+            name = " ".join(words[:4])
+            best = (score, {"name": name, "url": url, "query": ""})
+    return best[1] if best else None
+
+
+def _open_site_intent(message):
+    """{'name','url','query'} when Abd asks to open/show a site, else
+    None. url empty + query set = unknown named site to search first;
+    both empty = a site was asked for but not named (ask for link)."""
+    m = str(message or "").strip()
+    if not m or not _OPEN_SITE_VERBS.search(m):
+        return None
+    # Building a NEW site keeps the create/preview protocol; showing
+    # the page just created is preview, not an external site.
+    if _CREATE_SITE_VERBS.search(m):
+        return None
+    if re.search(r"اللي\s+(عملته|جهزته|أنشأته|انشأته)|المعاينة|معاينة\s+الموقع\s+الجديد", m):
+        return None
+    url = _extract_site_url(m)
+    if url:
+        host = (urllib.parse.urlparse(url).hostname or url)
+        return {"name": host, "url": url, "query": ""}
+    for name, known_url, pattern in _KNOWN_SITES:
+        if re.search(pattern, m, re.I):
+            return {"name": name, "url": known_url, "query": ""}
+    remembered = _known_site_from_memory(m)
+    if remembered:
+        return remembered
+    named = re.search(r"(?:موقع|ويب\s*سايت|website|site)\s+(.+)", m, re.I)
+    if named:
+        name = re.split(
+            r"\s+(?:واعرضه|واعرضها|وافتحه|وافتحها|قدامي|دلوقتي|الآن|الان)\b",
+            named.group(1).strip())[0].strip(" ؟?.،,")
+        name = re.sub(r"^(?:ال)?(?:رسمي|الرسمي)\s+", "", name).strip()
+        if name and name.lower() not in ("ده", "دي", "هو", "هي", "الرسمي"):
+            return {"name": name, "url": "",
+                    "query": name + " الموقع الرسمي"}
+        return {"name": "", "url": "", "query": ""}
+    if re.search(r"الموقع|موقعي|موقعه|موقعها|الرابط|اللينك", m):
+        return {"name": "", "url": "", "query": ""}
+    return None
+
+
+_NON_OFFICIAL_HOSTS = (
+    "facebook.com", "instagram.com", "twitter.com", "x.com",
+    "linkedin.com", "youtube.com", "tiktok.com", "wikipedia.org",
+    "google.com", "maps.google", "bing.com", "duckduckgo.com",
+    "yelp.com", "tripadvisor.", "amazon.", "play.google.com",
+    "apps.apple.com", "haraj.com.sa", "opensooq.com", "olx.",
+)
+
+
+def _official_site_result(name, results):
+    """First relevant result that can plausibly BE the official site:
+    never a social/directory/marketplace page. None = not proven."""
+    words = [w for w in re.split(r"[^\w\u0600-\u06FF]+", str(name or "").lower())
+             if len(w) > 2]
+    for r in results or []:
+        url = str(r.get("url") or "")
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        if not host or any(h in host for h in _NON_OFFICIAL_HOSTS):
+            continue
+        hay = (str(r.get("title") or "") + " " +
+               str(r.get("snippet") or "") + " " + host).lower()
+        if words and not any(w in hay for w in words):
+            continue
+        return r
+    return None
+
+
+def _site_summary(detail, title=""):
+    """One honest line from what the opened page actually showed."""
+    text = str(detail or "")
+    text = re.sub(r"^عنوان الصفحة:.*$", "", text, flags=re.M)
+    text = re.sub(r"^الرابط النهائي:.*$", "", text, flags=re.M)
+    for line in text.splitlines():
+        line = clean_user_reply(line).strip(" -–—|•·")
+        if len(line) >= 25 and line.lower() != str(title or "").strip().lower():
+            return line[:180].rstrip("،؛:") + ("…" if len(line) > 180 else "")
+    return ""
+
+
 def _fb_graph(method, path, params=None, token=None):
     params = dict(params or {})
     if token:
@@ -2825,7 +2980,14 @@ def local_plan(message, file_text=None):
         query = _search_query_for(re.sub(r"^(ابحث|بحث|دور على|دوّر على)[:\s]*", "", m))
         plan = ["بحث عام على الإنترنت", "عرض المصادر"]
         calls = [("web_search", {"query": query or m})]
-    elif _wants_website(m) and any(w in m for w in ["اعمل", "جهز", "جهّز", "أنشئ", "انشئ", "اصنع", "ابني", "عايز", "عاوز", "اعرض", "افتح", "وريني", "شوف"]):
+    elif _open_site_intent(m) and _open_site_intent(m).get("url"):
+        site = _open_site_intent(m)
+        plan = ["فتح الموقع في المتصفح الحي", "عرضه قدامك"]
+        calls = [("browser_open", {"url": site["url"]})]
+    elif _open_site_intent(m) and _open_site_intent(m).get("query"):
+        plan = ["البحث عن الموقع الرسمي", "فتحه في المتصفح الحي"]
+        calls = [("web_search", {"query": _open_site_intent(m)["query"]})]
+    elif _wants_website(m) and any(w in m for w in ["اعمل", "جهز", "جهّز", "أنشئ", "انشئ", "اصنع", "ابني", "صمم", "عايز موقع", "عاوز موقع"]):
         plan = ["إنشاء صفحة هبوط كاملة لخدمات الملاح", "فتح المعاينة الحية قدامك"]
         calls = [("create_file", {"name": "index.html", "content": ""}),
                  ("browser_open", {"url": "sandbox/index.html"})]
@@ -2881,6 +3043,8 @@ PERSONA = (
     "- read_file: قراءة ملف، لازم path. - delete_file: حذف ملف sandbox بموافقة عبد الصريحة فقط، لازم path. "
     "- preview: معاينة ملف sandbox، لازم path جوّه sandbox. "
     "- browser_open: فتح رابط للمعاينة/القراءة، لازم url كامل. - web_search: بحث ويب، لازم query. "
+    "فتح/عرض موقع موجود أو معروف (زي موقع وكالة الملاح) يعني browser_open برابطه الرسمي مباشرة قدام عبد؛ "
+    "ممنوع تعامله كإنشاء موقع جديد أو تدور في ملفات داخلية، وممنوع تخترع رابط موقع مش معروف — ابحث عن الرسمي الأول أو اسأل عن الرابط. "
     "- fetch_url وhttp_get: جلب صفحة/API عامة، لازم url كامل https://. - analyze_text: تحليل نص، لازم text. "
     "- memory_save وmemory_search: الذاكرة طويلة المدى. - schedule_task: جدولة مهمة. - notify: إشعار داخلي. "
     "- facebook_page_info وfacebook_list_posts وfacebook_list_comments: قراءة فيسبوك بعد الربط الرسمي فقط. "
@@ -3108,7 +3272,19 @@ def clean_user_reply(text):
     out = []
     for line in str(text or "").splitlines():
         low = line.lower()
-        if "sandbox:" in low or "sandbox/" in low:
+        # Internal storage/tool narration never reaches Abd, in any
+        # path: no sandbox, no empty-folder report, no tool names.
+        if "sandbox" in low or "سان بوكس" in line:
+            continue
+        if "مجلد فارغ" in line or "المجلد فارغ" in line or \
+                "مجلد فاضي" in line or "المجلد فاضي" in line:
+            continue
+        if re.search(r"(?<![\w/])(?:create_file|write_file|web_search|fetch_url|"
+                     r"http_get|browser_open|read_file|list_files|"
+                     r"memory_save|memory_search|analyze_text|schedule_task|"
+                     r"delete_file|facebook_[a-z_]+)\b", low):
+            continue
+        if re.search(r"(?<![\w/])preview(?=\s|[:：]|$)", low):
             continue
         if "http error" in low or "urlopen" in low or "too many requests" in low:
             continue
@@ -4028,6 +4204,107 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                                    "detail": "طلب موافقة رقم %d" % approval_id}],
                 "task_id": task_id, "approval_id": approval_id, "provider_used": "local_rules",
                 "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}}
+
+
+    # Opening/showing an existing site is deterministic, before any
+    # provider/planner: explicit link or a known official site opens
+    # directly in the live browser (never file listing, never a new
+    # landing page); an unknown named site is searched for its
+    # official page first and no URL is invented.
+    site_intent = None if image_base64 else _open_site_intent(message)
+    if site_intent is not None:
+        plan = ["فتح الموقع في المتصفح الحي", "عرضه قدامك"]
+        site_name = site_intent.get("name") or "الموقع"
+        site_url = site_intent.get("url") or ""
+        if not site_url and site_intent.get("query"):
+            query = site_intent["query"]
+            _emit_browser("browser_start", title="بحث: " + query[:120],
+                          url="", status="بيبحث عن الموقع الرسمي…")
+            found = _official_site_result(site_name, _search_results(query))
+            if found:
+                site_url = str(found.get("url") or "")
+                steps.append({"tool": "web_search", "status": "done",
+                              "detail": "لقيت الموقع الرسمي: " + site_url,
+                              "args": {"query": query}})
+            else:
+                _emit_browser("browser_done", title="بحث: " + query[:120],
+                              url="", status="خلص البحث")
+                steps.append({"tool": "web_search", "status": "error",
+                              "detail": "لم يثبت موقع رسمي ذو صلة واضحة.",
+                              "args": {"query": query}})
+        if not site_url:
+            reply = ("مش لاقي رابط رسمي ثابت لـ«%s» أفتحه قدامك، ومش هخترع رابط. "
+                     "ابعتلي رابط الموقع وأنا أفتحه قدامك على طول."
+                     % site_name) if site_intent.get("query") else \
+                    "ابعتلي رابط الموقع أو اسمه بالظبط وأنا أفتحه قدامك على طول."
+            write("UPDATE tasks SET status='completed',plan=?,result=?,updated=? WHERE id=?",
+                  (json.dumps(plan, ensure_ascii=False), redact(reply)[:6000], now(), task_id))
+            write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
+                  (redact(reply)[:6000], now(), _conversation_key(conversation_id)))
+            audit("open_site_no_url", site_name[:120])
+            return {"reply": reply, "plan": plan, "steps": steps,
+                    "task_id": task_id, "approval_id": None,
+                    "provider_used": "local_rules",
+                    "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0},
+                    "self_check": atlas_self_check(reply, steps),
+                    "live_update": {"memory_updated": False, "updated_at": now(),
+                                    "alert": False,
+                                    "note": "طلب رابط الموقع بدل اختراعه."}}
+        step = run_tool("browser_open", {"url": site_url}, context=message)
+        steps.append(step)
+        detail = step.get("detail") or ""
+        if step["status"] != "done":
+            # Browser unavailable/failed: fetch the real page so the
+            # live card still shows title/link/status honestly.
+            fetch_step = run_tool("fetch_url", {"url": site_url}, context=message)
+            steps.append(fetch_step)
+            if fetch_step["status"] == "done":
+                detail = fetch_step.get("detail") or ""
+        title = ""
+        m_title = re.search(r"عنوان الصفحة:\s*(.+)", detail)
+        if m_title:
+            title = m_title.group(1).strip()
+        last_browser = getattr(_ctx, "browser_last", None) or {}
+        title = title or str(last_browser.get("title") or "")
+        opened = any(st["status"] == "done" and
+                     st["tool"] in ("browser_open", "fetch_url")
+                     for st in steps)
+        if opened:
+            summary = _site_summary(detail, title)
+            reply = "فتحت موقع %s قدامك." % site_name
+            if title and title.lower() not in site_name.lower():
+                reply += " عنوانه الظاهر: «%s»." % title[:120]
+            if summary:
+                reply += " " + summary
+        else:
+            reply = ("حاولت أفتح موقع %s قدامك لكن الصفحة ما فتحتش معايا دلوقتي. "
+                     "رابطه الرسمي: %s — جرّب تاني بعد شوية أو افتحه من الرابط."
+                     % (site_name, site_url))
+        reply = clean_user_reply(reply)
+        status = "completed" if opened else "completed_with_errors"
+        write("UPDATE tasks SET status=?,plan=?,result=?,updated=? WHERE id=?",
+              (status, json.dumps(plan, ensure_ascii=False),
+               redact(reply)[:6000], now(), task_id))
+        write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
+              (redact(reply)[:6000], now(), _conversation_key(conversation_id)))
+        audit("open_site", "%s %s opened=%s" % (site_name[:80], site_url, opened))
+        result = {"reply": reply, "plan": plan, "steps": steps,
+                  "task_id": task_id, "approval_id": None,
+                  "provider_used": "local_rules",
+                  "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0},
+                  "timing": getattr(_ctx, "timing", {}),
+                  "self_check": atlas_self_check(reply, steps),
+                  "live_update": {"memory_updated": False, "updated_at": now(),
+                                  "alert": not opened,
+                                  "note": "فتح موقع موجود في المتصفح الحي."}}
+        if last_browser:
+            merged = dict(last_browser)
+            merged.setdefault("title", title or site_name)
+            merged["display_url"] = _mask_url(merged.get("url") or site_url)
+            merged["open_url"] = merged.get("url") or site_url
+            merged.setdefault("status", "خلص قراءة الصفحة" if opened else "ما فتحتش")
+            result["browser"] = merged
+        return result
 
     provider_used = "local_rules"
     usage = {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}
