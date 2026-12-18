@@ -157,7 +157,13 @@ def _emit_browser(kind, title="", url="", status="", screenshot="",
     is_preview = "/preview/" in str(url or "") or "/preview/" in str(open_url or "")
     clean_title = re.sub(r"\s*(?:index|textual)\.html?\b", "", str(title or ""),
                          flags=re.I).strip(" -–—|") or "معاينة الموقع"
-    event = {"type": kind, "title": clean_title[:200],
+    state = ("done" if kind == "browser_done"
+             else "working")
+    if kind == "browser_done" and re.search(
+            r"وقفت|محتاج|تدخل|تسجيل دخول|كابتشا|تحقق", str(status or "")):
+        state = "needs_user"
+    event = {"type": kind, "state": state, "locked": state == "working",
+             "title": clean_title[:200],
              "url": "" if is_preview else _mask_url(url),
              "display_url": "" if is_preview else _mask_url(url),
              "open_url": str(open_url or url or ""),
@@ -3890,8 +3896,22 @@ def tool_browser_action(args, approved=False):
         browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
         try:
             page = browser.new_page(viewport={"width": 900, "height": 1200})
+            _STEP_AR = {"goto": "بيفتح الموقع", "click": "بينقر",
+                        "fill": "بيكتب في النموذج", "press": "بيضغط زر",
+                        "scroll": "بيمرّر الصفحة", "upload": "بيرفع ملف",
+                        "download": "بينزّل ملف", "wait": "بيستنى",
+                        "submit": "بيرسل", "send": "بيرسل",
+                        "publish": "بينشر", "pay": "بيدفع",
+                        "buy": "بيشتري", "delete": "بيحذف"}
             for i, st in enumerate(steps):
                 act = str(st.get("action") or "").lower()
+                if not agent_running():
+                    _emit_browser("browser_done",
+                                  title=page.title() or page.url,
+                                  url=page.url,
+                                  status="وقفت بطلبك — المتصفح بقى بتاعك",
+                                  screenshot=_page_screenshot(page))
+                    return "وقفت خطوات المتصفح بطلبك قبل الخطوة %d." % (i + 1)
                 if act == "goto":
                     url = str(st.get("url") or "").strip()
                     if not re.match(r"(?i)^https?://", url):
@@ -3952,7 +3972,9 @@ def tool_browser_action(args, approved=False):
                     pass
                 shot = _page_screenshot(page)
                 _emit_browser("browser_update", title=title or page.url, url=page.url,
-                              status="خطوة %d من %d خلصت" % (i + 1, len(steps)), screenshot=shot,
+                              status="%s — خطوة %d من %d خلصت" % (
+                                  _STEP_AR.get(act, "بيشتغل في المتصفح"),
+                                  i + 1, len(steps)), screenshot=shot,
                               summary=re.sub(r"\s+", " ", body).strip()[:500])
                 if _CAPTCHA_RE.search(title + "\n" + body):
                     _emit_browser("browser_done", title=title or page.url, url=page.url,
