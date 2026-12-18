@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: my-autonomous-ai-agent
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: AGENT_API_TOKEN
+        generateValue: true
+      - key: AGENT_SECRET
+        generateValue: true
+    disk:
+      name: agent-data
+      mountPath: /app/data
+      sizeGB: 1
