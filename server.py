@@ -926,9 +926,19 @@ DEFAULT_BASE = {
 
 RETRYABLE_PROVIDER_CODES = (429, 500, 502, 503)
 PROVIDER_BUSY_MESSAGE = "المزود مشغول دلوقتي، جرّب تاني بعد شوية."
+PROVIDER_TIMEOUT = 35          # seconds per provider attempt (text)
+PROVIDER_IMAGE_TIMEOUT = 40    # seconds for the single vision attempt
+IMAGE_FALLBACK_NOTE = ("الصورة وصلتني وحفظتها، بس النموذج المربوط حاليًا مقدرش يحلّلها بصريًا، "
+                       "فمش هقدر أجزم بمحتواها. ")
+IMAGE_FALLBACK_PROMPT = (
+    "\nملحوظة مهمة: المستخدم أرفق صورة، لكن تحليلها البصري مش متاح عند النموذج الحالي، "
+    "فأنت ما شفتش الصورة. ممنوع تدّعي إنك شفتها أو تخترع محتواها. "
+    "لو أمر المستخدم فيه اسم منتج أو نص ظاهر مكتوب، ابحث عنه بأداة web_search وقول نتيجة البحث بمصدرها. "
+    "ولو مفيش اسم أو نص مكتوب، اطلب منه يكتب اسم المنتج أو النص الظاهر في الصورة عشان تبحث عنه، "
+    "واشرح باختصار إنك تقدر تبحث بالنص لكن مش تحلّل الصورة نفسها بالنموذج الحالي.")
 
 
-def _post_json(url, payload, headers, timeout=60):
+def _post_json(url, payload, headers, timeout=PROVIDER_TIMEOUT):
     """POST to the AI provider. Transient provider errors (429/500/502/503)
     and connection hiccups are retried twice with a short delay; the owner
     only ever sees a simple Arabic message, never raw provider JSON."""
@@ -962,8 +972,14 @@ def _post_json(url, payload, headers, timeout=60):
                     last_detail)
             raise ProviderError(
                 "المزود رد بخطأ ومقدرتش أكمل دلوقتي، جرّب تاني بعد شوية.", last_detail)
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        except (TimeoutError, ConnectionError) as e:
+            # A timed-out attempt is not retried: retrying would multiply
+            # the wait and look like a hang to the owner.
+            raise ProviderError(PROVIDER_BUSY_MESSAGE, "timeout/connection: %s" % e)
+        except urllib.error.URLError as e:
             last_detail = "connection error: %s" % e
+            if "timed out" in str(e).lower() or "timeout" in str(e).lower():
+                raise ProviderError(PROVIDER_BUSY_MESSAGE, last_detail)
             if attempt < 2:
                 time.sleep(1.5 * (attempt + 1))
                 continue
@@ -975,6 +991,19 @@ def _post_json(url, payload, headers, timeout=60):
                 "حصلت مشكلة في الاتصال بالمزود، جرّب تاني بعد شوية.",
                 "%s: %s" % (type(e).__name__, e))
     raise ProviderError(PROVIDER_BUSY_MESSAGE, last_detail)
+
+
+def provider_supports_image():
+    """False for known text-only models (e.g. DeepSeek chat models), so an
+    attached image never causes a doomed/slow vision attempt."""
+    row = provider_row()
+    if not row:
+        return False
+    model = (row.get("model") or "").lower()
+    base = (row.get("base_url") or "").lower()
+    if "deepseek" in model or "deepseek" in base:
+        return False
+    return True
 
 
 def call_provider(prompt, image_base64=None, image_mime=None):
@@ -994,7 +1023,8 @@ def call_provider(prompt, image_base64=None, image_mime=None):
                 "url": "data:%s;base64,%s" % (image_mime or "image/jpeg", image_base64)}})
         data = _post_json(base + "/chat/completions",
                           {"model": model, "messages": [{"role": "user", "content": content}]},
-                          {"Authorization": "Bearer " + key})
+                          {"Authorization": "Bearer " + key},
+                          timeout=PROVIDER_IMAGE_TIMEOUT if image_base64 else PROVIDER_TIMEOUT)
         text = data["choices"][0]["message"]["content"]
         usage = data.get("usage") or {}
         return text, int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0)), provider
@@ -1007,7 +1037,8 @@ def call_provider(prompt, image_base64=None, image_mime=None):
         data = _post_json(base + "/messages",
                           {"model": model, "max_tokens": 2000,
                            "messages": [{"role": "user", "content": content}]},
-                          {"x-api-key": key, "anthropic-version": "2023-06-01"})
+                          {"x-api-key": key, "anthropic-version": "2023-06-01"},
+                          timeout=PROVIDER_IMAGE_TIMEOUT if image_base64 else PROVIDER_TIMEOUT)
         text = "".join(part.get("text", "") for part in data.get("content", []) if part.get("type") == "text")
         usage = data.get("usage") or {}
         return text, int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0)), provider
@@ -1018,7 +1049,8 @@ def call_provider(prompt, image_base64=None, image_mime=None):
             parts.append({"inline_data": {"mime_type": image_mime or "image/jpeg", "data": image_base64}})
         data = _post_json("%s/models/%s:generateContent" % (base, urllib.parse.quote(model)),
                           {"contents": [{"parts": parts}]},
-                          {"x-goog-api-key": key})
+                          {"x-goog-api-key": key},
+                          timeout=PROVIDER_IMAGE_TIMEOUT if image_base64 else PROVIDER_TIMEOUT)
         cand = (data.get("candidates") or [{}])[0]
         text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []))
         usage = data.get("usageMetadata") or {}
@@ -1320,7 +1352,26 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
         "محادثة أخيرة: " + json.dumps(recent, ensure_ascii=False) + "\n"
         + ("نص ملف مرفق:\n" + file_text[:4000] + "\n" if file_text else "")
         + "أمر المستخدم: " + message)
-    text, inp, out, provider = call_provider(prompt, image_base64, image_mime)
+    image_note = ""
+    if image_base64 and not provider_supports_image():
+        # Known text-only model: skip the vision attempt entirely and go
+        # straight to one text attempt that is honest about the limit.
+        image_note = IMAGE_FALLBACK_NOTE
+        audit("image_vision_unsupported", "text-only model; image kept, text fallback used")
+        text, inp, out, provider = call_provider(prompt + IMAGE_FALLBACK_PROMPT)
+    elif image_base64:
+        try:
+            text, inp, out, provider = call_provider(prompt, image_base64, image_mime)
+        except Exception as e:
+            # Vision failed/timed out/unsupported: one text-only retry,
+            # never hang and never pretend the image was seen.
+            record_error("تعذّر تحليل الصورة عند المزود",
+                         getattr(e, "detail", "") or str(e),
+                         "أُعيد الطلب مرة واحدة بدون صورة مع إعلان حدود التحليل.")
+            image_note = IMAGE_FALLBACK_NOTE
+            text, inp, out, provider = call_provider(prompt + IMAGE_FALLBACK_PROMPT)
+    else:
+        text, inp, out, provider = call_provider(prompt)
     row = provider_row()
     cost = record_usage(provider, row["model"], inp, out)
     parsed = extract_provider_plan(text)
@@ -1338,7 +1389,10 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
             "لو محتاج أداة حطها في tools بشكل {\"tool\":\"اسم الأداة\",\"args\":{...}} بوسائط كاملة، "
             "ولو مش محتاج سيب tools فاضية واكتب ردك في reply.\n"
             "أمر المستخدم: " + message)
-        text2, inp2, out2, provider = call_provider(simple, image_base64, image_mime)
+        text2, inp2, out2, provider = call_provider(
+            simple + (IMAGE_FALLBACK_PROMPT if image_note else ""),
+            None if image_note else image_base64,
+            None if image_note else image_mime)
         cost += record_usage(provider, row["model"], inp2, out2)
         inp, out = inp + inp2, out + out2
         parsed = extract_provider_plan(text2)
@@ -1349,6 +1403,8 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
                 % (reason, len(str(text2 or "")), redact(str(text2 or ""))[:300]))
         audit("provider_reask_recovered", "simple re-ask parsed after: " + reason[:300])
     reply, plan, calls = parsed
+    if image_note and image_note.strip() not in reply:
+        reply = image_note + reply
     return reply, plan, calls, provider, inp, out, cost
 
 
