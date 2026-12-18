@@ -1,0 +1,1015 @@
+#!/usr/bin/env python3
+"""
+MY AUTONOMOUS AI AGENT - independent backend.
+Python 3 standard library only + SQLite. No third-party packages.
+No dependency on any external assistant platform: the only outbound calls are
+(1) the AI provider the owner configures, and (2) public web tools the agent
+invokes (search / fetch), both documented in README.md.
+"""
+import base64
+import hashlib
+import hmac
+import html
+import ipaddress
+import json
+import os
+import re
+import socket
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+HOST = os.environ.get("AGENT_HOST", "0.0.0.0")
+PORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8765")))
+DB_PATH = os.environ.get("AGENT_DB_PATH", os.path.join(BASE_DIR, "data", "agent.db"))
+SANDBOX_DIR = os.environ.get("AGENT_SANDBOX_DIR", os.path.join(BASE_DIR, "sandbox"))
+API_TOKEN = os.environ.get("AGENT_API_TOKEN", "")
+SECRET = os.environ.get("AGENT_SECRET", "")
+MAX_BODY = 8 * 1024 * 1024
+MAX_FETCH = 512 * 1024
+
+os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+os.makedirs(SANDBOX_DIR, exist_ok=True)
+_db_lock = threading.Lock()
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with _db_lock, db() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS messages(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT, body TEXT, created TEXT);
+        CREATE TABLE IF NOT EXISTS tasks(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, command TEXT,
+            status TEXT, plan TEXT, result TEXT, created TEXT, updated TEXT);
+        CREATE TABLE IF NOT EXISTS memory(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, body TEXT, created TEXT, updated TEXT);
+        CREATE TABLE IF NOT EXISTS approvals(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT, reason TEXT, body TEXT,
+            status TEXT, created TEXT, decided TEXT);
+        CREATE TABLE IF NOT EXISTS audit_log(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT, detail TEXT, created TEXT);
+        CREATE TABLE IF NOT EXISTS errors(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, cause TEXT, fix TEXT, created TEXT);
+        CREATE TABLE IF NOT EXISTS usage(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT, model TEXT,
+            input_tokens INTEGER, output_tokens INTEGER, estimated_cost REAL, created TEXT);
+        CREATE TABLE IF NOT EXISTS provider_config(
+            id INTEGER PRIMARY KEY CHECK(id=1), provider TEXT, model TEXT, base_url TEXT,
+            api_key_enc TEXT, cost_per_1k REAL, updated TEXT);
+        CREATE TABLE IF NOT EXISTS notifications(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, isread INTEGER, created TEXT);
+        CREATE TABLE IF NOT EXISTS schedules(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT, run_at TEXT,
+            status TEXT, created TEXT);
+        CREATE TABLE IF NOT EXISTS agent_state(
+            id INTEGER PRIMARY KEY CHECK(id=1), running INTEGER);
+        INSERT OR IGNORE INTO agent_state(id, running) VALUES(1, 1);
+        """)
+
+
+def q(sql, args=()):
+    with _db_lock, db() as c:
+        return [dict(r) for r in c.execute(sql, args).fetchall()]
+
+
+def q1(sql, args=()):
+    rows = q(sql, args)
+    return rows[0] if rows else None
+
+
+def write(sql, args=()):
+    with _db_lock, db() as c:
+        cur = c.execute(sql, args)
+        return cur.lastrowid
+
+
+def redact(text):
+    out = str(text)
+    for secret in (API_TOKEN, SECRET):
+        if secret:
+            out = out.replace(secret, "[REDACTED]")
+    out = re.sub(r"(?i)(api[_-]?key|authorization|bearer)\s*[:=]?\s*\S+", r"\1=[REDACTED]", out)
+    out = re.sub(r"\b(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,})\b", "[REDACTED]", out)
+    return out
+
+
+def audit(event, detail=""):
+    write("INSERT INTO audit_log(event,detail,created) VALUES(?,?,?)",
+          (event, redact(detail)[:2000], now()))
+
+
+def record_error(title, cause, fix=""):
+    write("INSERT INTO errors(title,cause,fix,created) VALUES(?,?,?,?)",
+          (redact(title), redact(cause)[:2000], redact(fix), now()))
+
+
+def learn(body):
+    write("INSERT INTO memory(kind,body,created,updated) VALUES('lesson',?,?,?)", (body, now(), now()))
+
+
+def agent_running():
+    row = q1("SELECT running FROM agent_state WHERE id=1")
+    return bool(row and row["running"])
+
+
+# ---------- Encryption for provider API key ----------
+# Primary: cryptography Fernet (AES-128-CBC + HMAC-SHA256), key derived
+# from AGENT_SECRET. Legacy values (pre-Fernet) remain decryptable only.
+
+def _key():
+    return hashlib.sha256(SECRET.encode("utf-8")).digest()
+
+
+def _fernet():
+    from cryptography.fernet import Fernet
+    return Fernet(base64.urlsafe_b64encode(_key()))
+
+
+def encrypt_text(plain):
+    if not SECRET:
+        raise ValueError("AGENT_SECRET غير مضبوط على الخادم؛ ارفض حفظ مفتاح API دون تشفير.")
+    return "fernet:" + _fernet().encrypt(plain.encode("utf-8")).decode("ascii")
+
+
+def _encrypt_legacy(plain):
+    key = _key()
+    nonce = os.urandom(16)
+    data = plain.encode("utf-8")
+    stream = b""
+    counter = 0
+    while len(stream) < len(data):
+        stream += hmac.new(key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        counter += 1
+    cipher = bytes(a ^ b for a, b in zip(data, stream))
+    tag = hmac.new(key, nonce + cipher, hashlib.sha256).digest()
+    return base64.b64encode(nonce + tag + cipher).decode("ascii")
+
+
+def decrypt_text(encoded):
+    if not SECRET:
+        raise ValueError("AGENT_SECRET غير مضبوط على الخادم.")
+    if encoded.startswith("fernet:"):
+        return _fernet().decrypt(encoded[len("fernet:"):].encode("ascii")).decode("utf-8")
+    key = _key()
+    raw = base64.b64decode(encoded.encode("ascii"))
+    nonce, tag, cipher = raw[:16], raw[16:48], raw[48:]
+    expected = hmac.new(key, nonce + cipher, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected):
+        raise ValueError("فشل التحقق من سلامة المفتاح المشفر.")
+    stream = b""
+    counter = 0
+    while len(stream) < len(cipher):
+        stream += hmac.new(key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        counter += 1
+    return bytes(a ^ b for a, b in zip(cipher, stream)).decode("utf-8")
+
+
+def provider_row():
+    return q1("SELECT * FROM provider_config WHERE id=1")
+
+
+def provider_configured():
+    row = provider_row()
+    return bool(row and row.get("provider") and row.get("api_key_enc"))
+
+
+# ---------- AGENT TOOL ENGINE ----------
+
+class ToolError(Exception):
+    pass
+
+
+class ProviderError(ToolError):
+    """Provider failure: `user_message` is safe/simple Arabic for the owner;
+    `detail` keeps the technical cause for the (redacted) error log only."""
+
+    def __init__(self, user_message, detail=""):
+        super().__init__(user_message)
+        self.user_message = user_message
+        self.detail = detail or user_message
+
+
+def _check_public_host(hostname):
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+    except Exception as e:
+        raise ToolError("تعذر حل اسم المضيف: %s" % e)
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise ToolError("ممنوع الوصول لعناوين خاصة/محلية (حماية SSRF).")
+
+
+def _validate_public_url(url):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ToolError("رابط غير صالح؛ يلزم http/https.")
+    if parsed.username or parsed.password:
+        raise ToolError("ممنوع روابط تحتوي بيانات دخول (حماية SSRF).")
+    if parsed.port not in (None, 80, 443):
+        raise ToolError("ممنوع منافذ غير قياسية (حماية SSRF).")
+    _check_public_host(parsed.hostname)
+    return parsed
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _http_get_text(url, timeout=15):
+    _validate_public_url(url)
+    req = urllib.request.Request(url, headers={"User-Agent": "MyAutonomousAIAgent/1.0"})
+    opener = urllib.request.build_opener(_SafeRedirect())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(MAX_FETCH + 1)
+            ctype = resp.headers.get("Content-Type", "")
+    except Exception as e:
+        raise ToolError("فشل الجلب: %s" % e)
+    truncated = len(raw) > MAX_FETCH
+    text = raw[:MAX_FETCH].decode("utf-8", errors="replace")
+    return text, ctype, truncated
+
+
+def _strip_html(text):
+    text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", text)
+    text = re.sub(r"(?s)<[^>]+>", " ", text)
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+def tool_web_search(args):
+    query = str(args.get("query", "")).strip()
+    if not query:
+        raise ToolError("يلزم نص بحث.")
+    url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query)
+    text, _, _ = _http_get_text(url)
+    results = []
+    for m in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', text, re.S):
+        link = html.unescape(m.group(1))
+        title = _strip_html(m.group(2))
+        if "uddg=" in link:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
+            link = qs.get("uddg", [link])[0]
+        results.append({"title": title, "url": link})
+        if len(results) >= 5:
+            break
+    if not results:
+        raise ToolError("لم ترجع خدمة البحث العامة نتائج قابلة للقراءة الآن؛ جرّب صياغة أخرى أو اربط مزود بحث بمفتاحك.")
+    lines = ["نتائج بحث عامة من DuckDuckGo (مصدر بلا مفتاح، نتائج محدودة):"]
+    for i, r in enumerate(results, 1):
+        lines.append("%d. %s\n%s" % (i, r["title"], r["url"]))
+    return "\n".join(lines)
+
+
+def tool_fetch_url(args):
+    url = str(args.get("url", "")).strip()
+    text, ctype, truncated = _http_get_text(url)
+    if "html" in ctype:
+        text = _strip_html(text)
+    return text[:6000] + ("\n[مقتطع لحد الحجم]" if truncated or len(text) > 6000 else "")
+
+
+def tool_http_get(args):
+    return tool_fetch_url(args)
+
+
+def _sandbox_path(name):
+    name = str(name or "").strip()
+    if not name:
+        raise ToolError("يلزم اسم ملف.")
+    path = os.path.realpath(os.path.join(SANDBOX_DIR, name))
+    root = os.path.realpath(SANDBOX_DIR)
+    if path != root and not path.startswith(root + os.sep):
+        raise ToolError("ممنوع الخروج من مجلد sandbox.")
+    return path
+
+
+def tool_create_file(args):
+    path = _sandbox_path(args.get("name"))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    content = str(args.get("content", ""))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return "أُنشئ الملف داخل sandbox: %s (%d حرف)" % (os.path.relpath(path, SANDBOX_DIR), len(content))
+
+
+def tool_read_file(args):
+    path = _sandbox_path(args.get("name"))
+    if not os.path.isfile(path):
+        raise ToolError("الملف غير موجود في sandbox.")
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        return f.read(MAX_FETCH)[:6000]
+
+
+def tool_list_files(args):
+    root = os.path.realpath(SANDBOX_DIR)
+    out = []
+    for dirpath, _, files in os.walk(root):
+        for name in files:
+            out.append(os.path.relpath(os.path.join(dirpath, name), root))
+    return "\n".join(sorted(out)) if out else "مجلد sandbox فارغ."
+
+
+def tool_analyze_text(args):
+    text = str(args.get("text", ""))
+    words = re.findall(r"\S+", text)
+    sentences = [s for s in re.split(r"[.!؟?\n]+", text) if s.strip()]
+    freq = {}
+    for w in re.findall(r"[\w\u0600-\u06FF]{3,}", text.lower()):
+        freq[w] = freq.get(w, 0) + 1
+    top = sorted(freq.items(), key=lambda x: -x[1])[:8]
+    return ("تحليل نصي محلي: %d حرف، %d كلمة، %d جملة. أكثر الكلمات: %s"
+            % (len(text), len(words), len(sentences),
+               ", ".join("%s(%d)" % (w, n) for w, n in top) or "لا شيء"))
+
+
+def tool_memory_save(args):
+    kind = str(args.get("kind", "note"))[:50]
+    body = str(args.get("body", "")).strip()
+    if not body:
+        raise ToolError("يلزم نص للحفظ.")
+    mid = write("INSERT INTO memory(kind,body,created,updated) VALUES(?,?,?,?)", (kind, body, now(), now()))
+    return "حُفظ في الذاكرة برقم %d" % mid
+
+
+def tool_memory_search(args):
+    query = str(args.get("query", "")).strip()
+    if query:
+        rows = q("SELECT * FROM memory WHERE body LIKE ? ORDER BY id DESC LIMIT 10", ("%" + query + "%",))
+    else:
+        rows = q("SELECT * FROM memory ORDER BY id DESC LIMIT 10")
+    if not rows:
+        return "لا توجد ذكريات مطابقة."
+    return "\n".join("[%d] %s: %s" % (r["id"], r["kind"], r["body"]) for r in rows)
+
+
+def tool_schedule_task(args):
+    command = str(args.get("command", "")).strip()
+    minutes = int(args.get("minutes", 60))
+    if not command:
+        raise ToolError("يلزم أمر للجدولة.")
+    run_at = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S UTC")
+    sid = write("INSERT INTO schedules(command,run_at,status,created) VALUES(?,?,?,?)",
+                (command, run_at, "scheduled", now()))
+    return "جُدولت المهمة رقم %d لتعمل في %s" % (sid, run_at)
+
+
+def tool_notify(args):
+    title = str(args.get("title", "تنبيه الوكيل"))
+    body = str(args.get("body", ""))
+    nid = write("INSERT INTO notifications(title,body,isread,created) VALUES(?,?,0,?)", (title, body, now()))
+    return "سُجل إشعار رقم %d داخل النظام. إشعارات الدفع للهاتف تحتاج ربط FCM على الخادم." % nid
+
+
+def tool_browser_open(args):
+    """Real headless browser (Playwright/Chromium), read-only navigation.
+    No login, form submission, purchase or publishing through this tool."""
+    url = str(args.get("url", "")).strip()
+    _validate_public_url(url)
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        raise ToolError("المتصفح الآلي غير مثبت على الخادم: ثبّت playwright ومتصفح Chromium من requirements/Dockerfile.")
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        try:
+            page = browser.new_page()
+            page.goto(url, timeout=30000, wait_until="domcontentloaded")
+            _validate_public_url(page.url)
+            title = page.title()
+            text = page.inner_text("body")[:6000]
+            return "عنوان الصفحة: %s\nالرابط النهائي: %s\n\n%s" % (title, page.url, text)
+        finally:
+            browser.close()
+
+
+def browser_available():
+    try:
+        import playwright  # noqa
+        return True
+    except ImportError:
+        return False
+
+
+TOOLS = {
+    "web_search": tool_web_search,
+    "fetch_url": tool_fetch_url,
+    "http_get": tool_http_get,
+    "create_file": tool_create_file,
+    "read_file": tool_read_file,
+    "list_files": tool_list_files,
+    "analyze_text": tool_analyze_text,
+    "memory_save": tool_memory_save,
+    "memory_search": tool_memory_search,
+    "schedule_task": tool_schedule_task,
+    "notify": tool_notify,
+    "browser_open": tool_browser_open,
+}
+
+TOOL_STATUS = [
+    {"tool": "web_search", "status": "available_limited", "detail": "بحث عام بلا مفتاح عبر DuckDuckGo؛ نتائج محدودة وقد تتغير الخدمة."},
+    {"tool": "fetch_url", "status": "available", "detail": "جلب نص صفحة عامة بحد حجم ومهلة وحماية SSRF."},
+    {"tool": "http_get", "status": "available", "detail": "GET لخدمات API عامة بنفس حماية fetch_url."},
+    {"tool": "create_file", "status": "available_sandbox", "detail": "إنشاء ملفات داخل sandbox الخادم فقط."},
+    {"tool": "read_file", "status": "available_sandbox", "detail": "قراءة ملفات sandbox فقط."},
+    {"tool": "list_files", "status": "available_sandbox", "detail": "عرض ملفات sandbox."},
+    {"tool": "analyze_text", "status": "available", "detail": "تحليل نصي محلي."},
+    {"tool": "memory_save", "status": "available", "detail": "حفظ في ذاكرة الوكيل."},
+    {"tool": "memory_search", "status": "available", "detail": "بحث في ذاكرة الوكيل."},
+    {"tool": "schedule_task", "status": "available", "detail": "جدولة على الخادم؛ تستمر ما دام الخادم شغالًا."},
+    {"tool": "notify", "status": "available_local_record", "detail": "تسجيل إشعار؛ دفع الهاتف يحتاج FCM."},
+    {"tool": "browser_open", "status": "available_if_installed", "detail": "متصفح Chromium حقيقي للقراءة والتنقل فقط عبر Playwright؛ يحتاج تثبيته على الخادم، ولا يسجل دخولًا ولا يرسل نماذج."},
+    {"tool": "facebook_account", "status": "not_connected", "detail": "يحتاج ربط Meta رسمي وصلاحيات حسابك؛ لا يُدّعى التحكم."},
+    {"tool": "google_account", "status": "not_connected", "detail": "يحتاج OAuth رسمي وصلاحيات حسابك؛ لا يُدّعى التحكم."},
+]
+
+
+def run_tool(name, args):
+    if name not in TOOLS:
+        return {"tool": name, "status": "rejected", "detail": "أداة غير معروفة أو غير مسموحة: %s" % name}
+    try:
+        detail = TOOLS[name](args or {})
+        return {"tool": name, "status": "done", "detail": str(detail)[:6000]}
+    except Exception as e:
+        record_error("فشل أداة " + name, str(e), "راجع المدخلات أو الاتصال ثم أعد المحاولة بأمان.")
+        return {"tool": name, "status": "error", "detail": str(e)[:2000]}
+
+
+# ---------- AI PROVIDER MANAGER ----------
+
+DEFAULT_BASE = {
+    "openai_compatible": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
+}
+
+
+RETRYABLE_PROVIDER_CODES = (429, 500, 502, 503)
+PROVIDER_BUSY_MESSAGE = "المزود مشغول دلوقتي، جرّب تاني بعد شوية."
+
+
+def _post_json(url, payload, headers, timeout=60):
+    """POST to the AI provider. Transient provider errors (429/500/502/503)
+    and connection hiccups are retried twice with a short delay; the owner
+    only ever sees a simple Arabic message, never raw provider JSON."""
+    body_bytes = json.dumps(payload).encode("utf-8")
+    last_detail = ""
+    for attempt in range(3):  # initial try + 2 automatic retries
+        req = urllib.request.Request(
+            url, data=body_bytes, method="POST",
+            headers=dict({"Content-Type": "application/json"}, **headers))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read(MAX_FETCH).decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as e:
+            body = e.read(2000).decode("utf-8", errors="replace")
+            last_detail = "HTTP %d: %s" % (e.code, body[:500])
+            if e.code in RETRYABLE_PROVIDER_CODES and attempt < 2:
+                delay = 1.5 * (attempt + 1)
+                retry_after = (e.headers or {}).get("Retry-After", "")
+                if str(retry_after).strip().isdigit():
+                    delay = min(max(int(retry_after), 1), 5)
+                time.sleep(delay)
+                continue
+            if e.code in RETRYABLE_PROVIDER_CODES:
+                raise ProviderError(PROVIDER_BUSY_MESSAGE, last_detail)
+            if e.code in (401, 403):
+                raise ProviderError(
+                    "المزود رفض المفتاح. راجع مفتاح المزود من الإعدادات.", last_detail)
+            if e.code == 404:
+                raise ProviderError(
+                    "النموذج المضبوط مش متاح عند المزود. راجع اسم النموذج من الإعدادات.",
+                    last_detail)
+            raise ProviderError(
+                "المزود رد بخطأ ومقدرتش أكمل دلوقتي، جرّب تاني بعد شوية.", last_detail)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            last_detail = "connection error: %s" % e
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise ProviderError(PROVIDER_BUSY_MESSAGE, last_detail)
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError(
+                "حصلت مشكلة في الاتصال بالمزود، جرّب تاني بعد شوية.",
+                "%s: %s" % (type(e).__name__, e))
+    raise ProviderError(PROVIDER_BUSY_MESSAGE, last_detail)
+
+
+def call_provider(prompt, image_base64=None, image_mime=None):
+    """Returns (text, input_tokens, output_tokens, provider_name)."""
+    row = provider_row()
+    if not row or not row.get("api_key_enc"):
+        raise ToolError("لا يوجد مزود ذكاء مضبوط.")
+    provider = row["provider"]
+    model = row["model"]
+    base = (row["base_url"] or DEFAULT_BASE.get(provider, "")).rstrip("/")
+    key = decrypt_text(row["api_key_enc"])
+
+    if provider == "openai_compatible":
+        content = [{"type": "text", "text": prompt}]
+        if image_base64:
+            content.append({"type": "image_url", "image_url": {
+                "url": "data:%s;base64,%s" % (image_mime or "image/jpeg", image_base64)}})
+        data = _post_json(base + "/chat/completions",
+                          {"model": model, "messages": [{"role": "user", "content": content}]},
+                          {"Authorization": "Bearer " + key})
+        text = data["choices"][0]["message"]["content"]
+        usage = data.get("usage") or {}
+        return text, int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0)), provider
+
+    if provider == "anthropic":
+        content = [{"type": "text", "text": prompt}]
+        if image_base64:
+            content.insert(0, {"type": "image", "source": {
+                "type": "base64", "media_type": image_mime or "image/jpeg", "data": image_base64}})
+        data = _post_json(base + "/messages",
+                          {"model": model, "max_tokens": 2000,
+                           "messages": [{"role": "user", "content": content}]},
+                          {"x-api-key": key, "anthropic-version": "2023-06-01"})
+        text = "".join(part.get("text", "") for part in data.get("content", []) if part.get("type") == "text")
+        usage = data.get("usage") or {}
+        return text, int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0)), provider
+
+    if provider == "gemini":
+        parts = [{"text": prompt}]
+        if image_base64:
+            parts.append({"inline_data": {"mime_type": image_mime or "image/jpeg", "data": image_base64}})
+        data = _post_json("%s/models/%s:generateContent" % (base, urllib.parse.quote(model)),
+                          {"contents": [{"parts": parts}]},
+                          {"x-goog-api-key": key})
+        cand = (data.get("candidates") or [{}])[0]
+        text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []))
+        usage = data.get("usageMetadata") or {}
+        return text, int(usage.get("promptTokenCount", 0)), int(usage.get("candidatesTokenCount", 0)), provider
+
+    raise ProviderError("المزود المضبوط مش مدعوم. راجع الإعدادات.", "unsupported provider: %s" % provider)
+
+
+def record_usage(provider, model, inp, out):
+    row = provider_row()
+    cost_per_1k = float(row["cost_per_1k"] or 0) if row else 0
+    cost = (inp + out) / 1000.0 * cost_per_1k
+    write("INSERT INTO usage(provider,model,input_tokens,output_tokens,estimated_cost,created) VALUES(?,?,?,?,?,?)",
+          (provider, model, inp, out, cost, now()))
+    return cost
+
+
+# ---------- AUTONOMOUS AI CORE / ORCHESTRATOR ----------
+
+SENSITIVE_WORDS = ["pay", "buy", "purchase", "send to", "publish", "post this",
+                   "delete", "share my", "احذف", "انشر", "شارك بيانات", "غيّر الإعدادات", "غير الإعدادات", "ادفع", "دفع", "اشتري", "شراء", "ابعت للعميل", "أرسل للعميل", "ارسل للعميل",
+                   "انشر", "نشر منشور", "اتفق", "عقد", "احذف", "حذف مهم", "بيانات حساسة",
+                   "كلمة السر", "غيّر الإعدادات", "غير الاعدادات", "حوّل فلوس", "حول فلوس"]
+
+
+def is_sensitive(message):
+    return any(w in message for w in SENSITIVE_WORDS)
+
+
+def local_plan(message, file_text=None):
+    """Announced rule-based planner used when no AI provider is configured."""
+    m = message.strip()
+    plan, calls = [], []
+    url_match = re.search(r"https?://[^\s]+", m)
+    if any(w in m for w in ["احفظ", "تذكّر", "تذكر", "علّم نفسك", "علم نفسك"]):
+        body = re.sub(r"^(احفظ|تذكّر|تذكر|علّم نفسك|علم نفسك)[:\s]*", "", m)
+        plan = ["حفظ المعلومة في الذاكرة طويلة الأجل", "تأكيد الحفظ"]
+        calls = [("memory_save", {"kind": "note", "body": body or m})]
+    elif any(w in m for w in ["فاكر", "تتذكر", "ذاكرتك", "ماذا تعلمت", "ايه اللي تعلمته"]):
+        plan = ["البحث في الذاكرة", "عرض ما وُجد"]
+        calls = [("memory_search", {"query": ""})]
+    elif url_match and any(w in m for w in ["اقرأ", "افتح", "هات", "لخّص", "لخص", "رابط"]):
+        plan = ["جلب نص الرابط العام", "عرض المحتوى"]
+        calls = [("fetch_url", {"url": url_match.group(0)})]
+    elif any(w in m for w in ["ابحث", "بحث", "دور على", "دوّر"]):
+        query = re.sub(r"^(ابحث|بحث|دور على|دوّر على)[:\s]*", "", m)
+        plan = ["بحث عام على الإنترنت", "عرض المصادر"]
+        calls = [("web_search", {"query": query or m})]
+    elif any(w in m for w in ["اعمل ملف", "أنشئ ملف", "انشئ ملف", "اكتب ملف"]):
+        plan = ["إنشاء ملف داخل sandbox", "تأكيد الإنشاء"]
+        calls = [("create_file", {"name": "agent-note-%d.txt" % int(time.time()), "content": m})]
+    elif any(w in m for w in ["ملفاتك", "قائمة الملفات", "اعرض الملفات"]):
+        plan = ["عرض ملفات sandbox"]
+        calls = [("list_files", {})]
+    elif any(w in m for w in ["جدول", "ذكّرني بعد", "ذكرني بعد", "بعد ساعة"]):
+        plan = ["جدولة المهمة على الخادم"]
+        calls = [("schedule_task", {"command": m, "minutes": 60})]
+    elif file_text:
+        plan = ["حفظ نص الملف المرفق", "تحليل النص"]
+        calls = [("create_file", {"name": "attachment-%d.txt" % int(time.time()), "content": file_text}),
+                 ("analyze_text", {"text": file_text})]
+    else:
+        plan = ["فهم الأمر", "تسجيله كمهمة", "تنفيذ ما هو آمن ومتاح", "تقرير"]
+        calls = [("notify", {"title": "مهمة جديدة", "body": m[:300]})]
+    return plan, calls
+
+
+def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
+    recent = q("SELECT role,body FROM messages ORDER BY id DESC LIMIT 8")[::-1]
+    memories = q("SELECT kind,body FROM memory ORDER BY id DESC LIMIT 10")
+    prompt = (
+        "أنت عقل وكيل مستقل. رد فقط بـ JSON صالح بهذا الشكل:\n"
+        '{"reply":"رد عربي واضح","plan":["خطوة"],"tools":[{"tool":"web_search","args":{"query":"..."}}]}\n'
+        "الأدوات المسموحة فقط: " + ", ".join(sorted(TOOLS.keys())) + "\n"
+        "لا تخترع أدوات. لا تنفذ دفعًا أو إرسالًا خارجيًا أو نشرًا أو حذفًا؛ هذه تحتاج موافقة مالكك.\n"
+        "ذاكرة ذات صلة: " + json.dumps(memories, ensure_ascii=False) + "\n"
+        "محادثة أخيرة: " + json.dumps(recent, ensure_ascii=False) + "\n"
+        + ("نص ملف مرفق:\n" + file_text[:4000] + "\n" if file_text else "")
+        + "أمر المستخدم: " + message)
+    text, inp, out, provider = call_provider(prompt, image_base64, image_mime)
+    row = provider_row()
+    cost = record_usage(provider, row["model"], inp, out)
+    match = re.search(r"\{.*\}", text, re.S)
+    if not match:
+        raise ProviderError("المزود رد بشكل مش مفهوم، جرّب تاني بعد شوية.", "provider reply was not valid JSON")
+    data = json.loads(match.group(0))
+    plan = [str(p) for p in data.get("plan", [])][:10]
+    calls = []
+    for item in data.get("tools", [])[:6]:
+        name = str(item.get("tool", ""))
+        args = item.get("args") or {}
+        if name in TOOLS and isinstance(args, dict):
+            calls.append((name, args))
+        else:
+            calls.append((name or "unknown", {}))  # rejected visibly by run_tool
+    return str(data.get("reply", "")), plan, calls, provider, inp, out, cost
+
+
+def orchestrate(message, image_base64=None, image_mime=None, file_name=None, file_text=None):
+    if not agent_running():
+        return {"reply": "الوكيل واقف حاليًا بأمرك. شغّله أولًا ثم أعد الأمر.",
+                "plan": [], "steps": [{"tool": "agent_state", "status": "stopped",
+                                        "detail": "رفض التنفيذ أثناء الإيقاف."}],
+                "task_id": None, "approval_id": None, "provider_used": "none",
+                "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}}
+
+    write("INSERT INTO messages(role,body,created) VALUES('user',?,?)", (message, now()))
+    task_id = write("INSERT INTO tasks(title,command,status,plan,result,created,updated) VALUES(?,?,?,NULL,NULL,?,?)",
+                    (message[:120], message, "running", now(), now()))
+
+    # Attached image: keep a copy in sandbox (never in DB / logs).
+    steps = []
+    if image_base64:
+        try:
+            raw = base64.b64decode(image_base64, validate=True)
+            if len(raw) > 5 * 1024 * 1024:
+                raise ToolError("الصورة أكبر من 5MB.")
+            ext = "png" if (image_mime or "").endswith("png") else "jpg"
+            name = "image-%d.%s" % (int(time.time()), ext)
+            with open(_sandbox_path(name), "wb") as f:
+                f.write(raw)
+            steps.append({"tool": "create_file", "status": "done",
+                          "detail": "حُفظت الصورة المرفقة في sandbox: " + name})
+        except Exception as e:
+            steps.append({"tool": "create_file", "status": "error", "detail": str(e)})
+
+    # Approval gate first: sensitive actions are never executed directly.
+    if is_sensitive(message):
+        approval_id = write(
+            "INSERT INTO approvals(action,reason,body,status,created) VALUES(?,?,?,?,?)",
+            (message[:200], "إجراء حساس يحتاج موافقة صريحة", message, "pending", now()))
+        write("UPDATE tasks SET status='waiting_approval',updated=? WHERE id=?", (now(), task_id))
+        audit("approval_requested", message[:300])
+        reply = ("ده إجراء حساس، فما نفذتوش. أنشأت طلب موافقة رقم %d. "
+                 "وافق أو ارفض من مركز الموافقات؛ عدم الرد لا يعني موافقة." % approval_id)
+        write("INSERT INTO messages(role,body,created) VALUES('agent',?,?)", (reply, now()))
+        return {"reply": reply, "plan": ["إيقاف التنفيذ", "طلب موافقة صريحة", "التنفيذ بعد الموافقة فقط"],
+                "steps": steps + [{"tool": "approval_gate", "status": "waiting",
+                                   "detail": "طلب موافقة رقم %d" % approval_id}],
+                "task_id": task_id, "approval_id": approval_id, "provider_used": "local_rules",
+                "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}}
+
+    provider_used = "local_rules"
+    usage = {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}
+    reply_prefix = ""
+    if provider_configured():
+        try:
+            reply_prefix, plan, calls, provider_used, inp, out, cost = provider_plan(
+                message, image_base64, image_mime, file_text)
+            usage = {"input_tokens": inp, "output_tokens": out, "estimated_cost": cost}
+        except Exception as e:
+            # Technical detail goes to the redacted error log only; the owner
+            # sees a simple Arabic message, never raw provider JSON.
+            detail = getattr(e, "detail", "") or str(e)
+            record_error("فشل مزود الذكاء", detail, "راجع المفتاح والنموذج والرصيد؛ استُخدم مخطط القواعد المحلي كبديل معلن.")
+            plan, calls = local_plan(message, file_text)
+            provider_used = "local_rules_after_provider_error"
+            user_message = getattr(e, "user_message", "") or PROVIDER_BUSY_MESSAGE
+            reply_prefix = user_message + " كمّلت بمخطط القواعد المحلي بدلًا منه بصراحة."
+    else:
+        plan, calls = local_plan(message, file_text)
+        reply_prefix = "لا يوجد مزود ذكاء مربوط بعد، فأنا شغال بمخطط قواعد محلي معلن وبأدوات آمنة. اربط مزودك من الإعدادات عشان أفهم وأخطط بذكاء خارجي تختاره أنت."
+
+    for name, args in calls:
+        steps.append(run_tool(name, args))
+
+    done = [s for s in steps if s["status"] == "done"]
+    failed = [s for s in steps if s["status"] != "done"]
+    status = "completed" if not failed else "completed_with_errors"
+    details = "\n\n".join("[%s] %s" % (s["tool"], s["detail"]) for s in steps)
+    reply = reply_prefix + ("\n\n" + details if details else "")
+    write("UPDATE tasks SET status=?,plan=?,result=?,updated=? WHERE id=?",
+          (status, json.dumps(plan, ensure_ascii=False), reply[:6000], now(), task_id))
+    write("INSERT INTO messages(role,body,created) VALUES('agent',?,?)", (reply[:6000], now()))
+    # SELF-IMPROVEMENT: record outcome lesson; never change safety rules/code.
+    if failed:
+        learn("مهمة %d: فشلت خطوات %s. السبب المسجل في سجل الأخطاء. التحسين: التحقق من المدخلات/الاتصال قبل إعادة المحاولة."
+              % (task_id, ", ".join(s["tool"] for s in failed)))
+    else:
+        learn("مهمة %d نجحت بأدوات: %s. طريقة ناجحة يمكن تكرارها لمهام مشابهة."
+              % (task_id, ", ".join(s["tool"] for s in done) or "بدون أدوات"))
+    audit("task_completed", "task=%d status=%s provider=%s" % (task_id, status, provider_used))
+    return {"reply": reply, "plan": plan, "steps": steps, "task_id": task_id,
+            "approval_id": None, "provider_used": provider_used, "usage": usage}
+
+
+# ---------- Scheduler ----------
+
+def scheduler_loop():
+    while True:
+        try:
+            if agent_running():
+                due = q("SELECT * FROM schedules WHERE status='scheduled' AND run_at<=? ORDER BY id LIMIT 5", (now(),))
+                for item in due:
+                    write("UPDATE schedules SET status='running' WHERE id=?", (item["id"],))
+                    result = orchestrate(item["command"])
+                    write("UPDATE schedules SET status='done' WHERE id=?", (item["id"],))
+                    audit("schedule_executed", "schedule=%d task=%s" % (item["id"], result.get("task_id")))
+        except Exception as e:
+            record_error("فشل المجدول", str(e), "راجع سجل الأخطاء وحالة الخادم.")
+        time.sleep(20)
+
+
+# ---------- HTTP API ----------
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass  # never log headers/tokens/keys
+
+    def send_json(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        if self.headers.get("X-Forwarded-Proto") == "https":
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY:
+            raise ValueError("جسم الطلب كبير جدًا.")
+        raw = self.rfile.read(length) if length else b"{}"
+        return json.loads(raw.decode("utf-8") or "{}")
+
+    def authorized(self):
+        if not API_TOKEN:
+            self.send_json(503, {"error": "AGENT_API_TOKEN غير مضبوط على الخادم."})
+            return False
+        header = self.headers.get("Authorization", "")
+        if not hmac.compare_digest(header, "Bearer " + API_TOKEN):
+            self.send_json(401, {"error": "توكن غير صحيح."})
+            return False
+        return True
+
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+        try:
+            if path == "/health":
+                return self.send_json(200, {"ok": True, "agent": "MY AUTONOMOUS AI AGENT",
+                                            "provider_configured": provider_configured(),
+                                            "agent_running": agent_running()})
+            if not path.startswith("/api/") or not self.authorized():
+                if not path.startswith("/api/"):
+                    return self.send_json(404, {"error": "غير موجود."})
+                return
+            if path == "/api/status":
+                row = provider_row()
+                return self.send_json(200, {
+                    "agent": "MY AUTONOMOUS AI AGENT", "agent_running": agent_running(),
+                    "provider": row["provider"] if row else None,
+                    "model": row["model"] if row else None,
+                    "provider_configured": provider_configured(),
+                    "tools": TOOL_STATUS,
+                    "tasks": q1("SELECT COUNT(*) n FROM tasks")["n"],
+                    "memory": q1("SELECT COUNT(*) n FROM memory")["n"],
+                    "pending_approvals": q1("SELECT COUNT(*) n FROM approvals WHERE status='pending'")["n"]})
+            if path == "/api/tools":
+                return self.send_json(200, {"tools": TOOL_STATUS})
+            if path == "/api/tasks":
+                return self.send_json(200, {"tasks": q("SELECT * FROM tasks ORDER BY id DESC LIMIT 100")})
+            if path == "/api/memory":
+                return self.send_json(200, {"items": q("SELECT * FROM memory ORDER BY id DESC LIMIT 500")})
+            if path == "/api/memory/export":
+                items = q("SELECT kind,body,created FROM memory ORDER BY id")
+                return self.send_json(200, {"items": items, "exported_at": now()})
+            if path == "/api/logs":
+                return self.send_json(200, {
+                    "audit": q("SELECT * FROM audit_log ORDER BY id DESC LIMIT 200"),
+                    "errors": q("SELECT * FROM errors ORDER BY id DESC LIMIT 200")})
+            if path == "/api/learning":
+                lessons = q("SELECT * FROM memory WHERE kind='lesson' ORDER BY id DESC LIMIT 100")
+                errs = q("SELECT * FROM errors ORDER BY id DESC LIMIT 50")
+                return self.send_json(200, {"lessons": lessons, "recent_errors": errs,
+                                            "note": "التحسين يغيّر الخطط واختيار الأدوات فقط؛ لا يغيّر قواعد الأمان أو الكود."})
+            if path == "/api/provider/config":
+                row = provider_row()
+                if not row:
+                    return self.send_json(200, {"provider": None, "model": None, "base_url": None,
+                                                "configured": False, "cost_per_1k": 0})
+                return self.send_json(200, {"provider": row["provider"], "model": row["model"],
+                                            "base_url": row["base_url"], "configured": provider_configured(),
+                                            "cost_per_1k": row["cost_per_1k"]})
+            if path == "/api/usage":
+                row = q1("SELECT COALESCE(SUM(input_tokens),0) i, COALESCE(SUM(output_tokens),0) o,"
+                         " COALESCE(SUM(estimated_cost),0) c, COUNT(*) n FROM usage")
+                return self.send_json(200, {"input_tokens": row["i"], "output_tokens": row["o"],
+                                            "estimated_cost": row["c"], "requests": row["n"]})
+            if path == "/api/approvals":
+                return self.send_json(200, {"approvals": q("SELECT * FROM approvals ORDER BY id DESC LIMIT 100")})
+            return self.send_json(404, {"error": "غير موجود."})
+        except Exception as e:
+            record_error("خطأ API GET", str(e))
+            return self.send_json(500, {"error": str(e)})
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+        try:
+            if not path.startswith("/api/"):
+                return self.send_json(404, {"error": "غير موجود."})
+            if not self.authorized():
+                return
+            body = self.read_json()
+
+            if path == "/api/chat":
+                message = str(body.get("message", "")).strip()
+                if not message and not body.get("image_base64") and not body.get("file_text"):
+                    return self.send_json(400, {"error": "يلزم message أو صورة أو ملف."})
+                result = orchestrate(message or "حلل المرفق",
+                                     body.get("image_base64"), body.get("image_mime"),
+                                     body.get("file_name"), body.get("file_text"))
+                return self.send_json(200, result)
+
+            m = re.match(r"^/api/tasks/(\d+)/(stop|resume)$", path)
+            if m:
+                task_id, action = int(m.group(1)), m.group(2)
+                task = q1("SELECT * FROM tasks WHERE id=?", (task_id,))
+                if not task:
+                    return self.send_json(404, {"error": "المهمة غير موجودة."})
+                if action == "stop":
+                    write("UPDATE tasks SET status='stopped',updated=? WHERE id=?", (now(), task_id))
+                    audit("task_stopped", str(task_id))
+                    return self.send_json(200, {"ok": True, "task_id": task_id, "status": "stopped"})
+                if not agent_running():
+                    return self.send_json(423, {"error": "الوكيل واقف؛ شغّله أولًا."})
+                result = orchestrate(task["command"])
+                return self.send_json(200, {"ok": True, "task_id": task_id, "resumed_as": result})
+
+            if path == "/api/memory":
+                kind = str(body.get("kind", "note"))[:50]
+                text = str(body.get("body", "")).strip()
+                if not text:
+                    return self.send_json(400, {"error": "يلزم body."})
+                mid = write("INSERT INTO memory(kind,body,created,updated) VALUES(?,?,?,?)",
+                            (kind, text, now(), now()))
+                audit("memory_added", str(mid))
+                return self.send_json(201, {"ok": True, "id": mid})
+
+            if path == "/api/memory/import":
+                items = body.get("items") or []
+                added = 0
+                for item in items[:1000]:
+                    text = str(item.get("body", "")).strip()
+                    if text:
+                        write("INSERT INTO memory(kind,body,created,updated) VALUES(?,?,?,?)",
+                              (str(item.get("kind", "note"))[:50], text, now(), now()))
+                        added += 1
+                audit("memory_imported", str(added))
+                return self.send_json(200, {"ok": True, "imported": added})
+
+            if path == "/api/provider/config":
+                provider = str(body.get("provider", "")).strip()
+                model = str(body.get("model", "")).strip()
+                api_key = str(body.get("api_key", "")).strip()
+                base_url = str(body.get("base_url", "")).strip() or DEFAULT_BASE.get(provider, "")
+                cost = float(body.get("cost_per_1k") or 0)
+                if provider not in DEFAULT_BASE:
+                    return self.send_json(400, {"error": "مزود غير مدعوم. المدعوم: openai_compatible, anthropic, gemini"})
+                if not model or not api_key:
+                    return self.send_json(400, {"error": "يلزم model وapi_key."})
+                if not SECRET:
+                    return self.send_json(503, {"error": "AGENT_SECRET غير مضبوط على الخادم؛ ارفض حفظ المفتاح دون تشفير."})
+                write("INSERT INTO provider_config(id,provider,model,base_url,api_key_enc,cost_per_1k,updated)"
+                      " VALUES(1,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider,"
+                      " model=excluded.model, base_url=excluded.base_url, api_key_enc=excluded.api_key_enc,"
+                      " cost_per_1k=excluded.cost_per_1k, updated=excluded.updated",
+                      (provider, model, base_url, encrypt_text(api_key), cost, now()))
+                audit("provider_configured", provider + "/" + model)
+                return self.send_json(200, {"ok": True, "provider": provider, "model": model,
+                                            "base_url": base_url, "configured": True, "cost_per_1k": cost})
+
+            m = re.match(r"^/api/approvals/(\d+)/decision$", path)
+            if m:
+                approval_id = int(m.group(1))
+                decision = str(body.get("decision", "")).strip()
+                if decision not in ("approve", "reject", "edit", "clarify"):
+                    return self.send_json(400, {"error": "decision يجب أن يكون approve|reject|edit|clarify"})
+                appr = q1("SELECT * FROM approvals WHERE id=?", (approval_id,))
+                if not appr:
+                    return self.send_json(404, {"error": "طلب الموافقة غير موجود."})
+                if appr["status"] != "pending":
+                    return self.send_json(409, {"error": "اتخذ قرار في هذا الطلب من قبل.", "status": appr["status"]})
+                status = {"approve": "approved", "reject": "rejected",
+                          "edit": "edit_requested", "clarify": "clarify_requested"}[decision]
+                write("UPDATE approvals SET status=?,decided=? WHERE id=?", (status, now(), approval_id))
+                audit("approval_decision", "%d -> %s" % (approval_id, decision))
+                if decision == "reject":
+                    learn("رفض المالك إجراءً: %s. لا تعرض نفس الإجراء بنفس الصيغة؛ اسأل عن بديل آمن." % appr["action"])
+                return self.send_json(200, {"ok": True, "approval_id": approval_id, "status": status,
+                                            "note": "الموافقة تسجل القرار؛ التنفيذ الحساس نفسه يحتاج أداة/ربطًا متاحًا ويُطلب صراحة."})
+
+            if path in ("/api/agent/stop", "/api/agent/start"):
+                running = 1 if path.endswith("start") else 0
+                write("UPDATE agent_state SET running=? WHERE id=1", (running,))
+                audit("agent_started" if running else "agent_stopped", "")
+                return self.send_json(200, {"ok": True, "agent_running": bool(running)})
+
+            return self.send_json(404, {"error": "غير موجود."})
+        except Exception as e:
+            record_error("خطأ API POST", str(e))
+            return self.send_json(500, {"error": str(e)})
+
+    def do_PUT(self):
+        path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+        try:
+            if not self.authorized():
+                return
+            m = re.match(r"^/api/memory/(\d+)$", path)
+            if not m:
+                return self.send_json(404, {"error": "غير موجود."})
+            body = self.read_json()
+            text = str(body.get("body", "")).strip()
+            if not text:
+                return self.send_json(400, {"error": "يلزم body."})
+            write("UPDATE memory SET kind=?,body=?,updated=? WHERE id=?",
+                  (str(body.get("kind", "note"))[:50], text, now(), int(m.group(1))))
+            audit("memory_updated", m.group(1))
+            return self.send_json(200, {"ok": True, "id": int(m.group(1))})
+        except Exception as e:
+            return self.send_json(500, {"error": str(e)})
+
+    def do_DELETE(self):
+        path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+        try:
+            if not self.authorized():
+                return
+            m = re.match(r"^/api/memory/(\d+)$", path)
+            if m:
+                write("DELETE FROM memory WHERE id=?", (int(m.group(1)),))
+                audit("memory_deleted", m.group(1))
+                return self.send_json(200, {"ok": True, "deleted": int(m.group(1))})
+            if path == "/api/provider/config":
+                write("DELETE FROM provider_config WHERE id=1")
+                audit("provider_disconnected", "")
+                return self.send_json(200, {"ok": True, "configured": False})
+            # audit_log / errors / approvals are intentionally not deletable.
+            return self.send_json(403, {"error": "هذا السجل لا يُحذف عبر API."})
+        except Exception as e:
+            return self.send_json(500, {"error": str(e)})
+
+
+def main():
+    init_db()
+    threading.Thread(target=scheduler_loop, daemon=True).start()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    print("MY AUTONOMOUS AI AGENT backend on %s:%d (db=%s)" % (HOST, PORT, DB_PATH), flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
