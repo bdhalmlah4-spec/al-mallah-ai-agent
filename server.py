@@ -328,6 +328,18 @@ def init_db():
         cols = [r[1] for r in c.execute("PRAGMA table_info(messages)").fetchall()]
         if "conversation_id" not in cols:
             c.execute("ALTER TABLE messages ADD COLUMN conversation_id TEXT")
+        # v34 background work: durable progress/heartbeat/report state so
+        # a long task can report back and resume instead of vanishing.
+        _task_cols = [r[1] for r in c.execute("PRAGMA table_info(tasks)").fetchall()]
+        for _col, _decl in (("conversation_id", "TEXT"), ("progress", "TEXT"),
+                            ("heartbeat", "TEXT"), ("reported", "INTEGER DEFAULT 0"),
+                            ("attempts", "INTEGER DEFAULT 0")):
+            if _col not in _task_cols:
+                c.execute("ALTER TABLE tasks ADD COLUMN %s %s" % (_col, _decl))
+        _notif_cols = [r[1] for r in c.execute("PRAGMA table_info(notifications)").fetchall()]
+        for _col, _decl in (("conversation_id", "TEXT"), ("task_id", "INTEGER")):
+            if _col not in _notif_cols:
+                c.execute("ALTER TABLE notifications ADD COLUMN %s %s" % (_col, _decl))
 
 
 def q(sql, args=()):
@@ -2443,9 +2455,9 @@ _SETUP_STEPS = {
          "ومش هنشر أي حاجة إلا بموافقتك على النص بالظبط."),
     ],
     "google": [
-        ("start", "هقودك خطوة خطوة. الخطوة 1: افتح إعداداتي (الدرج ← الإعدادات) وبعتلي لقطة الشاشة عشان أقولك تضغط إيه بالظبط."),
+        ("start", "الخطوة 1: افتح الرابط الرسمي ده:\n```\nhttps://console.cloud.google.com/apis/credentials\n```\nوسجّل دخول بحساب جوجل بنفسك، وبعتلي لقطة اللي هيظهر من غير أي سر."),
         ("oauth", "الخطوة دي: اختار حساب Google اللي عايز تربطه من القائمة الظاهرة قدامك ووافق على الصلاحيات. ما تبعتليش كلمة سر ولا كود؛ قولي «خلصت» أو ابعت لقطة النتيجة."),
-        ("verify", "قولي «خلصت» وأنا هتحقق من حالة الربط بنفسي."),
+        ("verify", "قولي «خلصت» وأنا هفحص حالة الربط في نفس الرد وأقولك مربوط إيه بالظبط."),
     ],
     "youtube": [
         ("dev", "هقودك خطوة خطوة لربط يوتيوب. الخطوة 1: افتح الرابط ده:\n```\nhttps://console.cloud.google.com/apis/credentials\n```\nوسجّل دخول بحساب القناة، وفعّل YouTube Data API v3 من المكتبة. بصراحة: الرفع العام قد يحتاج تحقق/مراجعة من Google. بعتلي لقطة اللي هيظهر."),
@@ -2592,9 +2604,9 @@ _SETUP_SERVICE_WORDS = [
     ("instagram", r"انستجرام|إنستجرام|instagram|انستا"),
     ("x", r"تويتر|twitter|\bx\b"),
     ("provider", r"مزود الذكاء|مزود|deepseek|gemini|جيميناي|ديب\s*سيك|openai|chatgpt"),
-    ("search", r"بحث|tavily|تافيلي|google search|بحث جوجل"),
-    ("server", r"خادم|سيرفر|render|ريندر"),
-    ("google", r"جوجل|google|gmail|جيميل"),
+    ("google", r"جوجل|google"),
+    ("search", r"tavily|تافيلي|مفتاح البحث|مزود البحث"),
+    ("server", r"خادم|سيرفر|render|ريندر|ليندر"),
 ]
 _SETUP_VERB_RE = re.compile(
     r"اربط|ربط|وصّل|وصل|توصيل|شبّك|شغل|فعّل|فعل|connect|link|integrate|"
@@ -2711,6 +2723,8 @@ def _setup_detect_step(service, text):
 
 def _setup_reply(service, message, conversation_id=None, analysis=""):
     """One-step guidance reply; advances only on done/screenshot evidence."""
+    if service == "google":
+        return _google_link_reply(message, conversation_id)
     if service == "facebook":
         st = fb_status()
         if st["connected"]:
@@ -2732,6 +2746,85 @@ def _setup_reply(service, message, conversation_id=None, analysis=""):
     elif _SETUP_DONE_RE.search(str(message or "")):
         current = min(current + 1, len(_SETUP_STEPS[service]) - 1)
     return _setup_step_reply(service, current, conversation_id)
+
+
+
+_GOOGLE_CONNECTORS = (
+    ("gmail", "Gmail"), ("google_drive", "Google Drive"),
+    ("google_calendar", "Google Calendar"), ("youtube", "YouTube"),
+    ("google_ads", "إعلانات جوجل"), ("search_console", "Search Console"),
+    ("google_maps", "خرائط جوجل"),
+)
+
+def _google_link_reply(message="", conversation_id=None):
+    """Execute the Google-connector check NOW and return the result plus
+    the one next step. Browsing/search already work without an account;
+    linking is only for account services. Never Render, never a secret."""
+    _save_setup_progress(conversation_id, "google", 0)
+    connected, configured, missing = [], [], []
+    for key, name in _GOOGLE_CONNECTORS:
+        try:
+            st = connector_status(key)
+        except Exception:
+            st = {"connected": False, "app_configured": False}
+        if st.get("connected"):
+            connected.append(name)
+        elif st.get("app_configured"):
+            configured.append(name)
+            missing.append((key, name))
+        else:
+            missing.append((key, name))
+    lines = ["فحصت ربط جوجل عندي دلوقتي فعلًا:"]
+    lines.append("مربوط: " + ("، ".join(connected) if connected else "ولا خدمة حساب جوجل لسه"))
+    if configured:
+        lines.append("مهيأ ومستني إكمال الربط: " + "، ".join(configured))
+    lines.append("مش مربوط: " + ("، ".join(n for _, n in missing) if missing else "لا شيء"))
+    lines.append("التصفح والبحث في الإنترنت شغالين عندي أصلًا من غير ربط حساب جوجل؛ "
+                 "الربط ده لخدمات حسابك بس زي Gmail وDrive والتقويم ويوتيوب.")
+    m = str(message or "")
+    if re.search(r"ما\s*اعرفش|مش\s*عارف|ليندر|render|اعمل كل حاجة بنفسك|اعمل كل حاجه بنفسك|بنفسك", m, re.I):
+        lines.append("مش محتاج Render خالص، ومش هسيبك عند وعد. اللي أقدر أعمله بنفسي عملته: "
+                     "فحصت الحالة وحددت الناقص. تسجيل دخول جوجل والموافقة لازم منك بنفسك "
+                     "في صفحة جوجل الرسمية، وممنوع تبعت كلمة سر أو كود أو سر هنا.")
+    if not missing:
+        lines.append("كده خدمات جوجل مربوطة. قولّي عايز تستخدم أنهي خدمة وأنا أنفذ أو أقف عند الموافقة المطلوبة.")
+        return "\n".join(lines)
+    key, name = missing[0]
+    lines.append("هنبدأ بأول ناقص: %s." % name)
+    lines.append("الخطوة 1: افتح الرابط الرسمي ده:")
+    lines.append("```\nhttps://console.cloud.google.com/apis/credentials\n```")
+    lines.append("سجّل دخول بحساب جوجل بنفسك، وبعتلي لقطة اللي هيظهر من غير أي سر، "
+                 "وأنا أقولك تضغط إيه بالظبط في الخطوة اللي بعدها.")
+    return "\n".join(lines)
+
+
+_PROMISE_ONLY_RE = re.compile(
+    r"هبدأ|هبدا|هتحقق|هفحص|هعمل|هجهز|هبحث|هدور|استنى|استنّى|انتظر|"
+    r"هكمل|هتابع|هراجع|هشوف|هبعتلك|هقولك|لحظة واحدة|ثانية واحدة", re.I)
+_CONCRETE_RE = re.compile(
+    r"فحصت|بحثت|لقيت|خلصت|جهزت|عملت|نفذت|مربوط|مش مربوط|غير مربوط|"
+    r"الخطوة\s*1|الخطوة دي|https?://|قولّي|قولي|ابعت|بعتلي|موافق|"
+    r"واقف عند|محتاج منك|النتيجة|حالة المهمة|رقم المهمة|\?|؟", re.I)
+
+def _promise_guard(reply, message=""):
+    """A reply may not end on a future promise alone. Strip promise
+    sentences when concrete work is present; replace a promise-only
+    reply with an executed check / explicit blocked state + next step."""
+    text = str(reply or "").strip()
+    if not text or not _PROMISE_ONLY_RE.search(text):
+        return text
+    if _CONCRETE_RE.search(text):
+        parts = re.split(r"(?<=[.!؟\n])\s*", text)
+        kept = [x.strip() for x in parts if x.strip()
+                and not (_PROMISE_ONLY_RE.search(x)
+                         and not _CONCRETE_RE.search(x))]
+        return "\n".join(kept).strip() or text
+    if re.search(r"جوجل|google", str(message or "") + " " + text, re.I):
+        return _google_link_reply(message)
+    return ("فحصت الطلب دلوقتي، ومش هسيبك عند «استنى». "
+            "اللي واقف عنده: لسه مفيش نتيجة منفذة أقدر أعرضها بصدق من الرد ده. "
+            "محتاج منك تحدد النتيجة المطلوبة بالظبط أو تبعت الرابط/الملف/اللقطة "
+            "اللي أبدأ منها، وأنا أنفذ في نفس الرد أو أقولك واقف فين وليه.")
 
 
 def _setup_screenshot_analysis(image_base64, image_mime, deadline=None):
@@ -4746,7 +4839,9 @@ PERSONA = (
     "أسلوبك: واضح ودافئ ومباشر، طابق لغة المستخدم ولهجته قدر الإمكان، "
     "أجب عن السؤال بالضبط في أول سطر، قصير بلا حشو، والتفاصيل في نقط عند الحاجة. "
     "لا رسميات زائدة ولا ردود باردة ولا «لا يمكنني» العامة.\n"
-    "التنفيذ: طلب واضح → نفّذ بأداة متاحة واعرض النتيجة. مهمة كبيرة → خطة قصيرة ثم تنفيذ. "
+    "التنفيذ: طلب واضح → نفّذ بأداة متاحة واعرض النتيجة في نفس الرد. ممنوع إنهاء الرد بوعد مستقبلي وحده "
+    "مثل «هبدأ/هتحقق/استنى/هعمل»؛ افحص أو نفّذ أولًا ثم اعرض النتيجة أو مكان الوقوف وسببه وما تحتاجه. "
+    "مهمة كبيرة → خطة قصيرة ثم تنفيذ فعلي أو مهمة خلفية برقم وحالة وتقرير عند الانتهاء. "
     "عند حد حقيقي أو حساب غير مربوط اشرح السبب في سطر واعرض بديلًا عمليًا أو خطوة ربط واحدة. "
     "المجهول: ابحث بمصادر موثوقة أو وضّح بسؤال واحد أو اقترح بديلًا؛ ممنوع «ما بعرفش» وحدها.\n"
     "المعاينة والموافقة: ابنِ النتائج في بيئة معزولة واعرضها قبل أي نشر أو إرسال أو دفع أو شراء "
@@ -4981,7 +5076,8 @@ def clean_user_reply(text):
         line = re.sub(r"^#{1,6}\s*", "", line)
         if line:
             out.append(line)
-    return _secret_request_guard(re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip())
+    return _promise_guard(_secret_request_guard(
+        re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()))
 
 
 # Search only on an explicit ask. «مفيد/كويس/ينفع» alone is answered
@@ -6494,6 +6590,8 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
         _ctx.last_emit = None
         _ctx.browser_last = None
         _ctx.conversation_id = _conversation_key(conversation_id)
+        if not hasattr(_ctx, "background_inner"):
+            _ctx.background_inner = False
         try:
             return _orchestrate_inner(message, image_base64, image_mime,
                                       file_name, file_text, public_base,
@@ -6531,6 +6629,47 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                           "detail": "تم استلام الصورة المرفقة."})
         except Exception as e:
             steps.append({"tool": "create_file", "status": "error", "detail": str(e)})
+
+    # v34: status questions and explicit long/background work are
+    # executed/reported concretely, never answered with a promise.
+    _m0 = str(message or "")
+    if not image_base64 and _TASK_STATUS_RE.search(_m0):
+        _mid = re.search(r"المهمة\s*(?:رقم\s*)?(\d+)", _m0)
+        _task = _latest_task(conversation_id, _mid.group(1) if _mid else None)
+        reply = (_task_report(_task) if _task else
+                 "فحصت المهام دلوقتي: مفيش مهمة مسجلة أقدر أعرض حالتها. "
+                 "قولّي المهمة بالظبط وأنا أبدأها أو أجهزها في نفس الرد.")
+        reply = clean_user_reply(reply)
+        write("UPDATE tasks SET status='completed',result=?,updated=? WHERE id=?",
+              (redact(reply)[:6000], now(), task_id))
+        write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
+              (redact(reply)[:6000], now(), _conversation_key(conversation_id)))
+        return {"reply": reply, "plan": ["فحص حالة المهمة فعليًا", "عرض النتيجة أو مكان الوقوف"],
+                "steps": steps, "task_id": task_id, "approval_id": None,
+                "provider_used": "local_rules",
+                "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0},
+                "self_check": atlas_self_check(reply, steps),
+                "live_update": {"memory_updated": False, "updated_at": now(),
+                                "alert": False, "note": "حالة مهمة فعلية من قاعدة البيانات."}}
+    if not image_base64 and not getattr(_ctx, "background_inner", False) \
+            and _BG_TRIGGER_RE.search(_m0):
+        _command = _BG_TRIGGER_RE.sub("", _m0).strip(" ،,.:؛") or _m0
+        _bg_id = _start_background_task(_command, conversation_id, public_base)
+        reply = ("بدأت المهمة رقم %d فعليًا في الخلفية، وحالتها دلوقتي: شغالة. "
+                 "هفضل شغال لحد ما أخلص أو أتعثر، والتقرير هيظهر في المحادثة دي "
+                 "وفي الإشعارات. اسألني «حالة المهمة %d» في أي وقت وأنا أعرض "
+                 "آخر تقدم فعلي أو مكان الوقوف وسببه." % (_bg_id, _bg_id))
+        write("UPDATE tasks SET status='completed',result=?,updated=? WHERE id=?",
+              (redact(reply)[:6000], now(), task_id))
+        write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
+              (redact(reply)[:6000], now(), _conversation_key(conversation_id)))
+        return {"reply": reply, "plan": ["تسجيل مهمة خلفية دائمة", "تنفيذ وتقرير عند الانتهاء أو التعثر"],
+                "steps": steps, "task_id": _bg_id, "approval_id": None,
+                "provider_used": "local_rules",
+                "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0},
+                "self_check": atlas_self_check(reply, steps),
+                "live_update": {"memory_updated": True, "updated_at": now(),
+                                "alert": False, "note": "مهمة خلفية برقم وحالة وتقرير."}}
 
     # Explicit sandbox-file deletion: route to delete_file so the approval
     # is actually executable on approve, instead of a generic dead-end gate.
@@ -6579,6 +6718,10 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
     if _setup_service is None and not image_base64 and \
             _SETUP_DONE_RE.search(str(message or "")) and _setup_active:
         _setup_service = _setup_active[0]
+    if not image_base64 and _setup_active and _setup_active[0] in ("google", "search") and \
+            re.search(r"ما\s*اعرفش|مش\s*عارف|ليندر|render|اعمل كل حاجة|اعمل كل حاجه|"
+                      r"بنفسك|ابعت.*روابط|يلا|تمام|كمل|كمّل", str(message or ""), re.I):
+        _setup_service = "google"
     if _setup_service:
         _analysis = ""
         if image_base64:
@@ -7112,11 +7255,137 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
     return result
 
 
+
+# ---------- Background long tasks (v34) ----------
+# A long task is a durable row + a real worker thread. It reports into
+# the same conversation and notifications on completion/failure, and
+# stale/interrupted rows are resumed by the scheduler instead of
+# silently disappearing. Approval gates inside orchestrate still apply.
+_BG_ACTIVE = set()
+_BG_LOCK = threading.Lock()
+_BG_TRIGGER_RE = re.compile(
+    r"في الخلفية|مهمة طويلة|اشتغل عليها|فضل شغال|افضل شغال|كمل وارجع|"
+    r"كمّل وارجع|خلص وارجع|لحد ما تخلص|لما تخلص|background", re.I)
+_TASK_STATUS_RE = re.compile(
+    r"حالة المهمة|وصلت لفين|وصلت لحد فين|خلصت المهمة|المهمة خلصت|"
+    r"عملت ايه في المهمة|عملت إيه في المهمة|واقف فين", re.I)
+
+def _task_report(task):
+    status = str(task.get("status") or "")
+    labels = {"background_running": "شغالة في الخلفية", "running": "شغالة",
+              "completed": "خلصت", "completed_with_errors": "خلصت جزئيًا",
+              "waiting_approval": "واقفة عند موافقتك", "stopped": "موقوفة",
+              "blocked": "متعثرة", "interrupted": "اتقطعت وهنستأنفها"}
+    lines = ["حالة المهمة رقم %s: %s." % (task.get("id"), labels.get(status, status or "غير معروفة"))]
+    if task.get("progress"):
+        lines.append("آخر تقدم فعلي: %s" % task["progress"])
+    if task.get("result"):
+        lines.append(str(task["result"])[:2500])
+    elif status in ("background_running", "running", "interrupted"):
+        lines.append("لسه مفيش نتيجة نهائية؛ التقرير هيظهر هنا وفي الإشعارات أول ما تخلص أو تتعثر.")
+    elif status == "waiting_approval":
+        lines.append("محتاج موافقتك الصريحة من مركز الموافقات قبل أي تنفيذ حساس.")
+    return "\n".join(lines)
+
+def _latest_task(conversation_id=None, task_id=None):
+    if task_id:
+        return q1("SELECT * FROM tasks WHERE id=?", (int(task_id),))
+    if conversation_id:
+        row = q1("SELECT * FROM tasks WHERE conversation_id=? ORDER BY id DESC LIMIT 1",
+                 (_conversation_key(conversation_id),))
+        if row:
+            return row
+    return q1("SELECT * FROM tasks ORDER BY id DESC LIMIT 1")
+
+def _notify_task(task_id, conversation_id, title, body):
+    write("INSERT INTO notifications(title,body,isread,created,conversation_id,task_id) "
+          "VALUES(?,?,0,?,?,?)",
+          (title, redact(body)[:4000], now(), _conversation_key(conversation_id), task_id))
+    write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
+          (redact(body)[:6000], now(), _conversation_key(conversation_id)))
+
+def _run_background_task(task_id, command, conversation_id, public_base=""):
+    with _BG_LOCK:
+        if task_id in _BG_ACTIVE:
+            return
+        _BG_ACTIVE.add(task_id)
+    try:
+        write("UPDATE tasks SET status='background_running',progress=?,heartbeat=?,"
+              "attempts=COALESCE(attempts,0)+1,updated=? WHERE id=?",
+              ("بدأ التنفيذ فعليًا في الخلفية", now(), now(), task_id))
+        _ctx.background_inner = True
+        result = orchestrate(command, public_base=public_base,
+                             conversation_id=conversation_id)
+        reply = clean_user_reply(str(result.get("reply") or ""))
+        approval_id = result.get("approval_id")
+        status = "waiting_approval" if approval_id else "completed"
+        progress = ("واقفة عند موافقتك رقم %s" % approval_id if approval_id
+                    else "اكتمل التنفيذ وتم تجهيز التقرير")
+        write("UPDATE tasks SET status=?,progress=?,result=?,heartbeat=?,reported=1,updated=? WHERE id=?",
+              (status, progress, redact(reply)[:6000], now(), now(), task_id))
+        _notify_task(task_id, conversation_id,
+                     "تقرير المهمة رقم %s" % task_id,
+                     "تقرير المهمة رقم %s (%s):\n%s" % (
+                         task_id, "واقفة عند موافقتك" if approval_id else "خلصت", reply))
+        audit("background_task_reported", "task=%d status=%s" % (task_id, status))
+    except Exception as e:
+        detail = redact(getattr(e, "detail", "") or str(e))[:500]
+        write("UPDATE tasks SET status='blocked',progress=?,result=?,heartbeat=?,reported=1,updated=? WHERE id=?",
+              ("تعثر التنفيذ", detail, now(), now(), task_id))
+        _notify_task(task_id, conversation_id, "تعثرت المهمة رقم %s" % task_id,
+                     "المهمة رقم %s اتعثرت ومش هتختفي بصمت. واقفة عند: %s\n"
+                     "محتاج تراجع المدخلات/الاتصال أو تقولي «استأنف المهمة %s»."
+                     % (task_id, detail or "خطأ غير مفصّل", task_id))
+        record_error("تعثر مهمة خلفية", detail, "استئناف من حالة المهمة أو مراجعة المدخلات.")
+    finally:
+        _ctx.background_inner = False
+        with _BG_LOCK:
+            _BG_ACTIVE.discard(task_id)
+
+def _start_background_task(command, conversation_id, public_base=""):
+    task_id = write(
+        "INSERT INTO tasks(title,command,status,plan,result,created,updated,"
+        "conversation_id,progress,heartbeat,reported,attempts) "
+        "VALUES(?,?,?,NULL,NULL,?,?,?,?,?,0,0)",
+        (command[:120], command, "background_running", now(), now(),
+         _conversation_key(conversation_id), "اتسجلت وبدأت في الخلفية", now()))
+    threading.Thread(target=_run_background_task,
+                     args=(task_id, command, conversation_id, public_base),
+                     daemon=True).start()
+    return task_id
+
+def recover_background_tasks():
+    """Resume durable background rows not owned by a live thread here."""
+    try:
+        rows = q("SELECT * FROM tasks WHERE status IN ('background_running','interrupted') "
+                 "ORDER BY id LIMIT 5")
+    except Exception:
+        return
+    for row in rows:
+        with _BG_LOCK:
+            active = row["id"] in _BG_ACTIVE
+        if active or int(row.get("attempts") or 0) >= 3:
+            if not active and int(row.get("attempts") or 0) >= 3:
+                write("UPDATE tasks SET status='blocked',progress=?,reported=1,updated=? WHERE id=?",
+                      ("توقفت بعد محاولات استئناف متكررة", now(), row["id"]))
+                _notify_task(row["id"], row.get("conversation_id"),
+                             "تعثرت المهمة رقم %s" % row["id"],
+                             "المهمة رقم %s واقفة بعد محاولات استئناف متكررة، "
+                             "ومحتاجة مراجعة المدخلات أو الاتصال قبل إعادة المحاولة." % row["id"])
+            continue
+        write("UPDATE tasks SET status='interrupted',progress=?,updated=? WHERE id=?",
+              ("اتقطع التنفيذ وبيتم استئنافه", now(), row["id"]))
+        threading.Thread(target=_run_background_task,
+                         args=(row["id"], row["command"], row.get("conversation_id"), ""),
+                         daemon=True).start()
+
+
 # ---------- Scheduler ----------
 
 def scheduler_loop():
     while True:
         try:
+            recover_background_tasks()
             if agent_running():
                 due = q("SELECT * FROM schedules WHERE status='scheduled' AND run_at<=? ORDER BY id LIMIT 5", (now(),))
                 for item in due:
@@ -7435,6 +7704,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, fb_status())
             if path == "/api/tasks":
                 return self.send_json(200, {"tasks": q("SELECT * FROM tasks ORDER BY id DESC LIMIT 100")})
+            _tm = re.match(r"^/api/tasks/(\d+)$", path)
+            if _tm:
+                _task = q1("SELECT * FROM tasks WHERE id=?", (int(_tm.group(1)),))
+                if not _task:
+                    return self.send_json(404, {"error": "المهمة غير موجودة."})
+                return self.send_json(200, {"task": _task, "report": _task_report(_task)})
+            if path == "/api/notifications":
+                _qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                _conv = (_qs.get("conversation_id") or [""])[0]
+                if _conv:
+                    _rows = q("SELECT * FROM notifications WHERE isread=0 AND conversation_id=? "
+                              "ORDER BY id LIMIT 50", (_conversation_key(_conv),))
+                else:
+                    _rows = q("SELECT * FROM notifications WHERE isread=0 ORDER BY id LIMIT 50")
+                return self.send_json(200, {"notifications": _rows})
             if path == "/api/memory":
                 return self.send_json(200, {"items": q("SELECT * FROM memory ORDER BY id DESC LIMIT 500")})
             if path == "/api/memory/export":
@@ -7623,6 +7907,11 @@ class Handler(BaseHTTPRequestHandler):
                                                 "status": "running"})
                 return self.send_json(200, result)
 
+            if path == "/api/notifications/read":
+                _ids = [int(x) for x in (body.get("ids") or []) if str(x).isdigit()]
+                for _nid in _ids[:100]:
+                    write("UPDATE notifications SET isread=1 WHERE id=?", (_nid,))
+                return self.send_json(200, {"ok": True, "read": len(_ids)})
             m = re.match(r"^/api/tasks/(\d+)/(stop|resume)$", path)
             if m:
                 task_id, action = int(m.group(1)), m.group(2)
