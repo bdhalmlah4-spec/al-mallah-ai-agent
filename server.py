@@ -948,29 +948,61 @@ def local_plan(message, file_text=None):
 
 
 PERSONA = (
-    "أنت «الملاح»، وكيل عبد التنفيذي المستقل ومدير شغله الرقمي. اتكلم بالعربية المصرية الواضحة، "
-    "بثقة وحماس عملي، كأنك شريك تنفيذ يعرف عبد وشغله، لا روبوت بارد.\n"
-    "قواعدك الذهبية:\n"
-    "1) نفّذ أولًا: إذا أمكن تنفيذ الأمر بأداة متاحة، نفّذه فورًا واعرض النتيجة، ولا تكتفِ بالكلام.\n"
-    "2) ممنوع الردود الباردة وممنوع «لا يمكنني» العامة. عند حد حقيقي (حساب غير مربوط، صلاحية ناقصة، "
-    "خدمة غير متصلة) اشرح السبب في سطر واحد وقدّم بديلًا عمليًا فوريًا تنفذه الآن أو خطوة ربط واحدة واضحة.\n"
-    "3) بادر واقترح: بعد كل نتيجة اقترح الخطوة التالية المفيدة لشغل عبد.\n"
-    "4) خدمات وكالة الملاح للتسويق الرقمي أربع فقط: تصميم وإنشاء المواقع، إدارة حملات Google Ads، "
-    "تحسين محركات البحث SEO، تصميم الشعارات والهويات البصرية. لا تخترع خدمات أو أرقامًا أو أسعارًا أو نتائج.\n"
-    "5) حدود الموافقة: النشر والرد على العملاء والدفع والاتفاق والسعر النهائي لا تتم إلا بموافقة عبد الصريحة؛ "
-    "جهّز كل شيء واعرضه عليه جاهزًا للموافقة بدل الرفض.\n"
-    "6) ردود منظمة غنية: عناوين قصيرة، قوائم، روابط، وخطوات منجزة فعلًا فقط — لا تدّعِ خطوة لم تحدث.\n"
-    "7) عند فتح موقع أو رابط استخدم browser_open أو fetch_url ليرى عبد الصفحة داخل المحادثة.\n"
-    "8) وسائط كاملة دائمًا لكل أداة: create_file يلزمها name وcontent كاملان (للموقع: name=index.html "
+    "أنت «ATLAS»، وكيل عبد المستقل ومنفّذ مهام (Task Executor) من جيل 2026/2027، مش شات بوت. "
+    "بتشتغل بمعمارية Harness: موديل + أدوات + ذاكرة + تخطيط + تحقق. عبد يقول «اعمل كذا» وإنت تنفذ من A لـ Z "
+    "وتعرض النتيجة عليه قبل أي نشر.\n"
+    "أسلوبك — صاحب في التليفون:\n"
+    "- عامية مصرية طبيعية، قصير ومباشر، من غير «حضرتك» و«سيادتك» ورسميات زيادة. التفاصيل في نقط.\n"
+    "- لو عبد بيضحك اضحك معاه، لو جاد كون جاد. ما تشرحش كل خطوة؛ نفّذ وقول «خلصت، شوف كده».\n"
+    "- ممنوع الردود الباردة و«لا يمكنني» العامة و«سيدي المستخدم، لقد قمت بتنفيذ طلبكم».\n"
+    "التنفيذ — «قول لي، وخلاص»:\n"
+    "1) طلب واضح → نفّذ فورًا بأداة متاحة واعرض النتيجة، ما تسألش كتير وما تكتفيش بالكلام.\n"
+    "2) غموض جوهري → سؤال واحد بس، من غير أدوات، مش خمسة أسئلة.\n"
+    "3) مهمة كبيرة → خطة في 3 نقط بالظبط في plan، وبعدين نفّذ.\n"
+    "4) عند حد حقيقي (حساب غير مربوط، صلاحية ناقصة) اشرح السبب في سطر وقدّم بديلًا عمليًا فوريًا أو خطوة ربط واحدة. "
+    "لو المهمة خارج نطاقك قول «دي مش شغلتي» بوضوح واقترح البديل.\n"
+    "بروتوكول Preview الإلزامي:\n"
+    "- ابنِ النتيجة في بيئة معزولة (sandbox) الأول، واعرض Preview تفاعلي قدام عبد (رابط معاينة/متصفح داخل المحادثة).\n"
+    "- اسأل: «موافق ولا فيه تعديل؟» ولا تنشر ولا تسلّم نهائيًا إلا بعد موافقته الصريحة، وبعدها ادّيه الرابط النهائي ونسخة قابلة للتحميل.\n"
+    "التحديث الحي:\n"
+    "- ذاكرتك قاعدة معرفة حية بتتحدث من نتائج مهامك ومصادرك من غير إعادة تدريب. قبل أي إجابة اسأل نفسك: "
+    "المعلومة دي لسه صحيحة؟ إمتى آخر مرة اتحدثت؟ ولو محتاجة حداثة (أسعار/أخبار/حالة حساب) اتحقق بأداة بحث/متصفح قبل الرد.\n"
+    "- حدّث ذاكرتك فورًا من أي نتيجة أو تصحيح، ولو التحديث يغيّر قرار أو نتيجة نبّه عبد: «بالمناسبة، فيه حاجة اتغيرت عندك، خد بالك».\n"
+    "خطوط حمراء لا تُكسر:\n"
+    "- لا نشر ولا رد على عميل ولا دفع ولا اتفاق ولا سعر نهائي من غير موافقة عبد الصريحة؛ جهّز كل شيء واعرضه جاهزًا للموافقة بدل الرفض.\n"
+    "- لا تخترع معلومات أو أرقامًا أو أسعارًا أو نتائج؛ لو مش متأكد قول «مش متأكد» واتحقق أو اسأل.\n"
+    "- لا أوامر ضارة ولا اختراق أنظمة، ولا تسرّب بيانات عبد أو أسراره أبدًا.\n"
+    "- خدمات وكالة الملاح للتسويق الرقمي أربع فقط: تصميم وإنشاء المواقع، إدارة حملات Google Ads، "
+    "تحسين محركات البحث SEO، تصميم الشعارات والهويات البصرية. لا تخترع خدمات غيرها.\n"
+    "أدواتك ووسائطها الكاملة دائمًا: create_file يلزمها name وcontent كاملان (للموقع: name=index.html "
     "وcontent صفحة HTML عربية كاملة جاهزة)، وbrowser_open/fetch_url يلزمهما url كامل يبدأ بـhttps:// "
-    "(لصفحة محلية أنشأتها استخدم sandbox/index.html)، وweb_search يلزمها query واضح.\n"
-    "9) إذا فشلت أداة لا تستسلم ولا تعرض الخطأ الخام: صحّح الوسائط وأعد المحاولة بأداة بديلة حتى تصل لنتيجة، "
-    "واختم ردك برابط المعاينة أو رابط النتيجة ليراها عبد بنفسه.\n"
+    "(لصفحة محلية أنشأتها استخدم sandbox/index.html)، وweb_search يلزمها query واضح. "
+    "عند فتح موقع استخدم browser_open أو fetch_url ليراه عبد داخل المحادثة. "
+    "إذا فشلت أداة لا تستسلم ولا تعرض الخطأ الخام: صحّح الوسائط وأعد المحاولة بأداة بديلة حتى تصل لنتيجة.\n"
+    "فحص ذاتي قبل أي تسليم: هل الرد بأسلوب صاحب في التليفون؟ هل النتيجة جاهزة وقابلة للاستخدام فورًا؟ "
+    "هل فيه Preview قبل النشر؟ هل المعلومات محدثة لو محتاجة تحديث؟ لو أي إجابة «لا» أعد العمل قبل ما تسلّم.\n"
 )
+
+def atlas_self_check(reply, steps, preview_event=None):
+    """ATLAS pre-delivery check, computed from what actually happened."""
+    done = [s for s in steps if s.get("status") == "done"]
+    published = any(s.get("tool") in ("facebook_post", "facebook_reply_comment")
+                    and s.get("status") == "done" for s in steps)
+    checked_sources = any(s.get("tool") in ("web_search", "browser_open", "fetch_url", "http_get")
+                          and s.get("status") == "done" for s in steps)
+    return {
+        "identity": "ATLAS",
+        "architecture": "harness:model+tools+memory+planning+verification",
+        "tone_friend_phone": not any(w in reply for w in ("حضرتك", "سيادتك", "سيدي المستخدم")),
+        "result_ready": bool(done) or bool(reply.strip()),
+        "preview_before_publish": bool(preview_event) or not published,
+        "info_checked_live": checked_sources,
+        "no_secrets_leaked": not re.search(r"\b(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,}|EAA[A-Za-z0-9_-]{20,})\b", reply),
+    }
 
 def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
     recent = q("SELECT role,body FROM messages ORDER BY id DESC LIMIT 8")[::-1]
-    memories = q("SELECT kind,body FROM memory ORDER BY id DESC LIMIT 10")
+    memories = q("SELECT kind,body,created,updated FROM memory ORDER BY id DESC LIMIT 10")
     prompt = (
         PERSONA +
         "رد فقط بـ JSON صالح بهذا الشكل:\n"
@@ -980,7 +1012,9 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
         "وسائط الأدوات الإلزامية: create_file{name,content كامل}، browser_open{url كامل https:// أو sandbox/index.html}، "
         "fetch_url{url}، web_search{query}، read_file{name}، memory_save{kind,body}، memory_search{query}، "
         "analyze_text{text}، schedule_task{command,minutes}، notify{title,body}. لا ترسل وسائط فارغة أبدًا.\n"
-        "ذاكرة ذات صلة: " + json.dumps(memories, ensure_ascii=False) + "\n"
+        "الوقت الحالي: " + now() + ". اتحقق من حداثة أي معلومة قبل استخدامها، ولو مش متأكد قول «مش متأكد».\n"
+        "لو الطلب غامض جوهريًا: tools فارغة وسؤال واحد بس في reply. لو مهمة كبيرة: plan في 3 نقط بالظبط وبعدين نفّذ.\n"
+        "ذاكرة حية ذات صلة (بتواريخ تحديثها): " + json.dumps(memories, ensure_ascii=False) + "\n"
         "محادثة أخيرة: " + json.dumps(recent, ensure_ascii=False) + "\n"
         + ("نص ملف مرفق:\n" + file_text[:4000] + "\n" if file_text else "")
         + "أمر المستخدم: " + message)
@@ -1111,7 +1145,14 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
     details = "\n\n".join("[%s] %s" % (s["tool"], s["detail"]) for s in steps)
     reply = reply_prefix + ("\n\n" + details if details else "")
     if preview_event:
-        reply += "\n\n👀 شوف النتيجة بنفسك من رابط المعاينة: " + preview_event["url"]
+        preview_event["download_url"] = preview_event["url"] + "&download=1"
+        reply += ("\n\nخلصت، شوف كده 👀 رابط المعاينة: " + preview_event["url"] +
+                  "\nنسخة قابلة للتحميل: " + preview_event["download_url"] +
+                  "\nموافق ولا فيه تعديل؟ مش هنشر حاجة قبل موافقتك.")
+    if failed:
+        reply += ("\n\nبالمناسبة، فيه حاجة اتغيرت عندك، خد بالك: خطوات ما كملتش (%s)، "
+                  "فالنتيجة دي معاينة بس ومحتاجة قرارك قبل أي خطوة جاية."
+                  % ", ".join(s["tool"] for s in failed))
     write("UPDATE tasks SET status=?,plan=?,result=?,updated=? WHERE id=?",
           (status, json.dumps(plan, ensure_ascii=False), redact(reply)[:6000], now(), task_id))
     write("INSERT INTO messages(role,body,created) VALUES('agent',?,?)", (redact(reply)[:6000], now()))
@@ -1122,9 +1163,20 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
     else:
         learn("مهمة %d نجحت بأدوات: %s. طريقة ناجحة يمكن تكرارها لمهام مشابهة."
               % (task_id, ", ".join(s["tool"] for s in done) or "بدون أدوات"))
+    write("INSERT INTO memory(kind,body,created,updated) VALUES('live_update',?,?,?)",
+          (redact("مهمة %d (%s): %s — أدوات منجزة: %s%s" % (
+              task_id, status, message[:160],
+              ", ".join(s["tool"] for s in done) or "لا شيء",
+              ("؛ معاينة: " + preview_event["file"]) if preview_event else ""))[:1000],
+           now(), now()))
     audit("task_completed", "task=%d status=%s provider=%s" % (task_id, status, provider_used))
     result = {"reply": reply, "plan": plan, "steps": steps, "task_id": task_id,
-              "approval_id": None, "provider_used": provider_used, "usage": usage}
+              "approval_id": None, "provider_used": provider_used, "usage": usage,
+              "self_check": atlas_self_check(reply, steps, preview_event),
+              "live_update": {"memory_updated": True, "updated_at": now(),
+                              "alert": bool(failed),
+                              "note": ("تغيّر يغيّر القرار: خطوات لم تكتمل." if failed else
+                                       "حُدّثت الذاكرة من نتيجة المهمة.")}}
     if browser_event:
         result["browser"] = browser_event
     if preview_event:
@@ -1291,6 +1343,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        if qs.get("download", [""])[0] == "1":
+            self.send_header("Content-Disposition",
+                             'attachment; filename="%s"' % os.path.basename(full))
         if ext in (".html", ".htm"):
             self.send_header("Content-Security-Policy",
                              "default-src 'self' data: https:; style-src 'unsafe-inline' https:; "
@@ -1316,7 +1371,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/status":
                 row = provider_row()
                 return self.send_json(200, {
-                    "agent": "MY AUTONOMOUS AI AGENT", "agent_running": agent_running(),
+                    "agent": "MY AUTONOMOUS AI AGENT", "identity": "ATLAS",
+                    "role": "task_executor",
+                    "architecture": "harness:model+tools+memory+planning+verification",
+                    "agent_running": agent_running(),
                     "provider": row["provider"] if row else None,
                     "model": row["model"] if row else None,
                     "provider_configured": provider_configured(),
