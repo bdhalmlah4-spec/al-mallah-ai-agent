@@ -261,9 +261,12 @@ class _SafeRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _http_get_text(url, timeout=15):
+def _http_get_text(url, timeout=15, headers=None):
     _validate_public_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "MyAutonomousAIAgent/1.0"})
+    hdrs = {"User-Agent": "MyAutonomousAIAgent/1.0"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
     opener = urllib.request.build_opener(_SafeRedirect())
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -282,28 +285,153 @@ def _strip_html(text):
     return re.sub(r"\s+", " ", html.unescape(text)).strip()
 
 
+_SEARCH_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
+    "Accept": "text/html,application/xhtml+xml",
+    "Accept-Language": "ar,en;q=0.8",
+}
+
+
+def _clean_result_url(link):
+    link = html.unescape(str(link or "")).strip()
+    if link.startswith("//"):
+        link = "https:" + link
+    parsed = urllib.parse.urlparse(link)
+    qs = urllib.parse.parse_qs(parsed.query)
+    # DuckDuckGo redirect wrapper: //duckduckgo.com/l/?uddg=<encoded>
+    if "uddg" in qs:
+        link = qs["uddg"][0]
+        parsed = urllib.parse.urlparse(link)
+    # Bing redirect wrapper: bing.com/ck/a?...&u=a1<base64url>
+    if parsed.hostname and parsed.hostname.endswith("bing.com") and "u" in qs:
+        u = qs["u"][0]
+        if u.startswith("a1"):
+            try:
+                padded = u[2:] + "=" * (-len(u[2:]) % 4)
+                link = base64.urlsafe_b64decode(padded).decode("utf-8", "replace")
+                parsed = urllib.parse.urlparse(link)
+            except Exception:
+                pass
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return ""
+    return link
+
+
+def _parse_ddg_html(text):
+    results = []
+    blocks = re.split(r'class="result[ "]', text)
+    for block in blocks[1:]:
+        m = re.search(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', block, re.S)
+        if not m:
+            continue
+        snip = re.search(r'class="result__snippet"[^>]*>(.*?)</a>', block, re.S)
+        results.append({"title": _strip_html(m.group(2)),
+                        "url": _clean_result_url(m.group(1)),
+                        "snippet": _strip_html(snip.group(1)) if snip else ""})
+    return results
+
+
+def _parse_ddg_lite(text):
+    results = []
+    patterns = [
+        r"<a[^>]+href=\"([^\"]+)\"[^>]*class=['\"]result-link['\"][^>]*>(.*?)</a>",
+        r"<a[^>]+class=['\"]result-link['\"][^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>",
+    ]
+    for pat in patterns:
+        for m in re.finditer(pat, text, re.S):
+            results.append({"title": _strip_html(m.group(2)),
+                            "url": _clean_result_url(m.group(1)), "snippet": ""})
+        if results:
+            break
+    return results
+
+
+def _parse_bing(text):
+    results = []
+    for block in re.split(r'<li class="b_algo"', text)[1:]:
+        m = re.search(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, re.S)
+        if not m:
+            continue
+        snip = re.search(r'class="b_caption"[^>]*>\s*<p[^>]*>(.*?)</p>', block, re.S)
+        results.append({"title": _strip_html(m.group(2)),
+                        "url": _clean_result_url(m.group(1)),
+                        "snippet": _strip_html(snip.group(1)) if snip else ""})
+    return results
+
+
+def _parse_brave(text):
+    results = []
+    for block in re.split(r'class="snippet[^"]*"', text)[1:]:
+        m = re.search(r'<a[^>]+href="(https?://[^"]+)"[^>]*>\s*(?:<[^>]+>\s*)*([^<]{3,})', block, re.S)
+        if not m:
+            continue
+        snip = re.search(r'class="[^"]*snippet-description[^"]*"[^>]*>(.*?)</div>', block, re.S)
+        results.append({"title": _strip_html(m.group(2)),
+                        "url": _clean_result_url(m.group(1)),
+                        "snippet": _strip_html(snip.group(1)) if snip else ""})
+    return results
+
+
+def _parse_mojeek(text):
+    results = []
+    for block in re.split(r'<li class="[^"]*">', text)[1:]:
+        m = re.search(r'<a[^>]+class="title"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', block, re.S)
+        if not m:
+            m = re.search(r'<a[^>]+href="([^"]+)"[^>]*class="title"[^>]*>(.*?)</a>', block, re.S)
+        if not m:
+            continue
+        snip = re.search(r'<p class="s">(.*?)</p>', block, re.S)
+        results.append({"title": _strip_html(m.group(2)),
+                        "url": _clean_result_url(m.group(1)),
+                        "snippet": _strip_html(snip.group(1)) if snip else ""})
+    return results
+
+
+# Real no-key sources, tried in order until one returns readable results.
+# Every URL is a fixed https host; _http_get_text validates the host and
+# every redirect against SSRF rules before fetching.
+_SEARCH_SOURCES = [
+    ("DuckDuckGo", "https://html.duckduckgo.com/html/?q=%s", _parse_ddg_html),
+    ("Bing", "https://www.bing.com/search?q=%s&setlang=ar&count=8", _parse_bing),
+    ("DuckDuckGo Lite", "https://lite.duckduckgo.com/lite/?q=%s", _parse_ddg_lite),
+    ("Brave", "https://search.brave.com/search?q=%s&source=web", _parse_brave),
+    ("Mojeek", "https://www.mojeek.com/search?q=%s", _parse_mojeek),
+]
+
+
 def tool_web_search(args):
     query = str(args.get("query", "")).strip()
     if not query:
         raise ToolError("يلزم نص بحث.")
-    url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query)
-    text, _, _ = _http_get_text(url)
-    results = []
-    for m in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', text, re.S):
-        link = html.unescape(m.group(1))
-        title = _strip_html(m.group(2))
-        if "uddg=" in link:
-            qs = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
-            link = qs.get("uddg", [link])[0]
-        results.append({"title": title, "url": link})
-        if len(results) >= 5:
-            break
-    if not results:
-        raise ToolError("لم ترجع خدمة البحث العامة نتائج قابلة للقراءة الآن؛ جرّب صياغة أخرى أو اربط مزود بحث بمفتاحك.")
-    lines = ["نتائج بحث عامة من DuckDuckGo (مصدر بلا مفتاح، نتائج محدودة):"]
-    for i, r in enumerate(results, 1):
-        lines.append("%d. %s\n%s" % (i, r["title"], r["url"]))
-    return "\n".join(lines)
+    errors = []
+    for name, template, parser in _SEARCH_SOURCES:
+        url = template % urllib.parse.quote(query)
+        try:
+            text, _, _ = _http_get_text(url, timeout=12, headers=_SEARCH_HEADERS)
+            results = []
+            seen = set()
+            for r in parser(text):
+                if not r["title"] or not r["url"] or r["url"] in seen:
+                    continue
+                seen.add(r["url"])
+                results.append(r)
+                if len(results) >= 6:
+                    break
+        except Exception as e:
+            errors.append("%s: %s" % (name, e))
+            continue
+        if results:
+            lines = ["نتائج بحث من %s (مصدر عام بلا مفتاح):" % name]
+            for i, r in enumerate(results, 1):
+                lines.append("%d. %s\n%s" % (i, r["title"], r["url"]))
+                if r.get("snippet"):
+                    lines.append("   %s" % r["snippet"][:300])
+            return "\n".join(lines)
+        errors.append("%s: بلا نتائج قابلة للقراءة" % name)
+    raise ToolError("جرّبت مصادر البحث العامة كلها (DuckDuckGo وBing وغيرها) "
+                    "ومفيش نتائج قابلة للقراءة دلوقتي؛ جرّب صياغة أخرى بعد شوية. "
+                    "[%s]" % "؛ ".join(errors)[:400])
 
 
 def tool_fetch_url(args):
@@ -812,7 +940,7 @@ TOOLS = {
 }
 
 TOOL_STATUS = [
-    {"tool": "web_search", "status": "available_limited", "detail": "بحث عام بلا مفتاح عبر DuckDuckGo؛ نتائج محدودة وقد تتغير الخدمة."},
+    {"tool": "web_search", "status": "available_limited", "detail": "بحث عام بلا مفتاح عبر DuckDuckGo وBing ومصادر بديلة عند فشل مصدر؛ نتائج بعناوين وروابط."},
     {"tool": "fetch_url", "status": "available", "detail": "جلب نص صفحة عامة بحد حجم ومهلة وحماية SSRF."},
     {"tool": "http_get", "status": "available", "detail": "GET لخدمات API عامة بنفس حماية fetch_url."},
     {"tool": "create_file", "status": "available_sandbox", "detail": "إنشاء ملفات داخل sandbox الخادم فقط (path + content)."},
