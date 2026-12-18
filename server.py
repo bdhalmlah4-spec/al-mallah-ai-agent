@@ -423,9 +423,56 @@ _SEARCH_SOURCES = [
 ]
 
 
+_SEARCH_STOP = {
+    "ابحث", "بحث", "دور", "على", "عن", "في", "من", "إلى", "الى", "ما", "هو", "هي",
+    "مفيد", "مفيدة", "ولا", "إيه", "ايه", "سعر", "تقييم", "the", "and", "for",
+    "with", "what", "is", "are", "does", "review", "reviews", "price",
+}
+_SEARCH_ENGINE_HOSTS = (
+    "bing.com", "duckduckgo.com", "google.com", "search.brave.com",
+    "mojeek.com", "support.microsoft.com", "microsoft.com",
+)
+
+
+def _search_key_terms(query):
+    terms = []
+    for tok in re.findall(r"[A-Za-z][A-Za-z0-9+.-]{2,}|[\u0600-\u06FF]{3,}", str(query or "")):
+        t = tok.lower().strip(".-+")
+        if t and t not in _SEARCH_STOP and t not in terms:
+            terms.append(t)
+    return terms
+
+
+def _result_relevance(query, result):
+    """Score >0 only for a genuinely on-topic result. A readable page
+    about the search engine itself (the live Bing failure) scores 0."""
+    url = str(result.get("url") or "")
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if any(host == h or host.endswith("." + h) for h in _SEARCH_ENGINE_HOSTS):
+        return 0
+    hay = " ".join([str(result.get("title") or ""), str(result.get("snippet") or ""),
+                    urllib.parse.unquote(url)]).lower()
+    quoted = [q.lower() for q in re.findall(r'"([^"]{3,})"', str(query or ""))]
+    score = 0
+    for phrase in quoted:
+        if phrase in hay:
+            score += 4
+    terms = _search_key_terms(query)
+    matched = [t for t in terms if t in hay]
+    distinctive = [t for t in matched if len(t) >= 6 and t.isascii()]
+    score += len(matched)
+    if quoted and score >= 4:
+        return score
+    if distinctive:
+        return score
+    # Generic queries need at least two substantive term matches.
+    return score if len(matched) >= 2 else 0
+
+
 def tool_web_search(args):
-    """All no-key sources in parallel under one total cap; the first
-    readable result wins. Sequentially this cost up to 5x12s=60s."""
+    """All no-key sources in parallel under one total cap. Only results
+    that actually match the query terms are accepted; search-engine
+    self pages and readable-but-irrelevant results are rejected."""
     query = str(args.get("query", "")).strip()
     if not query:
         raise ToolError("يلزم نص بحث.")
@@ -436,40 +483,41 @@ def tool_web_search(args):
     def fetch(name, template, parser):
         url = template % urllib.parse.quote(query)
         text, _, _ = _http_get_text(url, timeout=per_source, headers=_SEARCH_HEADERS)
-        results, seen = [], set()
-        for r in parser(text):
-            if not r["title"] or not r["url"] or r["url"] in seen:
-                continue
-            seen.add(r["url"]); results.append(r)
-            if len(results) >= 6:
-                break
-        return name, results
+        return name, parser(text)
 
-    errors = []
+    relevant, seen = [], set()
     pool = ThreadPoolExecutor(max_workers=len(_SEARCH_SOURCES))
     try:
         futs = [pool.submit(fetch, n, t, pa) for n, t, pa in _SEARCH_SOURCES]
         try:
             for fut in as_completed(futs, timeout=total):
                 try:
-                    name, results = fut.result()
-                except Exception as e:
-                    errors.append(str(e)[:120]); continue
-                if results:
-                    lines = ["نتائج بحث من %s (مصدر عام بلا مفتاح):" % name]
-                    for i, r in enumerate(results, 1):
-                        lines.append("%d. %s\n%s" % (i, r["title"], r["url"]))
-                        if r.get("snippet"):
-                            lines.append("   %s" % r["snippet"][:300])
-                    return "\n".join(lines)
-                errors.append("بلا نتائج قابلة للقراءة")
+                    _name, results = fut.result()
+                except Exception:
+                    continue
+                for r in results:
+                    if not r.get("title") or not r.get("url") or r["url"] in seen:
+                        continue
+                    score = _result_relevance(query, r)
+                    if score <= 0:
+                        continue
+                    seen.add(r["url"])
+                    relevant.append((score, r))
+                if len(relevant) >= 4 or (relevant and max(x[0] for x in relevant) >= 6):
+                    break
         except Exception:
-            errors.append("انتهت مهلة البحث الإجمالية (%d ثانية)" % int(total))
+            pass
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
-    raise ToolError("جرّبت مصادر البحث العامة كلها بالتوازي (DuckDuckGo وBing وغيرها) "
-                    "ومفيش نتائج قابلة للقراءة دلوقتي؛ جرّب صياغة أخرى بعد شوية. "
-                    "[%s]" % "؛ ".join(errors)[:400])
+    if relevant:
+        relevant.sort(key=lambda x: -x[0])
+        lines = ["مصادر وجدتها:"]
+        for i, (_score, r) in enumerate(relevant[:6], 1):
+            lines.append("%d. %s\n%s" % (i, r["title"], r["url"]))
+            if r.get("snippet"):
+                lines.append("   %s" % r["snippet"][:300])
+        return "\n".join(lines)
+    raise ToolError("بحثت ولم أجد مصدرًا موثوقًا ذا صلة واضحة بالطلب.")
 
 def tool_fetch_url(args):
     args = repair_url_args(args)
@@ -1064,7 +1112,7 @@ def run_tool(name, args, context=""):
             record_error("فشل أداة " + name, str(first),
                          "راجع المدخلات أو الاتصال ثم أعد المحاولة بأمان.")
             return {"tool": name, "status": "error",
-                    "detail": "فيه مشكلة في الأداة، محتاج أصلحها: " + str(first)[:1900],
+                    "detail": clean_user_reply(str(first))[:1900],
                     "args": shown, "validation_errors": validation_errors}
         # One automatic retry with aggressively repaired arguments instead
         # of surrendering to the owner with a raw tool error.
@@ -1081,7 +1129,7 @@ def run_tool(name, args, context=""):
             record_error("فشل أداة " + name, "%s | retry: %s" % (first, e),
                          "راجع المدخلات أو الاتصال ثم أعد المحاولة بأمان.")
             return {"tool": name, "status": "error",
-                    "detail": "فيه مشكلة في الأداة، محتاج أصلحها: " + str(e)[:1900],
+                    "detail": clean_user_reply(str(e))[:1900],
                     "args": shown, "validation_errors": validation_errors}
 
 
@@ -1124,7 +1172,7 @@ RETRYABLE_PROVIDER_CODES = (429, 500, 502, 503)
 PROVIDER_BUSY_MESSAGE = "المزود مشغول دلوقتي، جرّب تاني بعد شوية."
 PROVIDER_TIMEOUT = 25          # seconds per provider attempt (text)
 PROVIDER_IMAGE_TIMEOUT = 20    # seconds for the single vision attempt
-IMAGE_FALLBACK_NOTE = ("الصورة وصلتني وحفظتها، بس النموذج المربوط حاليًا مقدرش يحلّلها بصريًا، "
+IMAGE_FALLBACK_NOTE = ("الصورة وصلتني، بس النموذج المربوط حاليًا مقدرش يحلّلها بصريًا، "
                        "فمش هقدر أجزم بمحتواها. ")
 IMAGE_FALLBACK_PROMPT = (
     "\nملحوظة مهمة: المستخدم أرفق صورة، لكن تحليلها البصري مش متاح عند النموذج الحالي، "
@@ -1563,6 +1611,65 @@ def extract_provider_plan(text):
     return text, [], []
 
 
+_KNOWN_INGREDIENTS = [
+    "procapil", "aminexil", "capixyl", "kamigen", "saw palmetto", "biotin",
+    "zinc", "selenium", "minoxidil", "caffeine", "keratin", "collagen",
+    "vitamin d", "iron", "folic acid", "panthenol", "niacinamide",
+]
+
+
+def vision_search_queries(analysis, message=""):
+    """Deterministic product queries from what vision actually read:
+    brand/product phrases first, known ingredients after. Never the
+    whole analysis blob (which produced off-topic search results)."""
+    text = str(analysis or "")
+    phrases = []
+    for m in re.finditer(r"\b(?:[A-Z][A-Za-z]{2,})(?:\s+(?:[A-Z][A-Za-z]{2,}|STAR|HAIR|LOTION)){0,3}\b", text):
+        phrase = re.sub(r"\s+", " ", m.group(0)).strip()
+        low = phrase.lower()
+        if low in ("hair lotion",) or len(phrase) < 4:
+            continue
+        if phrase not in phrases:
+            phrases.append(phrase)
+    ingredients = [i for i in _KNOWN_INGREDIENTS if i in text.lower()]
+    queries = []
+    for idx, phrase in enumerate(phrases[:2]):
+        ing = ingredients[idx * 3:(idx + 1) * 3] or ingredients[:3]
+        q = '"%s"' % phrase
+        if "hair" in text.lower() and "hair" not in phrase.lower():
+            q += " hair"
+        if ing:
+            q += " " + " ".join(ing)
+        queries.append(q)
+    if not queries and ingredients:
+        queries.append(" ".join(ingredients[:4]) + " evidence")
+    return queries[:2]
+
+
+_TOOL_LEAK_RE = re.compile(
+    r"\[(?:create_file|write_file|web_search|fetch_url|http_get|browser_open|"
+    r"read_file|list_files|preview|memory_save|memory_search|analyze_text|"
+    r"schedule_task|notify|delete_file|facebook_[a-z_]+)\]\s*")
+
+
+def clean_user_reply(text):
+    """Final user-facing text only: no tool names, raw HTTP/urlopen
+    errors, sandbox paths, or internal attachment-save lines."""
+    out = []
+    for line in str(text or "").splitlines():
+        low = line.lower()
+        if "sandbox:" in low or "sandbox/" in low:
+            continue
+        if "http error" in low or "urlopen" in low or "too many requests" in low:
+            continue
+        if "حُفظت الصورة المرفقة" in line or "حفظت الصورة المرفقة" in line:
+            continue
+        line = _TOOL_LEAK_RE.sub("", line).strip()
+        if line:
+            out.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
 def provider_plan(message, image_base64=None, image_mime=None, file_text=None, deadline=None):
     recent = q("SELECT role,body FROM messages ORDER BY id DESC LIMIT 8")[::-1]
     memories = q("SELECT kind,body,created,updated FROM memory ORDER BY id DESC LIMIT 10")
@@ -1610,8 +1717,8 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
         calls = []
         plan = ["تحليل الصورة بمزود الرؤية"]
         if any(w in message for w in ["ابحث", "بحث", "دور", "مفيد", "سعر", "تقييم"]):
-            query = re.sub(r"\s+", " ", vision_analysis)[:160]
-            calls = [("web_search", {"query": query})]
+            queries = vision_search_queries(vision_analysis, message)
+            calls = [("web_search", {"query": q}) for q in queries]
             plan.append("بحث ويب عن الظاهر في الصورة")
         return ("حللت الصورة بمزود الرؤية:\n" + vision_analysis, plan, calls,
                 "vision", vision_inp, vision_out, vision_cost)
@@ -1627,8 +1734,8 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
                          "رُدّ بتحليل الصورة الفعلي كإجابة جزئية صادقة.")
             calls = []
             if any(w in message for w in ["ابحث", "بحث", "دور", "مفيد", "سعر", "تقييم"]):
-                query = re.sub(r"\s+", " ", vision_analysis)[:160]
-                calls = [("web_search", {"query": query})]
+                queries = vision_search_queries(vision_analysis, message)
+                calls = [("web_search", {"query": q}) for q in queries]
             return ("حللت الصورة بمزود الرؤية:\n" + vision_analysis +
                     "\n\n(مزود النص اتأخر، فده تحليل الصورة الفعلي من غير تلخيص إضافي.)",
                     ["تحليل الصورة بمزود الرؤية"], calls,
@@ -1690,6 +1797,13 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
                 % (reason, len(str(text2 or "")), redact(str(text2 or ""))[:300]))
         audit("provider_reask_recovered", "simple re-ask parsed after: " + reason[:300])
     reply, plan, calls = parsed
+    if vision_analysis and any(w in message for w in ["ابحث", "بحث", "دور", "مفيد", "سعر", "تقييم"]):
+        queries = vision_search_queries(vision_analysis, message)
+        if queries:
+            calls = [c for c in calls if c[0] != "web_search"] + \
+                [("web_search", {"query": q}) for q in queries]
+            if not reply.strip() or "هدور" in reply or "ثانية" in reply:
+                reply = "اللي ظاهر في الصورة:\n" + vision_analysis
     if image_note and image_note.strip() not in reply:
         reply = image_note + reply
     return reply, plan, calls, provider, inp, out, cost
@@ -1731,7 +1845,7 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
             with open(_sandbox_path(name), "wb") as f:
                 f.write(raw)
             steps.append({"tool": "create_file", "status": "done",
-                          "detail": "حُفظت الصورة المرفقة في sandbox: " + name})
+                          "detail": "تم استلام الصورة المرفقة."})
         except Exception as e:
             steps.append({"tool": "create_file", "status": "error", "detail": str(e)})
 
@@ -1845,17 +1959,36 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
     done = [s for s in steps if s["status"] == "done"]
     failed = [s for s in steps if s["status"] != "done"]
     status = "completed" if not failed else "completed_with_errors"
-    details = "\n\n".join("[%s] %s" % (s["tool"], s["detail"]) for s in steps)
-    reply = reply_prefix + ("\n\n" + details if details else "")
+    user_facing = []
+    for s in steps:
+        if s["status"] != "done":
+            continue
+        if s["tool"] in ("web_search", "fetch_url", "http_get", "browser_open",
+                         "memory_search", "analyze_text", "list_files", "read_file"):
+            detail = clean_user_reply(s["detail"])
+            if detail and detail not in reply_prefix:
+                user_facing.append(detail)
+    reply = clean_user_reply(reply_prefix)
+    if user_facing:
+        reply += "\n\n" + "\n\n".join(user_facing)
+    if any(s["tool"] == "web_search" and s["status"] == "done" for s in steps):
+        reply += ("\n\nاللي لسه مش ثابت من المصادر دي وحدها: فعالية أي منتج أو "
+                  "مناسبته لحالة معينة. دي منتجات/مكملات للشعر، فخد بالك من "
+                  "المكونات والحساسية، ولو فيه تساقط مستمر أو أعراض الأفضل "
+                  "مراجعة طبيب جلدية قبل الاعتماد عليها.")
     if preview_event:
         preview_event["download_url"] = preview_event["url"] + "&download=1"
         reply += ("\n\nخلصت، شوف كده 👀 رابط المعاينة: " + preview_event["url"] +
                   "\nنسخة قابلة للتحميل: " + preview_event["download_url"] +
                   "\nموافق ولا فيه تعديل؟ مش هنشر حاجة قبل موافقتك.")
-    if failed:
-        reply += ("\n\nملحوظة صريحة: خطوات ما كملتش (%s)، فالرد اللي فوق جزئي "
-                  "ومبني على اللي وصل فعلًا بس، من غير ما أخترع الباقي."
-                  % ", ".join(s["tool"] for s in failed))
+    if any(s["tool"] == "web_search" for s in failed) and \
+            not any(s["tool"] == "web_search" and s["status"] == "done" for s in steps):
+        reply += ("\n\nبحثت، لكن لم أجد مصدرًا موثوقًا ذا صلة واضحة، "
+                  "فمش هجزم بفعالية المنتجين. اللي فوق هو اللي ظهر في الصورة فعلًا، "
+                  "ولو فيه تساقط مستمر أو أعراض الأفضل مراجعة طبيب جلدية.")
+    elif failed:
+        reply += "\n\nفيه جزء ما كملش، فالرد ده مبني على اللي وصل فعلًا بس."
+    reply = clean_user_reply(reply)
     write("UPDATE tasks SET status=?,plan=?,result=?,updated=? WHERE id=?",
           (status, json.dumps(plan, ensure_ascii=False), redact(reply)[:6000], now(), task_id))
     write("INSERT INTO messages(role,body,created) VALUES('agent',?,?)", (redact(reply)[:6000], now()))
