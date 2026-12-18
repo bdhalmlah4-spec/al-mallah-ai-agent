@@ -823,7 +823,19 @@ _SOURCE_NAMES = [
     ("icc-cpi.int", "المحكمة الجنائية الدولية"), ("reuters.com", "رويترز"),
     ("apnews.com", "AP"), ("who.int", "منظمة الصحة العالمية"),
     ("gov.sa", "جهة حكومية سعودية"), ("gov.eg", "جهة حكومية مصرية"),
+    ("skynewsarabia.com", "سكاي نيوز عربية"), ("alarabiya.net", "العربية"),
+    ("dw.com", "DW"), ("france24.com", "فرانس 24"), ("cnn.com", "CNN"),
+    ("thedailystar.net", "ذا ديلي ستار"),
+    ("howstuffworks.com", "هاو ستاف ووركس"),
+    ("modeldiplomat.com", "موديل ديبلومات"),
 ]
+_TRUSTED_HOSTS = ("bbc.com", "bbc.co.uk", "aljazeera.net", "reuters.com",
+                  "apnews.com", "skynewsarabia.com", "alarabiya.net",
+                  "dw.com", "france24.com", "cnn.com", "theguardian.com",
+                  "nytimes.com", "washingtonpost.com", "bloomberg.com")
+_WEAK_HOST_HINTS = ("howstuffworks", "modeldiplomat", "blogspot",
+                    "wordpress.com", "medium.com", "quora.com",
+                    "reddit.com", "pinterest.", "tumblr.com")
 _OFFICIAL_HOSTS = ("icc-cpi.int", "un.org", "who.int", "gov.sa", "gov.eg",
                    "gov.uk", "europa.eu", "worldbank.org", "imf.org")
 _DECEASED_OR_CLOSED = ("قذافي", "gaddafi", "صدام حسين", "saddam hussein",
@@ -851,13 +863,40 @@ def _result_year(result):
     return int(m.group(1)) if m else None
 
 
+def _publisher_key(result):
+    """Publisher identity for dedupe: same outlet never appears twice
+    in one sources block (live: BBC twice)."""
+    host = (urllib.parse.urlparse(str(result.get("url") or "")).hostname
+            or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    for suffix, name in _SOURCE_NAMES:
+        if host == suffix or host.endswith("." + suffix):
+            return name
+    parts = host.split(".")
+    return ".".join(parts[-2:]) if len(parts) >= 2 else host
+
+
+def _is_weak_source(result):
+    host = (urllib.parse.urlparse(str(result.get("url") or "")).hostname
+            or "").lower()
+    return any(h in host for h in _WEAK_HOST_HINTS)
+
+
 def _source_name(result):
     host = (urllib.parse.urlparse(str(result.get("url") or "")).hostname
             or "").lower()
     for suffix, name in _SOURCE_NAMES:
         if host == suffix or host.endswith("." + suffix):
             return name
-    return host[4:] if host.startswith("www.") else (host or "المصدر")
+    # Readable publisher label, never a raw domain: drop www/subdomain/
+    # TLD and present the outlet name («modeldiplomat.com» -> a name,
+    # not a domain dump).
+    bare = host[4:] if host.startswith("www.") else host
+    parts = [x for x in bare.split(".") if x]
+    label = parts[-2] if len(parts) >= 2 else (parts[0] if parts else "")
+    label = label.replace("-", " ").strip()
+    return label.title() if label else "المصدر"
 
 
 def _is_historical_result(query, result):
@@ -888,7 +927,11 @@ def _rank_search_results(query, results):
             continue
         host = (urllib.parse.urlparse(r["url"]).hostname or "").lower()
         if any(host == h or host.endswith("." + h) for h in _OFFICIAL_HOSTS):
-            score += 3
+            score += 4
+        elif any(host == h or host.endswith("." + h) for h in _TRUSTED_HOSTS):
+            score += 2
+        if _is_weak_source(r):
+            score -= 4
         year = _result_year(r)
         if year:
             if year >= 2024:
@@ -905,7 +948,13 @@ def _rank_search_results(query, results):
         scored.append((score, r))
     scored.sort(key=lambda x: -x[0])
     current = [r for _s, r in scored if not r["_historical"]]
-    return (current or [r for _s, r in scored])[:5]
+    pool = current or [r for _s, r in scored]
+    # Weak/commercial outlets are dropped when enough stronger
+    # alternatives exist; otherwise they stay, ranked last.
+    strong = [r for r in pool if not _is_weak_source(r)]
+    if len(strong) >= 2:
+        pool = strong
+    return pool[:6]
 
 
 def _short_url_target(url):
@@ -916,11 +965,18 @@ def _short_url_target(url):
 
 
 def _short_sources_block(results, limit=3):
-    items = []
-    for r in (results or [])[:limit]:
-        if r.get("url"):
-            items.append("[%s](%s)" % (_source_name(r),
-                                       _short_url_target(r["url"])))
+    items, seen_publishers = [], set()
+    for r in results or []:
+        if len(items) >= limit:
+            break
+        if not r.get("url"):
+            continue
+        key = _publisher_key(r)
+        if key in seen_publishers:
+            continue
+        seen_publishers.add(key)
+        items.append("[%s](%s)" % (_source_name(r),
+                                   _short_url_target(r["url"])))
     return ("المصادر: " + " • ".join(items)) if items else ""
 
 
@@ -1052,7 +1108,49 @@ def _parse_intent(text):
     return {"kind": primary, "kinds": kinds, "entity": entity[:200],
             "attribute": attribute, "unit": unit,
             "time_scope": time_scope, "place_scope": place_scope,
+            "scope": _entity_scope(raw),
             "negated": negated, "correction": correction, "raw": raw}
+
+
+def _entity_scope(text):
+    """Literal entity scope of the question. «رؤساء الدول» means
+    CURRENT heads of state/government only — ministers, military
+    commanders and former heads are out of scope unless Abd asks for
+    them or for everyone. General role-scope, not a warrants patch."""
+    t = str(text or "")
+    if re.search(r"كل\s+(المطلوبين|المتهمين|القادة)|جميع\s+المطلوبين|"
+                 r"كلهم|الكل\b", t):
+        return "all"
+    heads = bool(re.search(r"رؤساء\s+(دول|الدول|حكومات|الحكومات)|"
+                           r"رئيس\s+(دولة|الدولة|حكومة|الحكومة|وزراء)|"
+                           r"heads? of (state|government)", t, re.I))
+    former = bool(re.search(r"سابق|سابقين|السابقون|former", t, re.I))
+    if heads and former:
+        return "heads_former"
+    if heads:
+        return "heads_current"
+    if re.search(r"وزراء|وزير|ministers?", t, re.I):
+        return "ministers"
+    if re.search(r"قادة\s+عسكري|قائد\s+عسكري|عسكريين|military", t, re.I):
+        return "military"
+    if former and re.search(r"رؤساء|رئيس|قادة", t):
+        return "heads_former"
+    return "general"
+
+
+_SCOPE_GROUPS = {
+    "heads_current": ("head_current",),
+    "heads_former": ("head_former",),
+    "ministers": ("minister",),
+    "military": ("military",),
+    "all": None, "general": None,
+}
+_SCOPE_LABELS = {
+    "heads_current": "رؤساء الدول/الحكومات الحاليين فقط",
+    "heads_former": "الرؤساء السابقين فقط",
+    "ministers": "الوزراء فقط",
+    "military": "القادة العسكريين فقط",
+}
 
 
 def _answer_contract(intent):
@@ -1082,6 +1180,11 @@ def _answer_contract(intent):
     if intent["attribute"] == "سعر":
         parts.append("المطلوب السعر: ابدأ بالسعر والعملة، وممنوع تاريخ "
                      "تأسيس أو خلفية عن الشركة/المنتج.")
+    scope = intent.get("scope") or "general"
+    if scope in _SCOPE_LABELS:
+        parts.append("نطاق السؤال حرفيًا: %s — ممنوع تضيف وزراء أو قادة "
+                     "عسكريين أو سابقين أو أي فئة خارج النطاق في متن "
+                     "الإجابة." % _SCOPE_LABELS[scope])
     if intent["negated"]:
         parts.append("المستخدم نفى صراحة: %s — ممنوع تجاوب بيه."
                      % "، ".join(_INTENT_LABELS.get(k, k)
@@ -1159,7 +1262,8 @@ def _answer_guard(reply, message, fallback="", data_text=""):
     # An honest "not proven" already answers the asked type; never
     # replace a cautious template with a blander honest line.
     if re.search(r"لا تثبت|مش ثابت|غير مؤكد|لا تذكر أسماء|مش هجزم", text) \
-            and not intent["negated"]:
+            and not intent["negated"] \
+            and intent["kind"] in ("who", "count", "what", "chat"):
         return text + sources
     chunks = [c.strip() for c in
               re.split(r"(?<=[.!؟?])\s+|\n+", text) if c.strip()]
@@ -1175,6 +1279,24 @@ def _answer_guard(reply, message, fallback="", data_text=""):
         if intent["kind"] == "identify" and \
                 not re.search(r"مكونات|المكونات", intent["raw"]) and \
                 re.search(r"أهم المكونات|المكونات الظاهرة", c):
+            dropped = True
+            continue
+        # No foreign template tail: a when/where/yesno answer ends
+        # after its answer — count/names paragraphs from another
+        # template are dropped unless that kind was asked.
+        if "who" not in intent["kinds"] and re.search(
+                r"الأسماء المؤكدة|ومن الأسماء|أسماء مؤكدة في المصادر", c):
+            dropped = True
+            continue
+        if "count" not in intent["kinds"] and re.search(
+                r"لا تثبت عددًا نهائيًا|عددًا نهائيًا لرؤساء|"
+                r"\d+\s*مذكرة اعتقال معلنة", c):
+            dropped = True
+            continue
+        # Out-of-scope role categories never enter the answer body.
+        scope = intent.get("scope") or "general"
+        if scope == "heads_current" and re.search(
+                r"^(وزراء|قادة عسكريون|رؤساء سابقون|آخرون)\s*:", c):
             dropped = True
             continue
         kept.append(c)
@@ -1258,10 +1380,18 @@ def _extract_known_names(results):
     return found
 
 
-def _names_lines(found):
+def _scoped_names(found, scope):
+    groups = _SCOPE_GROUPS.get(scope or "general")
+    if groups is None:
+        return list(found or [])
+    return [f for f in found or [] if f["group"] in groups]
+
+
+def _names_lines(found, scope="general"):
     lines = []
     for group, label in _NAME_GROUP_LABELS:
-        items = [f for f in found if f["group"] == group]
+        items = [f for f in _scoped_names(found, scope)
+                 if f["group"] == group]
         if not items:
             continue
         rendered = "، ".join(
@@ -1275,28 +1405,33 @@ def _names_lines(found):
 def _search_template_answer(message, results, intent=None):
     """Short organized fallback: answer first, caveat, <=3 sources.
     Never a raw title/snippet/URL dump."""
-    results = list(results or [])[:3]
+    results = list(results or [])
     hay = " ".join(str(r.get("title") or "") + " " +
                    str(r.get("snippet") or "") for r in results)
     lines = []
     intent = intent or _search_intent(message)
-    if re.search(r"مذكرات|المحكمة الجنائية|icc", str(message or "") + hay, re.I):
-        found = _extract_known_names(results)
+    scope = _entity_scope(message)
+    # The warrants template serves names/count questions ONLY. A
+    # when/where/yesno question about a warrant goes through the
+    # general path, so no count/names tail is ever appended to it.
+    if intent in ("names", "both", "count") and re.search(
+            r"مذكرات|المحكمة الجنائية|icc", str(message or "") + hay, re.I):
+        found = _scoped_names(_extract_known_names(results), scope)
         m = re.search(r"(\d{1,3})\s*مذكرة اعتقال معلنة لم تنفذ", hay)
         if intent == "names":
             # WHO, not how many: names first, no warrant total at all.
             if found:
                 lines.append("الأسماء المؤكدة في المصادر:")
-                lines.extend(_names_lines(found))
+                lines.extend(_names_lines(found, scope))
                 lines.append("دي الأسماء الظاهرة في المصادر دي، ومش بالضرورة "
-                             "قائمة كاملة بكل المطلوبين.")
+                             "قائمة كاملة.")
             else:
                 lines.append("المصادر اللي وصلت لها لا تذكر أسماء واضحة "
                              "لرؤساء دول عليهم مذكرات، فمش هخترع أسماء.")
         elif intent == "both":
             if found:
                 lines.append("الأشخاص المؤكدون في المصادر: %d." % len(found))
-                lines.extend(_names_lines(found))
+                lines.extend(_names_lines(found, scope))
                 lines.append("والمصادر لا تثبت إن دي قائمة كاملة.")
             else:
                 lines.append("المصادر لا تثبت عددًا نهائيًا ولا أسماء واضحة "
@@ -1353,12 +1488,21 @@ def _polish_search_reply(text, message, results, intent=None):
     sources appended once as <=3 short-display links."""
     raw = str(text or "")
     intent = intent or _search_intent(message)
-    if intent == "names":
-        # A names question answered with a warrant total (or without
-        # any extracted name) is the wrong answer: use the template.
-        found = _extract_known_names(results)
-        if re.search(r"\d{1,3}\s*مذكرة", raw) or \
-                (found and not any(f["name"] in raw for f in found)):
+    scope = _entity_scope(message)
+    if intent in ("names", "both", "count"):
+        found_all = _extract_known_names(results)
+        found = _scoped_names(found_all, scope)
+        out_of_scope = [f for f in found_all if f not in found]
+        # A names question answered with a warrant total, missing an
+        # in-scope name the sources show (live: Putin dropped), or
+        # padded with out-of-scope people (live: Gallant/Deif under
+        # «رؤساء الدول») is the wrong answer: use the template.
+        if (intent == "names" and re.search(r"\d{1,3}\s*مذكرة", raw)) or \
+                (intent in ("names", "both") and found and
+                 not all(f["name"] in raw for f in found)) or \
+                any(f["name"] in raw for f in out_of_scope) or \
+                (scope == "heads_current" and re.search(
+                    r"وزراء\s*:|قادة عسكريون\s*:|رؤساء سابقون\s*:", raw)):
             return _search_template_answer(message, results, intent)
     visible = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", raw)
     if (len(visible.split()) > 150 or "Breadcrumb" in raw
@@ -3012,6 +3156,24 @@ def _previous_user_question(conversation_id, current):
     return ""
 
 
+def _list_queries(message, clarification=""):
+    """Two differently-formulated queries for list/who questions
+    (Arabic + English/official), merged and deduped, so a headline
+    name shown by only one formulation is not dropped."""
+    primary = _search_query_for(message, clarification)
+    both = str(message or "") + " " + str(clarification or "")
+    if re.search(r"(رئيس|رؤساء).*(دولة|دول)", both) and \
+            re.search(r"اعتقال|محكمة جنائية|محظور|ممنوع|سفر", both):
+        secondary = ("ICC arrest warrants current sitting heads of state "
+                     "and government list Putin Netanyahu "
+                     "International Criminal Court")
+    else:
+        entity = _parse_intent(message)["entity"] or str(message or "")
+        secondary = ("قائمة أسماء " + entity +
+                     " list of names official").strip()[:300]
+    return [primary] if secondary == primary else [primary, secondary]
+
+
 def _current_search_answer(message, deadline=None, clarification="",
                            conversation_id=None):
     """Direct current-question path: one chained search (Google ->
@@ -3025,8 +3187,38 @@ def _current_search_answer(message, deadline=None, clarification="",
     rem = _remaining(deadline)
     budget = SEARCH_TOTAL_SECONDS if rem is None else max(
         0.5, min(SEARCH_TOTAL_SECONDS, rem - 4.0)) if rem > 5 else max(0.5, rem - 0.5)
-    results = _rank_search_results(query, _search_results(
-        query, deadline=deadline, budget=budget))
+    intent_pre = _search_intent(str(message or "") + " " +
+                                 str(clarification or ""))
+    # Plural list intent only («من هم/أسماء/قائمة»): a singular
+    # «مين رئيس الوزراء؟» stays one query.
+    if intent_pre in ("names", "both") and re.search(
+            r"من\s+هم|مين\s+هم|أسماء|اسماء|قائمة|اذكرهم|مين\s+دول",
+            str(message or "") + " " + str(clarification or "")):
+        # List completeness: >=2 parallel formulations inside the
+        # same wall-clock budget and the same monthly provider caps
+        # (each query reserves against the caps inside the chain).
+        queries = _list_queries(message, clarification)
+        merged, seen_urls = [], set()
+        pool = ThreadPoolExecutor(max_workers=len(queries))
+        try:
+            futs = [pool.submit(_search_results, q, deadline=deadline,
+                                budget=budget) for q in queries]
+            for fut in as_completed(futs, timeout=budget + 1.0):
+                try:
+                    for r in fut.result() or []:
+                        if r.get("url") and r["url"] not in seen_urls:
+                            seen_urls.add(r["url"])
+                            merged.append(r)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        results = _rank_search_results(query, merged)
+    else:
+        results = _rank_search_results(query, _search_results(
+            query, deadline=deadline, budget=budget))
     plan = ["بحث حديث بمصادر", "خلاصة قصيرة"]
     if not results:
         reply = ("بحثت، لكن لم أجد مصدرًا موثوقًا ذا صلة واضحة يثبت %s، "
@@ -3043,20 +3235,23 @@ def _current_search_answer(message, deadline=None, clarification="",
             i, _source_name(r), r.get("_year") or "بدون تاريخ ظاهر",
             "، تاريخي" if r.get("_historical") else "",
             _clean_snippet(r.get("snippet"), r.get("title"))[:200])
-        for i, r in enumerate(results[:3], 1))
+        for i, r in enumerate(results[:5], 1))
     prompt = (
         "جاوب بالعربي في 4-6 سطور كحد أقصى وبحد أقصى 90 كلمة، من المصادر "
         "دي بس، من غير Markdown ومن غير نجوم ومن غير روابط ومن غير قائمة "
         "مصادر ومن غير أي موضوع تاني. ابدأ بالإجابة المباشرة في أول سطرين. "
         + ("السؤال عن الأسماء (من هم) مش عن العدد: ابدأ بقائمة الأسماء "
            "المؤكدة في المصادر (الاسم + المنصب/الدولة + سنة المذكرة إن "
-           "ظهرت)، وميّز رؤساء الدول/الحكومات الحاليين عن السابقين وعن "
-           "الوزراء والقادة العسكريين، وممنوع تبدأ بعدد إجمالي للمذكرات "
+           "ظهرت) واذكر كل اسم داخل نطاق السؤال ظاهر في المصادر من غير "
+           "ما تسقط حد، وممنوع تضيف أي شخص خارج النطاق (وزير أو قائد "
+           "عسكري أو رئيس سابق لو السؤال عن رؤساء حاليين)، وممنوع تبدأ "
+           "بعدد إجمالي للمذكرات "
            "أو تذكره. لو القائمة مش كاملة قول «الأسماء المؤكدة في "
            "المصادر». " if intent == "names" else
-           "السؤال عن العدد والأسماء معًا: ابدأ بعدد الأشخاص المؤكدين في "
-           "المصادر ثم الأسماء (الاسم + المنصب/الدولة)، وميّز الحاليين عن "
-           "السابقين والوزراء والعسكريين، ولا تخلط عدد المذكرات بعدد "
+           "السؤال عن العدد والأسماء معًا: ابدأ بعدد الأشخاص المؤكدين داخل "
+           "نطاق السؤال في المصادر ثم أسماءهم كلهم (الاسم + المنصب/الدولة) "
+           "من غير إسقاط ومن غير أي شخص خارج النطاق، ولا تخلط عدد "
+           "المذكرات بعدد "
            "الأشخاص. " if intent == "both" else
            "لو السؤال عن عدد، قول العدد بس لو المصادر بتثبته فعلًا، ولو "
            "مش حاسمة قول إن العدد مش ثابت منها واذكر أمثلة مؤكدة فقط. ")
@@ -3319,7 +3514,9 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
     if not image_base64 and _is_intent_correction(message):
         previous = _previous_user_question(conversation_id, message)
         if previous:
-            _ctx.effective_message = previous
+            # Effective intent = original + correction, so the final
+            # guard judges by the CORRECTED ask («من هم مش كم»).
+            _ctx.effective_message = previous + " " + message
             if _needs_current_search(previous) or \
                     _needs_current_search(message):
                 return _current_search_answer(previous, deadline=deadline,
