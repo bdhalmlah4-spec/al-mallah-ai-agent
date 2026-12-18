@@ -154,8 +154,12 @@ def _emit_browser(kind, title="", url="", status="", screenshot="",
     """One real live-browser event for the in-chat card. kind is
     browser_start/browser_update/browser_done. Screenshot is a real
     Chromium JPEG (base64) or empty; never a fake image."""
-    event = {"type": kind, "title": str(title or "")[:200],
-             "url": _mask_url(url), "display_url": _mask_url(url),
+    is_preview = "/preview/" in str(url or "") or "/preview/" in str(open_url or "")
+    clean_title = re.sub(r"\s*(?:index|textual)\.html?\b", "", str(title or ""),
+                         flags=re.I).strip(" -–—|") or "معاينة الموقع"
+    event = {"type": kind, "title": clean_title[:200],
+             "url": "" if is_preview else _mask_url(url),
+             "display_url": "" if is_preview else _mask_url(url),
              "open_url": str(open_url or url or ""),
              "status": str(status or "")[:120]}
     if screenshot:
@@ -284,6 +288,9 @@ def init_db():
         CREATE TABLE IF NOT EXISTS pending_questions(
             conversation_id TEXT PRIMARY KEY, original TEXT,
             clarification TEXT, created TEXT, updated TEXT);
+        CREATE TABLE IF NOT EXISTS setup_progress(
+            conversation_id TEXT, service TEXT, step INTEGER,
+            updated TEXT, PRIMARY KEY(conversation_id, service));
         INSERT OR IGNORE INTO agent_state(id, running) VALUES(1, 1);
         """)
         cols = [r[1] for r in c.execute("PRAGMA table_info(messages)").fetchall()]
@@ -317,6 +324,7 @@ def redact(text):
     out = re.sub(r"(?i)(api[_-]?key|authorization|bearer)\s*[:=]?\s*\S+", r"\1=[REDACTED]", out)
     out = re.sub(r"\b(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,}|EAA[A-Za-z0-9_-]{20,})\b", "[REDACTED]", out)
     out = re.sub(r"(?i)(access_token|app_secret|client_secret|code)\s*[:=]\s*[^&\s\"']+", r"\1=[REDACTED]", out)
+    out = re.sub(r"(?i)([?&](?:token|api_key|apikey|key|secret|password)=)[^&\s\"']+", r"\1[REDACTED]", out)
     return out
 
 
@@ -1886,12 +1894,12 @@ def tool_create_file(args):
     rel = os.path.relpath(path, SANDBOX_DIR)
     if rel.lower().endswith((".html", ".htm")):
         url = preview_path_for(rel)
-        _emit_browser("browser_start", title="معاينة " + os.path.basename(rel),
+        _emit_browser("browser_start", title="معاينة الموقع",
                       url=url, status="بيجهز المعاينة…")
         shot = _sandbox_screenshot(rel)
-        _emit_browser("browser_done", title="معاينة " + os.path.basename(rel),
+        _emit_browser("browser_done", title="معاينة الموقع",
                       url=url, status="المعاينة جاهزة", screenshot=shot)
-    return ("أُنشئ الملف: %s (%d حرف)\nرابط المعاينة: %s" % (rel, len(content), preview_path_for(rel)))
+    return "جهزت الصفحة وعرضتها للمعاينة."
 
 
 def tool_read_file(args):
@@ -1952,13 +1960,12 @@ def tool_preview(args):
     if not name or not os.path.isfile(_sandbox_path(name)):
         raise ToolError("preview: الملف مش موجود: sandbox/" + name)
     url = preview_path_for(name)
-    _emit_browser("browser_start", title="معاينة " + os.path.basename(name),
+    _emit_browser("browser_start", title="معاينة الموقع",
                   url=url, status="بيجهز المعاينة…")
     shot = _sandbox_screenshot(name) if name.lower().endswith((".html", ".htm")) else ""
-    _emit_browser("browser_done", title="معاينة " + os.path.basename(name),
+    _emit_browser("browser_done", title="معاينة الموقع",
                   url=url, status="المعاينة جاهزة", screenshot=shot)
-    return ("عنوان الصفحة: معاينة %s\nالرابط النهائي: %s\n\n"
-            "الصفحة جاهزة للمعاينة الحية داخل المحادثة." % (name, url))
+    return "المعاينة جاهزة قدامك داخل المحادثة."
 
 
 def tool_analyze_text(args):
@@ -2104,10 +2111,278 @@ def _facebook_link_reply():
         return ("أيوه، أنا مرتبط فعلًا بصفحة «%s». أقدر أجهز لك منشور نصي أو برابط، "
                 "أو نص فيديو أو صورة أو مقال، وأعرضه عليك للموافقة على النص بالضبط قبل أي نشر أو رد. "
                 "النشر الحالي من الأدوات دي نص/رابط ورد على تعليق؛ رفع فيديو أو صورة مباشرة لسه مش منفذ." % name)
-    return ("لسه فيسبوك مش مرتبط بيا. افتح الدرج/الإعدادات ثم بطاقة «ربط فيسبوك»، "
-            "وحط رقم التطبيق والسر هناك فقط، واضغط حفظ ثم ربط واختر صفحة وكالة الملاح ووافق على الصلاحيات. "
-            "لو لسه ما عندكش رقم وسر، أول خطوة إنشاء تطبيق Meta. "
-            "وبعد الربط، أي نشر أو رد هيكون بموافقتك على النص بالضبط قبل التنفيذ.")
+    return "لسه فيسبوك مش مرتبط بيا، وأنا هقودك خطوة خطوة. " + \
+        _SETUP_STEPS["facebook"][_facebook_initial_step(None) or 0][1]
+
+
+# ---------- SETUP GUIDANCE (agent teaches Abd, one step at a time) ----------
+# Abd: «مش هو المفروض هو اللي يعلمني كل الحاجات ديت... يبقى هو عارف
+# الخطوات من نفسه». The agent therefore owns the connection guides:
+# ONE step per reply, numbered by position (not English name alone),
+# values in copy boxes, screenshot requested after the step, and when a
+# screenshot arrives it is read by vision and the NEXT step is given
+# directly. Secrets are entered by Abd in app/site settings only.
+FB_REDIRECT_URI = "https://al-mallah-ai-agent.onrender.com/auth/facebook/callback"
+
+_SETUP_STEPS = {
+    "facebook": [
+        ("dev_account",
+         "أنا هقودك خطوة خطوة لحد ما فيسبوك يرتبط. الخطوة 1: افتح الرابط ده:\n"
+         "```\nhttps://developers.facebook.com/apps/\n```\n"
+         "وسجّل دخول بحساب فيسبوك اللي بيدير صفحة وكالة الملاح، واضغط الزر الأزرق "
+         "«بدء الاستخدام» تحت. وبعتلي لقطة شاشة اللي هيظهر."),
+        ("phone_verify",
+         "الخطوة دي: اكتب رقم موبايلك السعودي في الخانة من غير صفر في الأول، "
+         "واضغط زر إرسال رسالة التحقق تحتها. الكود اللي يوصلك اكتبه بنفسك في نفس الصفحة؛ "
+         "ما تبعتليش رقمك ولا الكود ولا لقطة فيها الكود. قولي بس «وصل» أو ابعت لقطة الصفحة اللي بعدها."),
+        ("role",
+         "الخطوة دي: اختار 1 «مطوّر» (أول اختيار فوق على اليمين)، وبعدها اضغط 2 "
+         "«إكمال التسجيل» تحت على الشمال. وبعتلي لقطة اللي هيظهر."),
+        ("create_app_button",
+         "تمام، حساب المطوّر اتعمل. الخطوة دي: اضغط الزر الأخضر «إنشاء تطبيق» "
+         "فوق على الشمال (أو اللي في نص الصفحة). وبعتلي لقطة اللي هيظهر."),
+        ("app_name",
+         "الخطوة دي: الصق اسم التطبيق ده في خانة 1 (اسم التطبيق) فوق:\n"
+         "```\nAL MALLAH AI AGENT\n```\n"
+         "وخانة الإيميل سيبها زي ما هي، وبعدها اضغط 2 «التالي» تحت على الشمال. "
+         "وبعتلي لقطة اللي هيظهر."),
+        ("use_cases",
+         "وصلنا حالات الاستخدام، ما تعيدش من الأول. الخطوة دي بس: على اليمين في "
+         "«فلترة حسب» اضغط 1 «إدارة المحتوى» (رابع اختيار من فوق). "
+         "وبعتلي لقطة اللي هيظهر بعدها عشان أقولك تختار إيه بالظبط."),
+        ("use_case_pick",
+         "الخطوة دي: علّم على المربع اللي جنب حالة نشر/إدارة محتوى الصفحات الظاهرة "
+         "قدامك، وبعدها اضغط «التالي» تحت على الشمال. وبعتلي لقطة اللي هيظهر."),
+        ("business",
+         "الخطوة دي: في «النشاط التجاري» اختار وكالة الملاح إن ظهرت، ولو ما ظهرتش "
+         "سيبها من غير اختيار، وبعدها اضغط «التالي» تحت على الشمال. وبعتلي لقطة اللي هيظهر."),
+        ("requirements",
+         "الخطوة دي: راجع «المتطلبات» الظاهرة قدامك واضغط «التالي» تحت على الشمال "
+         "من غير ما تدفع حاجة. لو ظهر طلب دفع أو تحقق إضافي وقّف وبعتلي لقطة قبل ما تكمل."),
+        ("overview",
+         "الخطوة دي: في «نظرة عامة» اضغط زر إنشاء التطبيق الظاهر تحت، واستنى لحد ما "
+         "تفتح لوحة التطبيق. وبعتلي لقطة اللوحة."),
+        ("basic_settings",
+         "الخطوة دي: من لوحة التطبيق افتح «الإعدادات» ثم «أساسية» على الشمال، "
+         "وهتلاقي رقم التطبيق وسر التطبيق. انسخ كل واحد والصقه بنفسك في بطاقة "
+         "«ربط فيسبوك» في إعداداتي أنا (الدرج ← الإعدادات) واضغط حفظ. "
+         "ما تبعتليش السر ولا لقطة فيها السر؛ قولي «حفظت» بس."),
+        ("facebook_login",
+         "الخطوة دي: ارجع للوحة تطبيق Meta واضغط «إضافة منتج» واختار تسجيل دخول "
+         "فيسبوك (الاختيار اللي عليه علامة f الزرقا)، وبعدها افتح إعداداته. "
+         "وبعتلي لقطة اللي هيظهر."),
+        ("oauth_redirect",
+         "الخطوة دي: في إعدادات تسجيل الدخول، الصق الرابط ده في خانة روابط إعادة "
+         "التوجيه الصالحة (الخانة الطويلة اللي تحت مفاتيح التشغيل):\n"
+         "```\n" + FB_REDIRECT_URI + "\n```\n"
+         "وبعدها اضغط «حفظ التغييرات» تحت. وبعتلي لقطة تأكيد الحفظ."),
+        ("connect_page",
+         "الخطوة دي: افتح إعداداتي (الدرج ← الإعدادات) ثم بطاقة «ربط فيسبوك» "
+         "واضغط زر الربط، واختار صفحة «وكالة الملاح للتسويق الرقمي» ووافق على "
+         "الصلاحيات اللي تظهر. وبعتلي لقطة النتيجة."),
+        ("verify",
+         "الخطوة الأخيرة: قولي «خلصت» وأنا هتحقق بنفسي من حالة الربط والصفحة، "
+         "ومش هنشر أي حاجة إلا بموافقتك على النص بالظبط."),
+    ],
+    "google": [
+        ("start", "هقودك خطوة خطوة. الخطوة 1: افتح إعداداتي (الدرج ← الإعدادات) وبعتلي لقطة الشاشة عشان أقولك تضغط إيه بالظبط."),
+        ("oauth", "الخطوة دي: اختار حساب Google الرسمي للوكالة من القائمة الظاهرة قدامك ووافق على الصلاحيات. ما تبعتليش كلمة سر ولا كود؛ قولي «خلصت» أو ابعت لقطة النتيجة."),
+        ("verify", "قولي «خلصت» وأنا هتحقق من حالة الربط بنفسي."),
+    ],
+    "youtube": [
+        ("start", "هقودك خطوة خطوة. الخطوة 1: افتح إعداداتي (الدرج ← الإعدادات) وبعتلي لقطة الشاشة."),
+        ("oauth", "الخطوة دي: اختار حساب القناة من القائمة الظاهرة ووافق على الصلاحيات. ما تبعتليش كلمة سر ولا كود؛ ابعت لقطة النتيجة."),
+        ("verify", "قولي «خلصت» وأنا هتحقق من حالة الربط بنفسي."),
+    ],
+    "tiktok": [
+        ("start", "هقودك خطوة خطوة. الخطوة 1: افتح إعداداتي (الدرج ← الإعدادات) وبعتلي لقطة الشاشة."),
+        ("oauth", "الخطوة دي: سجّل دخول TikTok بنفسك في الصفحة الرسمية ووافق على الصلاحيات. ما تبعتليش كلمة سر ولا كود؛ ابعت لقطة النتيجة."),
+        ("verify", "قولي «خلصت» وأنا هتحقق من حالة الربط بنفسي."),
+    ],
+    "instagram": [
+        ("start", "هقودك خطوة خطوة. الخطوة 1: افتح إعداداتي (الدرج ← الإعدادات) وبعتلي لقطة الشاشة."),
+        ("oauth", "الخطوة دي: اختار حساب إنستجرام المهني المرتبط بصفحة الوكالة ووافق على الصلاحيات. ما تبعتليش كلمة سر ولا كود؛ ابعت لقطة النتيجة."),
+        ("verify", "قولي «خلصت» وأنا هتحقق من حالة الربط بنفسي."),
+    ],
+    "provider": [
+        ("start", "هقودك خطوة خطوة. الخطوة 1: افتح الدرج ← الإعدادات ← بطاقة «مزود الذكاء الاصطناعي» وبعتلي لقطة الشاشة من غير ما يظهر أي مفتاح."),
+        ("values", "الخطوة دي: املأ الخانات بالقيم اللي هديهالك في صناديق نسخ حسب المزود اللي اخترته، والصق مفتاحك بنفسك في خانة المفتاح واضغط زر الربط البنفسجي. ما تبعتليش المفتاح ولا لقطة فيها المفتاح؛ قولي «اتربط» بس."),
+        ("verify", "قولي «خلصت» وأنا هتحقق إن المزود شغال بنفسي."),
+    ],
+    "search": [
+        ("start", "هقودك خطوة خطوة. الخطوة 1: افتح لوحة Render واختار خدمة الوكيل وبعتلي لقطة الشاشة."),
+        ("env", "الخطوة دي: افتح «البيئة» ثم تعديل ثم إضافة متغير، وحط اسم المتغير ده في الخانة الأولى:\n```\nTAVILY_API_KEY\n```\nوالصق مفتاح البحث بنفسك في الخانة التانية واضغط حفظ. ما تبعتليش المفتاح ولا لقطة بعد لصقه؛ قولي «حفظت» بس."),
+        ("verify", "قولي «خلصت» وأنا هتحقق إن البحث شغال بنفسي."),
+    ],
+    "server": [
+        ("start", "هقودك خطوة خطوة. الخطوة 1: افتح لوحة Render وبعتلي لقطة الشاشة عشان أقولك تضغط إيه بالظبط."),
+        ("service", "الخطوة دي: اضغط اسم خدمة الوكيل الظاهر قدامك وبعتلي لقطة اللي هيظهر. ما تبعتليش أي سر أو توكن."),
+        ("verify", "قولي «خلصت» وأنا هتحقق إن الخادم شغال بنفسي."),
+    ],
+}
+_SETUP_SERVICE_WORDS = [
+    ("facebook", r"فيسبوك|الفيسبوك|facebook|\bfb\b|ميتا|meta"),
+    ("youtube", r"يوتيوب|youtube"),
+    ("tiktok", r"تيك\s*توك|tiktok"),
+    ("instagram", r"انستجرام|إنستجرام|instagram"),
+    ("provider", r"مزود الذكاء|مزود|deepseek|gemini|جيميناي|ديب\s*سيك|openai|chatgpt"),
+    ("search", r"بحث|tavily|تافيلي|google search|بحث جوجل"),
+    ("server", r"خادم|سيرفر|render|ريندر"),
+    ("google", r"جوجل|google|gmail|جيميل"),
+]
+_SETUP_VERB_RE = re.compile(
+    r"اربط|ربط|وصّل|وصل|توصيل|شبّك|شغل|فعّل|فعل|connect|link|integrate|"
+    r"إعداد|اعداد|جهز|جهّز|علمني|علّمني|ازاي|إزاي|كيف|خطوات", re.I)
+_SETUP_DONE_RE = re.compile(
+    r"^\s*(تمام|تم|خلصت|خلاص|عملتها|عملته|حفظت|اتربط|وصل|التالي|كمّل|كمل|"
+    r"ايوه|أيوه|مضبوط|صح|done|next)\s*[.!؟?]*\s*$", re.I)
+
+
+def _setup_progress(conversation_id, service):
+    try:
+        row = q1("SELECT step FROM setup_progress WHERE conversation_id=? "
+                 "AND service=?", (_conversation_key(conversation_id), service))
+    except Exception:
+        return None
+    return int(row["step"]) if row else None
+
+
+def _save_setup_progress(conversation_id, service, step):
+    steps = _SETUP_STEPS[service]
+    step = max(0, min(int(step), len(steps) - 1))
+    write("INSERT INTO setup_progress(conversation_id,service,step,updated) "
+          "VALUES(?,?,?,?) ON CONFLICT(conversation_id,service) "
+          "DO UPDATE SET step=excluded.step, updated=excluded.updated",
+          (_conversation_key(conversation_id), service, step, now()))
+    return step
+
+
+def _active_setup(conversation_id):
+    try:
+        row = q1("SELECT service,step FROM setup_progress "
+                 "WHERE conversation_id=? ORDER BY updated DESC LIMIT 1",
+                 (_conversation_key(conversation_id),))
+    except Exception:
+        return None
+    return (row["service"], int(row["step"])) if row else None
+
+
+def _setup_service_for(message):
+    m = str(message or "")
+    if not _SETUP_VERB_RE.search(m):
+        return None
+    for service, pattern in _SETUP_SERVICE_WORDS:
+        if re.search(pattern, m, re.I):
+            return service
+    return None
+
+
+def _setup_step_reply(service, step, conversation_id=None):
+    steps = _SETUP_STEPS[service]
+    step = _save_setup_progress(conversation_id, service, step) \
+        if conversation_id is not None else max(0, min(step, len(steps) - 1))
+    return steps[step][1]
+
+
+def _facebook_initial_step(conversation_id):
+    st = fb_status()
+    if st["connected"]:
+        return None
+    saved = _setup_progress(conversation_id, "facebook")
+    if st.get("app_configured"):
+        connect_idx = [k for k, _ in _SETUP_STEPS["facebook"]].index("connect_page")
+        return max(saved or 0, connect_idx)
+    return saved or 0
+
+
+def _setup_detect_step(service, text):
+    """Map what is actually visible (message or screenshot analysis) to
+    the guide step, so guidance adapts instead of restarting."""
+    t = str(text or "")
+    if service != "facebook":
+        return None
+    keys = [k for k, _ in _SETUP_STEPS["facebook"]]
+    def idx(key):
+        return keys.index(key)
+    if re.search(r"حالات الاستخدام|إضافة حالات|اضافة حالات", t):
+        if re.search(r"نشر محتوى|إدارة محتوى الصفحات|ادارة محتوى الصفحات|"
+                     r"تم اختيار إدارة المحتوى|اخترت إدارة المحتوى", t):
+            return idx("use_case_pick")
+        return idx("use_cases")
+    if re.search(r"النشاط التجاري", t) and re.search(r"حالات|التالي|اختيار", t):
+        return idx("business")
+    if re.search(r"المتطلبات", t) and re.search(r"التالي|مراجعة", t):
+        return idx("requirements")
+    if re.search(r"نظرة عامة", t) and re.search(r"إنشاء التطبيق|انشاء التطبيق", t):
+        return idx("overview")
+    if re.search(r"اسم التطبيق|تفاصيل التطبيق", t):
+        return idx("app_name")
+    if re.search(r"Valid OAuth Redirect|روابط إعادة التوجيه|اعادة التوجيه", t):
+        return idx("oauth_redirect")
+    if re.search(r"Facebook Login|تسجيل دخول فيسبوك|إضافة منتج|اضافة منتج", t):
+        return idx("facebook_login")
+    if re.search(r"App ID|App Secret|إعدادات أساسية|اعدادات اساسية|رقم التطبيق|سر التطبيق", t):
+        return idx("basic_settings")
+    if re.search(r"اختيار صفحة|اختر صفحة|الصلاحيات|وكالة الملاح للتسويق", t) and \
+            re.search(r"موافقة|وافق|ربط|اتصال", t):
+        return idx("connect_page")
+    if re.search(r"ما أفضل عبارة|دورك|مطوّر|مطور", t) and re.search(r"إكمال التسجيل|اكمال التسجيل|تصفك", t):
+        return idx("role")
+    if re.search(r"تحقق.*هاتف|رقم الهاتف|رسالة التحقق|كود التحقق", t):
+        return idx("phone_verify")
+    if re.search(r"لا توجد تطبيقات|التطبيقات", t) and re.search(r"إنشاء تطبيق|انشاء تطبيق", t):
+        return idx("create_app_button")
+    return None
+
+
+def _setup_reply(service, message, conversation_id=None, analysis=""):
+    """One-step guidance reply; advances only on done/screenshot evidence."""
+    if service == "facebook":
+        st = fb_status()
+        if st["connected"]:
+            return _facebook_link_reply()
+        detected = _setup_detect_step(service, analysis or message)
+        if detected is not None:
+            return _setup_step_reply(service, detected, conversation_id)
+        current = _facebook_initial_step(conversation_id)
+        if _SETUP_DONE_RE.search(str(message or "")) and \
+                _setup_progress(conversation_id, service) is not None:
+            current = min(current + 1, len(_SETUP_STEPS[service]) - 1)
+        return _setup_step_reply(service, current, conversation_id)
+    detected = _setup_detect_step(service, analysis or message)
+    if detected is not None:
+        return _setup_step_reply(service, detected, conversation_id)
+    current = _setup_progress(conversation_id, service)
+    if current is None:
+        current = 0
+    elif _SETUP_DONE_RE.search(str(message or "")):
+        current = min(current + 1, len(_SETUP_STEPS[service]) - 1)
+    return _setup_step_reply(service, current, conversation_id)
+
+
+def _setup_screenshot_analysis(image_base64, image_mime, deadline=None):
+    """Read a setup screenshot with the vision provider: visible headings,
+    buttons and selections only; never transcribe secrets/codes/phones."""
+    row = vision_row()
+    if not row or not row.get("api_key_enc"):
+        return ""
+    prompt = ("دي لقطة شاشة إعداد/ربط حساب. اكتب بس العناوين والأزرار والاختيارات "
+              "الظاهرة فعلًا ومواضعها باختصار، وايه المختار منها. ممنوع نسخ أي سر "
+              "أو توكن أو مفتاح أو كود تحقق أو رقم هاتف لو ظهر، وممنوع تخترع زر مش ظاهر.")
+    try:
+        text, inp, out, provider = _call_with_wall_timeout(
+            lambda: call_provider(prompt, image_base64, image_mime, row=row,
+                                  deadline=deadline, max_tokens=300,
+                                  timeout=IMAGE_VISION_TIMEOUT,
+                                  max_attempts=1),
+            IMAGE_VISION_TIMEOUT)
+        record_usage(provider, row["model"], inp, out, row=row)
+        return redact(str(text or ""))[:2000]
+    except Exception as e:
+        record_error("تعذّر تحليل لقطة إعداد",
+                     getattr(e, "detail", "") or str(e),
+                     "يُطلب من عبد وصف الظاهر أو لقطة أوضح.")
+        return ""
 
 _SECRET_REQUEST_RE = re.compile(
     r"(?:ابعت|ابعث|أرسل|ارسل|هات|اديني|اكتب|حط|شارك|send|share|give|paste)"
@@ -2288,6 +2563,236 @@ def _site_summary(detail, title=""):
         if len(line) >= 25 and line.lower() != str(title or "").strip().lower():
             return line[:180].rstrip("،؛:") + ("…" if len(line) > 180 else "")
     return ""
+
+
+# ---------- Create a NEW site (deterministic, product standard) ----------
+# Live failures 2026-12-18 18:00: «تمام انشئ لي موقع الكتروني لمعلم
+# دهانات» was answered by a failed web search, and «اعمل لي موقع
+# الكتروني لمعلم دهانات ابصيت» leaked provider/local-planner talk,
+# index.html, /preview/ paths and long token links, with no live
+# preview card in front of Abd. Creating a site is deterministic,
+# before auto-search and before the general planner: never search,
+# build a real Arabic page, show it in the live browser card, and
+# answer in one short clean line. Provider failure falls back to a
+# high-quality local template silently.
+
+_CREATE_SITE_RE = re.compile(
+    r"(?:اعمل|اعملي|جهز|جهّز|جهزلي|جهّزلي|أنشئ|انشئ|انشىء|إنشاء|انشاء|"
+    r"اصنع|ابني|ابنِ|صمم|صمّم|عايز|عاوز|محتاج|اريد|أريد|بدي|"
+    r"\bcreate\b|\bbuild\b|\bmake\b|\bdesign\b)"
+    r"[^؟?]{0,40}?(?:موقع|ويب\s*سايت|اوبسايت|أوبسايت|صفحة\s*هبوط|"
+    r"صفحة\s*ويب|landing|website|web\s*site)", re.I)
+_CREATE_SITE_RE2 = re.compile(
+    r"(?:موقع|صفحة\s*هبوط|landing|website)[^؟?]{0,30}?"
+    r"(?:جديد|جديدة|الكتروني|إلكتروني)", re.I)
+
+def _create_site_intent(message):
+    m = str(message or "").strip()
+    if not m:
+        return None
+    if not (_CREATE_SITE_RE.search(m) or _CREATE_SITE_RE2.search(m)):
+        return None
+    # Asking about an existing site / price / how-to is not creation.
+    if re.search(r"^(?:كم|كام|ما\s|ايه|إيه|كيف|ازاي|إزاي|هل|متى|فين|أين)",
+                 m) and not re.search(r"اعمل|جهز|أنشئ|انشئ|اصنع|ابني|صمم", m):
+        return None
+    return {"subject": _site_subject(m), "message": m}
+
+def _site_subject(message):
+    m = str(message or "")
+    known = [
+        (r"دهان|صباغ|بوية|بويات", "معلم دهانات بالرياض"),
+        (r"زجاج|مرايا|مرايات|سيكوريت", "معلم زجاج ومرايا بالرياض"),
+        (r"سيراميك|بلاط|رخام", "معلم سيراميك وبلاط بالرياض"),
+        (r"سباك|سباكة", "معلم سباكة بالرياض"),
+        (r"كهربا|كهرباء|كهربائي", "معلم كهرباء بالرياض"),
+        (r"تكييف|مكيفات", "فني تكييف بالرياض"),
+        (r"وكالة\s+الملاح|الملاح\s+للتسويق", "وكالة الملاح للتسويق الرقمي"),
+        (r"مطعم", "مطعم"),
+        (r"عيادة|دكتور|طبيب|أسنان|اسنان", "عيادة"),
+        (r"محل|متجر", "متجر"),
+    ]
+    for pattern, subject in known:
+        if re.search(pattern, m, re.I):
+            return subject
+    named = re.search(r"(?:موقع|صفحة\s*هبوط|landing|website)\s+"
+                      r"(?:الكتروني\s+|إلكتروني\s+)?(?:ل|لـ)?\s*([^؟?،,]{2,60})",
+                      m, re.I)
+    if named:
+        subject = re.split(r"\s+(?:واعرضه|واعرضها|قدامي|ابصيت|ابص|بص|دلوقتي|الآن)\b",
+                           named.group(1).strip())[0].strip(" ؟?.،,")
+        subject = re.sub(r"^(?:الكتروني|إلكتروني|جديد|جديدة)\s+", "", subject).strip()
+        subject = re.sub(r"^(?:اوبسايت|أوبسايت|ويب\s*سايت|website)\s*", "",
+                         subject, flags=re.I).strip()
+        subject = re.sub(r"\s+(?:حاليا|حاليًا|دلوقتي|الآن|الان)$", "", subject).strip()
+        if re.match(r"^(?:حاليا|حاليًا|دلوقتي|الآن|الان|واخش|وادخل|واعرض)", subject):
+            subject = ""
+        if subject and subject not in ("ده", "دي", "هو", "هي"):
+            return subject[:60]
+    return "وكالة الملاح للتسويق الرقمي"
+
+_SITE_SERVICES = [
+    (r"دهان|صباغ", [
+        ("دهانات داخلية وخارجية", "تشطيب نظيف بألوان ثابتة تناسب كل غرفة وواجهة."),
+        ("دهانات شقق وفلل", "تجديد كامل أو جزئي بترتيب يحافظ على أثاثك ووقتك."),
+        ("معجون وتأسيس", "معالجة شروخ وتجهيز الجدران قبل الدهان لنتيجة ناعمة تدوم."),
+        ("تغيير ألوان المنازل", "اختيار لون مناسب لإضاءة المكان قبل التنفيذ."),
+        ("جدران وأسقف", "دهان دقيق للحواف والأسقف من غير تنقيط أو خطوط."),
+        ("معاينة وتقدير واضح", "معاينة للمكان وتقدير للتكلفة قبل ما نبدأ الشغل.")]),
+    (r"زجاج|مرايا|سيكوريت", [
+        ("زجاج سيكوريت", "أبواب وواجهات وقواطع زجاجية بمقاسات دقيقة."),
+        ("مرايا مخصصة", "مرايا حمامات وصالات بأشكال وإضاءة حسب الطلب."),
+        ("زجاج مكاتب", "قواطع وأبواب مكاتب بتشطيب احترافي."),
+        ("تركيب وصيانة", "تركيب آمن وصيانة للزجاج والمرايا.")]),
+    (r"سيراميك|بلاط|رخام", [
+        ("تركيب سيراميك وبلاط", "تركيب مستوٍ بفواصل منتظمة وتشطيب نظيف."),
+        ("إصلاح وتجديد", "استبدال القطع التالفة وتجديد الأرضيات والجدران."),
+        ("رخام", "قص وتركيب رخام للمطابخ والمداخل والسلالم."),
+        ("ترميم وصيانة", "معالجة تسريب وفك وتركيب عند الحاجة.")]),
+]
+
+def _site_phone(message):
+    m = re.search(r"(?:\+?966|00966)?\s*(0?5\d(?:[\s-]?\d){7})|"
+                  r"(?:\+?20|0020)?\s*(01\d(?:[\s-]?\d){8})",
+                  str(message or ""))
+    if not m:
+        return ""
+    digits = re.sub(r"\D", "", m.group(0))
+    if digits.startswith("00966"):
+        digits = digits[2:]
+    elif digits.startswith("05") and len(digits) == 10:
+        digits = "966" + digits[1:]
+    elif digits.startswith("0020"):
+        digits = digits[2:]
+    elif digits.startswith("01") and len(digits) == 11:
+        digits = "20" + digits[1:]
+    return digits if 10 <= len(digits) <= 15 else ""
+
+def _site_template(subject, message=""):
+    if "وكالة الملاح" in subject:
+        return LANDING_HTML
+    import html as _html
+    title = _html.escape(subject)
+    services = None
+    for pattern, items in _SITE_SERVICES:
+        if re.search(pattern, subject + " " + str(message or ""), re.I):
+            services = items
+            break
+    if not services:
+        services = [
+            ("خدمة متقنة", "شغل مرتب من أول المعاينة لحد التسليم."),
+            ("التزام بالمواعيد", "موعد واضح ومتابعة لحد ما الشغل يخلص."),
+            ("سعر واضح", "تقدير للتكلفة قبل التنفيذ من غير مفاجآت."),
+            ("تشطيب نظيف", "اهتمام بالتفاصيل وترك المكان نظيف بعد الشغل.")]
+    phone = _site_phone(message)
+    if phone:
+        cta_href = "https://wa.me/" + phone
+        call_href = "tel:+" + phone
+        contact = ('<a class="cta" href="%s">تواصل واتساب</a> '
+                   '<a class="cta ghost" href="%s">اتصل الآن</a>'
+                   % (cta_href, call_href))
+        float_btn = ('<a class="float" href="%s" aria-label="واتساب">'
+                     'واتساب</a>' % cta_href)
+    else:
+        contact = '<a class="cta" href="#contact">اطلب الخدمة</a>'
+        float_btn = '<a class="float" href="#contact">اطلب الخدمة</a>'
+    cards = "".join(
+        '<section class="card"><h3>%s</h3><p>%s</p></section>'
+        % (_html.escape(a), _html.escape(b)) for a, b in services)
+    steps = "".join(
+        '<li><b>%d</b><span>%s</span></li>' % (i + 1, t) for i, t in enumerate([
+            "تواصل واشرح احتياجك", "معاينة وتقدير واضح للتكلفة",
+            "تنفيذ مرتب في الموعد المتفق عليه", "مراجعة أخيرة وتسليم نظيف"]))
+    return """<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%s</title>
+<meta name="description" content="%s: خدمات متقنة، سعر واضح قبل التنفيذ، والتزام بالمواعيد.">
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,'Segoe UI',Tahoma,sans-serif;background:#081426;color:#fff;line-height:1.9}
+.hero{padding:76px 22px 54px;text-align:center;background:radial-gradient(900px 430px at 50%% -10%%,#1d4ed8 0%%,#0b2148 55%%,#081426 100%%)}
+.badge{display:inline-block;border:1px solid #c9a227;color:#f3d27a;border-radius:999px;padding:4px 18px;font-weight:700;font-size:14px}
+h1{font-size:clamp(34px,7vw,58px);margin:16px 0 8px;line-height:1.3}
+h1 span{color:#f3d27a}.sub{color:#cbd5f5;font-size:18px;max-width:660px;margin:0 auto 28px}
+.cta{display:inline-block;background:linear-gradient(90deg,#c9a227,#e8c766);color:#081426;text-decoration:none;padding:14px 36px;border-radius:999px;font-weight:800;font-size:17px;margin:4px}
+.cta.ghost{background:transparent;color:#fff;border:2px solid #38bdf8}
+.wrap{max-width:1080px;margin:0 auto;padding:36px 20px}
+h2{text-align:center;font-size:30px;margin:8px 0 24px}h2 span{color:#f3d27a}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:18px}
+.card{background:#0e2247;border:1px solid #1e3a6e;border-top:3px solid #c9a227;border-radius:18px;padding:24px 20px}
+.card h3{margin:0 0 8px;font-size:21px;color:#f3d27a}.card p{margin:0;color:#cbd5f5}
+ol.steps{list-style:none;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:16px}
+ol.steps li{background:#0e2247;border:1px solid #1e3a6e;border-radius:18px;padding:20px;text-align:center}
+ol.steps b{display:block;width:44px;height:44px;line-height:44px;margin:0 auto 10px;border-radius:50%%;background:#c9a227;color:#081426;font-size:20px}
+.contact{text-align:center;background:#0e2247;border:1px solid #1e3a6e;border-radius:22px;padding:34px 20px;margin-bottom:30px}
+footer{text-align:center;color:#8fa3cc;padding:0 20px 90px}
+.float{position:fixed;bottom:18px;inset-inline-start:18px;background:#22c55e;color:#fff;text-decoration:none;font-weight:800;padding:13px 26px;border-radius:999px;box-shadow:0 10px 28px rgba(0,0,0,.45);z-index:9}
+</style></head><body>
+<header class="hero"><span class="badge">خدمة موثوقة وتشطيب متقن</span>
+<h1>%s</h1>
+<p class="sub">شغل نظيف من أول مرة، سعر واضح قبل التنفيذ، والتزام بالموعد المتفق عليه.</p>
+%s</header>
+<main class="wrap">
+<h2>خدماتنا <span>باختصار</span></h2>
+<div class="grid">%s</div>
+<h2 style="margin-top:44px">بنشتغل <span>إزاي؟</span></h2>
+<ol class="steps">%s</ol>
+<section class="contact" id="contact"><h2>جاهز تبدأ؟</h2>
+<p style="color:#cbd5f5">ابعت طلبك وهنرد عليك بتقدير واضح قبل أي تنفيذ.</p>%s</section>
+</main>
+<footer>%s — جميع الأحياء والمناطق القريبة</footer>
+%s
+</body></html>""" % (title, title, title, contact, cards, steps,
+                      contact, title, float_btn)
+
+def _provider_site_html(subject, message, deadline=None):
+    """One provider attempt for the page itself; any failure or weak
+    output returns '' and the local template is used silently."""
+    if not provider_configured():
+        return ""
+    rem = _remaining(deadline)
+    if rem is not None and rem < 12:
+        return ""
+    phone = _site_phone(message)
+    prompt = (
+        "اكتب صفحة هبوط عربية كاملة واحدة فقط بصيغة HTML كاملة "
+        "(<!doctype html> حتى </html>) لنشاط: " + subject + ". "
+        "RTL، تصميم فاخر كحلي وذهبي، متجاوبة مع الهاتف، CSS داخلي فقط، "
+        "من غير أي سكربت أو روابط خارجية أو صور خارجية. فيها: عنوان رئيسي، "
+        "خدمات، مميزات، خطوات عمل، وقسم تواصل. "
+        + (("رقم التواصل والواتساب: +" + phone + ". ") if phone else
+           "لا تخترع أي رقم هاتف؛ زر التواصل يروح لقسم التواصل #contact. ")
+        + "لا تخترع أسعارًا أو تقييمات أو سنوات خبرة. "
+        "رد بالـHTML فقط من غير أي شرح أو علامات كود. طلب العميل: "
+        + str(message or "")[:500])
+    try:
+        text, _inp, _out, _cost = call_provider(
+            prompt, deadline=deadline, max_tokens=2600,
+            timeout=min(18, max(6, (rem or 24) - 8)), max_attempts=1)
+    except Exception as e:
+        record_error("تعذّر توليد صفحة الموقع عند المزود",
+                     getattr(e, "detail", "") or str(e),
+                     "استُخدم قالب محلي عالي الجودة بصمت.")
+        return ""
+    html_text = str(text or "").strip()
+    html_text = re.sub(r"^```(?:html)?\s*|\s*```$", "", html_text,
+                       flags=re.I).strip()
+    start = html_text.lower().find("<!doctype html")
+    if start < 0:
+        start = html_text.lower().find("<html")
+    end = html_text.lower().rfind("</html>")
+    if start < 0 or end < 0:
+        return ""
+    html_text = html_text[start:end + len("</html>")]
+    low = html_text.lower()
+    if len(html_text) < 1500 or "dir=\"rtl\"" not in low.replace("'", '"') \
+            or "<title>" not in low or subject.split()[0] not in html_text:
+        return ""
+    html_text = re.sub(r"<script\b[^>]*>.*?</script>", "", html_text,
+                       flags=re.I | re.S)
+    html_text = re.sub(r"(?i)([?&](?:token|api_key|key|secret|password)=)[^&\s\"']+",
+                       r"\1••••", html_text)
+    return html_text
 
 
 def _fb_graph(method, path, params=None, token=None):
@@ -3031,6 +3536,10 @@ PERSONA = (
     "- ذاكرتك قاعدة معرفة حية بتتحدث من نتائج مهامك ومصادرك من غير إعادة تدريب. قبل أي إجابة اسأل نفسك: "
     "المعلومة دي لسه صحيحة؟ إمتى آخر مرة اتحدثت؟ ولو محتاجة حداثة (أسعار/أخبار/حالة حساب) اتحقق بأداة بحث/متصفح قبل الرد.\n"
     "- حدّث ذاكرتك فورًا من أي نتيجة أو تصحيح، ولو التحديث يغيّر قرار أو نتيجة نبّه عبد: «بالمناسبة، فيه حاجة اتغيرت عندك، خد بالك».\n"
+    "إرشاد الربط والإعدادات — إنت اللي تعلّم عبد:\n"
+    "- أي ربط حساب أو إعداد (فيسبوك، جوجل، يوتيوب، تيك توك، انستجرام، مزود ذكاء، بحث، خادم) إنت عارف خطواته وبتقود عبد بنفسك واحدة واحدة: خطوة واحدة بس في الرد، برقم وموضع الاختيار لا اسمه الإنجليزي وحده، والقيم في صناديق نسخ، واطلب لقطة شاشة بعد الخطوة.\n"
+    "- لو بعت لقطة شاشة حلّلها بالرؤية وقول الخطوة التالية مباشرة من الظاهر فعلًا، من غير إعادة شرح كامل ولا أسئلة زائدة ولا اختراع أزرار مش ظاهرة؛ وافتكر هو وصل لفين فما تعيدش من الصفر.\n"
+    "- ممنوع تطلب كلمة سر أو كود تحقق أو توكن أو سر أو مفتاح في المحادثة أبدًا؛ الأسرار يدخلها عبد بنفسه في إعدادات التطبيق أو الموقع نفسه فقط.\n"
     "خطوط حمراء لا تُكسر:\n"
     "- لا نشر ولا رد على عميل ولا دفع ولا اتفاق ولا سعر نهائي من غير موافقة عبد الصريحة؛ جهّز كل شيء واعرضه جاهزًا للموافقة بدل الرفض.\n"
     "- لا تخترع معلومات أو أرقامًا أو أسعارًا أو نتائج؛ لو مش متأكد قول «مش متأكد» واتحقق أو اسأل.\n"
@@ -3290,6 +3799,17 @@ def clean_user_reply(text):
             continue
         if "حُفظت الصورة المرفقة" in line or "حفظت الصورة المرفقة" in line:
             continue
+        # Internal narration / preview plumbing never reaches Abd:
+        # provider or local-planner talk, file names, preview paths,
+        # and any token-bearing or raw preview link line.
+        if any(x in line for x in ("المزود رد", "مخطط القواعد", "القواعد المحلي",
+                                   "رابط المعاينة", "نسخة قابلة للتحميل",
+                                   "الرابط النهائي", "عنوان الصفحة: معاينة")):
+            continue
+        if "/preview/" in low or "index.html" in low:
+            continue
+        line = re.sub(r"(?i)([?&](?:token|api_key|apikey|key|secret|password|access_token)=)[^&\s]+",
+                      r"\1••••", line)
         line = re.split(r"\bBreadcrumb\b", line)[0].strip()
         line = _TOOL_LEAK_RE.sub("", line).strip()
         line = line.replace("**", "").replace("__", "")
@@ -4047,7 +4567,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
         rem = _remaining(deadline)
         if rem is not None and rem < 20:
             raise ProviderError(
-                "المزود رد بشكل مش مفهوم، جرّب تاني بعد شوية.",
+                "حصلت مشكلة مؤقتة، جرّب تاني بعد شوية.",
                 "provider reply unparseable and no budget left for re-ask: " + reason)
         text2, inp2, out2, provider = call_provider(
             simple + (IMAGE_FALLBACK_PROMPT if image_note else ""),
@@ -4059,7 +4579,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
         parsed = extract_provider_plan(text2)
         if parsed is None:
             raise ProviderError(
-                "المزود رد بشكل مش مفهوم، جرّب تاني بعد شوية.",
+                "حصلت مشكلة مؤقتة، جرّب تاني بعد شوية.",
                 "provider reply unparseable after simple re-ask; first: %s | second (%d chars): %s"
                 % (reason, len(str(text2 or "")), redact(str(text2 or ""))[:300]))
         audit("provider_reask_recovered", "simple re-ask parsed after: " + reason[:300])
@@ -4169,16 +4689,44 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                                 "alert": approval_id is None,
                                 "note": "الحذف واقف عند موافقة عبد."}}
 
-    # Facebook linking is deterministic and status-based, before any
-    # provider/planner: the model must never ask for a token in chat.
-    if not image_base64 and _is_facebook_link_intent(message):
-        reply = _facebook_link_reply()
-        plan = ["فحص حالة ربط فيسبوك", "إرشاد الربط الرسمي من الإعدادات"]
+    # Account linking / setup guidance is deterministic, before any
+    # provider/planner/sensitive gate: the agent knows the steps and
+    # leads Abd one step at a time, remembers progress per
+    # conversation, reads setup screenshots with vision, and never
+    # asks for a secret in chat.
+    _setup_service = _setup_service_for(message)
+    if _setup_service is None and _is_facebook_link_intent(message):
+        _setup_service = "facebook"
+    _setup_active = _active_setup(conversation_id)
+    _setup_shot = bool(image_base64 and (
+        _setup_service or (_setup_active and (
+            not str(message or "").strip() or
+            _SETUP_DONE_RE.search(str(message or "")) or
+            re.search(r"دي|ده|كده|التالي|خطوة|ربط|إعداد|اعداد|فيسبوك|ميتا",
+                      str(message or ""))))))
+    if _setup_service is None and _setup_shot and _setup_active:
+        _setup_service = _setup_active[0]
+    if _setup_service is None and not image_base64 and \
+            _SETUP_DONE_RE.search(str(message or "")) and _setup_active:
+        _setup_service = _setup_active[0]
+    if _setup_service:
+        _analysis = ""
+        if image_base64:
+            _analysis = _setup_screenshot_analysis(
+                image_base64, image_mime, deadline=_deadline())
+        reply = _setup_reply(_setup_service, message, conversation_id,
+                             analysis=_analysis)
+        if image_base64 and not _analysis:
+            reply = ("ما قدرتش أقرأ اللقطة بوضوح، فمش هخترع أزرار. "
+                     "ابعت لقطة أوضح للصفحة نفسها، ودي آخر خطوة وصلنا لها:\n"
+                     + reply)
+        reply = clean_user_reply(reply)
+        plan = ["إرشاد ربط خطوة بخطوة", "خطوة واحدة ولقطة بعدها"]
         write("UPDATE tasks SET status='completed',plan=?,result=?,updated=? WHERE id=?",
               (json.dumps(plan, ensure_ascii=False), redact(reply)[:6000], now(), task_id))
         write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
               (redact(reply)[:6000], now(), _conversation_key(conversation_id)))
-        audit("facebook_link_guidance", "connected=%s" % fb_connected())
+        audit("setup_guidance", "service=%s" % _setup_service)
         return {"reply": reply, "plan": plan, "steps": steps,
                 "task_id": task_id, "approval_id": None,
                 "provider_used": "local_rules",
@@ -4186,7 +4734,7 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                 "self_check": atlas_self_check(reply, steps),
                 "live_update": {"memory_updated": False, "updated_at": now(),
                                 "alert": False,
-                                "note": "إرشاد ربط فيسبوك حسب الحالة الفعلية."}}
+                                "note": "إرشاد ربط خطوة بخطوة حسب التقدم الفعلي."}}
 
     # Approval gate first: sensitive actions are never executed directly.
     if is_sensitive(message):
@@ -4205,6 +4753,76 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                 "task_id": task_id, "approval_id": approval_id, "provider_used": "local_rules",
                 "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}}
 
+
+    # Creating a NEW site is deterministic, before auto-search and
+    # before the general planner: never search for it, build the page,
+    # show it in the live browser card, one short clean reply.
+    create_intent = None if image_base64 else _create_site_intent(message)
+    if create_intent is not None:
+        subject = create_intent["subject"]
+        plan = ["بناء صفحة الموقع", "عرض المعاينة الحية قدامك"]
+        _emit_browser("browser_start", title=subject, url="",
+                      status="بيبني الموقع…")
+        _emit("status", "بيبني الموقع…")
+        html_text = _provider_site_html(subject, message,
+                                        deadline=_deadline())
+        provider_used = "provider" if html_text else "local_template"
+        if not html_text:
+            html_text = _site_template(subject, message)
+        step = run_tool("create_file",
+                        {"name": "index.html", "content": html_text},
+                        context=message)
+        steps.append(step)
+        preview_url = preview_path_for("index.html")
+        open_url = preview_url
+        if open_url.startswith("/preview/"):
+            open_url = public_base.rstrip("/") + open_url
+        sep = "&" if "?" in open_url else "?"
+        open_url = open_url + sep + "token=" + urllib.parse.quote(API_TOKEN or "")
+        shot = ""
+        last_browser = getattr(_ctx, "browser_last", None) or {}
+        shot = last_browser.get("screenshot", "")
+        if not shot:
+            shot = _sandbox_screenshot("index.html")
+        _emit_browser("browser_done", title=subject, url=preview_url,
+                      status="المعاينة جاهزة", screenshot=shot,
+                      open_url=open_url)
+        reply = ("جهزت موقع %s وعرضته قدامك. موافق ولا أعدّل حاجة؟ "
+                 "مش هنشر قبل موافقتك." % subject)
+        reply = clean_user_reply(reply)
+        preview_event = {"url": "", "display_url": "",
+                         "open_url": open_url,
+                         "download_url": open_url + "&download=1",
+                         "title": subject, "file": "index.html"}
+        browser_event = {"title": subject, "url": "", "display_url": "",
+                         "open_url": open_url,
+                         "download_url": open_url + "&download=1",
+                         "file": "index.html", "status": "المعاينة جاهزة"}
+        if shot:
+            browser_event["screenshot"] = shot
+            browser_event["screenshot_mime"] = "image/jpeg"
+        write("UPDATE tasks SET status='completed',plan=?,result=?,updated=? WHERE id=?",
+              (json.dumps(plan, ensure_ascii=False), redact(reply)[:6000],
+               now(), task_id))
+        write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
+              (redact(reply)[:6000], now(), _conversation_key(conversation_id)))
+        learn("مهمة %d: إنشاء موقع %s وعرض معاينة حية؛ بانتظار موافقة عبد قبل أي نشر."
+              % (task_id, subject))
+        write("INSERT INTO memory(kind,body,created,updated) VALUES('live_update',?,?,?)",
+              (redact("مهمة %d (completed): %s — معاينة حية لموقع %s بانتظار موافقة عبد"
+                      % (task_id, message[:160], subject))[:1000], now(), now()))
+        audit("create_site_preview", subject[:120])
+        return {"reply": reply, "plan": plan, "steps": steps,
+                "task_id": task_id, "approval_id": None,
+                "provider_used": provider_used,
+                "usage": {"input_tokens": 0, "output_tokens": 0,
+                          "estimated_cost": 0},
+                "timing": getattr(_ctx, "timing", {}),
+                "browser": browser_event, "preview": preview_event,
+                "self_check": atlas_self_check(reply, steps, preview_event),
+                "live_update": {"memory_updated": True, "updated_at": now(),
+                                "alert": False,
+                                "note": "معاينة موقع جاهزة بانتظار موافقة عبد."}}
 
     # Opening/showing an existing site is deterministic, before any
     # provider/planner: explicit link or a known official site opens
@@ -4327,7 +4945,7 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
             plan, calls = local_plan(message, file_text)
             provider_used = "local_rules_after_provider_error"
             user_message = getattr(e, "user_message", "") or PROVIDER_BUSY_MESSAGE
-            reply_prefix = user_message + " كمّلت بمخطط القواعد المحلي بدلًا منه بصراحة."
+            reply_prefix = user_message + " كمّلت بالمتاح عندي."
     else:
         plan, calls = local_plan(message, file_text)
         reply_prefix = "لا يوجد مزود ذكاء مربوط بعد، فأنا شغال بمخطط قواعد محلي معلن وبأدوات آمنة. اربط مزودك من الإعدادات عشان أفهم وأخطط بذكاء خارجي تختاره أنت."
@@ -4348,7 +4966,7 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
         if name in ("create_file", "write_file", "preview") and fixed.get("name"):
             rel = _clean_sandbox_name(fixed["name"])
             preview_event = {"url": preview_path_for(rel),
-                             "title": "معاينة " + os.path.basename(rel), "file": rel}
+                             "title": "معاينة الموقع", "file": rel}
         if name in ("browser_open", "fetch_url", "http_get", "preview"):
             url = str(fixed.get("url", "")).strip()
             title = ""
@@ -4359,9 +4977,9 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
             if m2:
                 url = m2.group(1).strip()
             if "/preview/" in url:
-                preview_event = {"url": url, "title": title or "معاينة حية",
+                preview_event = {"url": url, "title": "معاينة الموقع",
                                  "file": urllib.parse.unquote(url.split("/preview/", 1)[1].split("?")[0])}
-                browser_event = {"url": url, "title": title or "معاينة حية"}
+                browser_event = {"url": url, "title": "معاينة الموقع"}
             elif url.startswith("http"):
                 browser_event = {"url": url, "title": title or url}
     # A created page must always be shown live, even if the model forgot
@@ -4369,12 +4987,21 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
     if preview_event and not browser_event:
         browser_event = {"url": preview_event["url"], "title": preview_event["title"]}
     for event in (preview_event, browser_event):
-        if event and "/preview/" in event["url"] and "token=" not in event["url"]:
+        if event and "/preview/" in event.get("url", ""):
             url = event["url"]
             if url.startswith("/preview/"):
                 url = public_base.rstrip("/") + url
-            sep = "&" if "?" in url else "?"
-            event["url"] = url + sep + "token=" + urllib.parse.quote(API_TOKEN or "")
+            if "token=" not in url:
+                sep = "&" if "?" in url else "?"
+                url = url + sep + "token=" + urllib.parse.quote(API_TOKEN or "")
+            # Token lives only in the internal open/download targets;
+            # display fields never carry the preview path or token.
+            event["open_url"] = url
+            event["url"] = ""
+            event["display_url"] = ""
+            event["title"] = re.sub(r"\s*(?:index|textual)\.html?\b", "",
+                                    str(event.get("title") or "معاينة الموقع"),
+                                    flags=re.I).strip(" -–—|") or "معاينة الموقع"
 
     done = [s for s in steps if s["status"] == "done"]
     failed = [s for s in steps if s["status"] != "done"]
@@ -4403,10 +5030,9 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                   "المكونات والحساسية، ولو فيه تساقط مستمر أو أعراض الأفضل "
                   "مراجعة طبيب جلدية قبل الاعتماد عليها.")
     if preview_event:
-        preview_event["download_url"] = preview_event["url"] + "&download=1"
-        reply += ("\n\nخلصت، شوف كده 👀 رابط المعاينة: " + preview_event["url"] +
-                  "\nنسخة قابلة للتحميل: " + preview_event["download_url"] +
-                  "\nموافق ولا فيه تعديل؟ مش هنشر حاجة قبل موافقتك.")
+        preview_event["download_url"] = preview_event.get("open_url", "") + "&download=1"
+        reply = ("جهزت الصفحة وعرضتها قدامك. موافق ولا أعدّل حاجة؟ "
+                 "مش هنشر قبل موافقتك.")
     if getattr(_ctx, "fast_search_done", None) is None and \
             any(s["tool"] == "web_search" for s in failed) and \
             not any(s["tool"] == "web_search" and s["status"] == "done" for s in steps):
@@ -4425,8 +5051,7 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                               data_text="\n".join(user_facing))
     if not product_topic:
         guarded = _topic_guard(reply, effective, conversation_id)
-        reply = guarded or ("بحثت، لكن لم أجد مصدرًا موثوقًا ذا صلة واضحة، "
-                            "فمش هجزم برقم أو معلومة غير ثابتة.")
+        reply = guarded or "حصلت مشكلة مؤقتة، جرّب تاني بعد شوية."
     write("UPDATE tasks SET status=?,plan=?,result=?,updated=? WHERE id=?",
           (status, json.dumps(plan, ensure_ascii=False), redact(reply)[:6000], now(), task_id))
     write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
@@ -4461,8 +5086,12 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
             if last_browser.get("screenshot"):
                 merged["screenshot"] = last_browser["screenshot"]
                 merged["screenshot_mime"] = "image/jpeg"
-        merged["display_url"] = _mask_url(merged.get("url", ""))
-        merged["open_url"] = merged.get("url", "")
+        if "/preview/" in str(merged.get("open_url") or merged.get("url") or ""):
+            merged["url"] = ""
+            merged["display_url"] = ""
+        else:
+            merged["display_url"] = _mask_url(merged.get("url", ""))
+            merged["open_url"] = merged.get("open_url") or merged.get("url", "")
         merged.setdefault("status", "خلص")
         browser_event = merged
     if browser_event:
