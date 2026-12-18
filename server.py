@@ -195,6 +195,16 @@ class ToolError(Exception):
     pass
 
 
+class ProviderError(ToolError):
+    """Provider failure: `user_message` is safe/simple Arabic for the owner;
+    `detail` keeps the technical cause for the (redacted) error log only."""
+
+    def __init__(self, user_message, detail=""):
+        super().__init__(user_message)
+        self.user_message = user_message
+        self.detail = detail or user_message
+
+
 def _check_public_host(hostname):
     try:
         infos = socket.getaddrinfo(hostname, None)
@@ -452,18 +462,57 @@ DEFAULT_BASE = {
 }
 
 
+RETRYABLE_PROVIDER_CODES = (429, 500, 502, 503)
+PROVIDER_BUSY_MESSAGE = "المزود مشغول دلوقتي، جرّب تاني بعد شوية."
+
+
 def _post_json(url, payload, headers, timeout=60):
-    req = urllib.request.Request(
-        url, data=json.dumps(payload).encode("utf-8"), method="POST",
-        headers=dict({"Content-Type": "application/json"}, **headers))
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read(MAX_FETCH).decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as e:
-        body = e.read(2000).decode("utf-8", errors="replace")
-        raise ToolError("مزود الذكاء رد بخطأ HTTP %d: %s" % (e.code, body[:500]))
-    except Exception as e:
-        raise ToolError("فشل الاتصال بمزود الذكاء: %s" % e)
+    """POST to the AI provider. Transient provider errors (429/500/502/503)
+    and connection hiccups are retried twice with a short delay; the owner
+    only ever sees a simple Arabic message, never raw provider JSON."""
+    body_bytes = json.dumps(payload).encode("utf-8")
+    last_detail = ""
+    for attempt in range(3):  # initial try + 2 automatic retries
+        req = urllib.request.Request(
+            url, data=body_bytes, method="POST",
+            headers=dict({"Content-Type": "application/json"}, **headers))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read(MAX_FETCH).decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as e:
+            body = e.read(2000).decode("utf-8", errors="replace")
+            last_detail = "HTTP %d: %s" % (e.code, body[:500])
+            if e.code in RETRYABLE_PROVIDER_CODES and attempt < 2:
+                delay = 1.5 * (attempt + 1)
+                retry_after = (e.headers or {}).get("Retry-After", "")
+                if str(retry_after).strip().isdigit():
+                    delay = min(max(int(retry_after), 1), 5)
+                time.sleep(delay)
+                continue
+            if e.code in RETRYABLE_PROVIDER_CODES:
+                raise ProviderError(PROVIDER_BUSY_MESSAGE, last_detail)
+            if e.code in (401, 403):
+                raise ProviderError(
+                    "المزود رفض المفتاح. راجع مفتاح المزود من الإعدادات.", last_detail)
+            if e.code == 404:
+                raise ProviderError(
+                    "النموذج المضبوط مش متاح عند المزود. راجع اسم النموذج من الإعدادات.",
+                    last_detail)
+            raise ProviderError(
+                "المزود رد بخطأ ومقدرتش أكمل دلوقتي، جرّب تاني بعد شوية.", last_detail)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            last_detail = "connection error: %s" % e
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise ProviderError(PROVIDER_BUSY_MESSAGE, last_detail)
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError(
+                "حصلت مشكلة في الاتصال بالمزود، جرّب تاني بعد شوية.",
+                "%s: %s" % (type(e).__name__, e))
+    raise ProviderError(PROVIDER_BUSY_MESSAGE, last_detail)
 
 
 def call_provider(prompt, image_base64=None, image_mime=None):
@@ -513,7 +562,7 @@ def call_provider(prompt, image_base64=None, image_mime=None):
         usage = data.get("usageMetadata") or {}
         return text, int(usage.get("promptTokenCount", 0)), int(usage.get("candidatesTokenCount", 0)), provider
 
-    raise ToolError("مزود غير مدعوم: %s" % provider)
+    raise ProviderError("المزود المضبوط مش مدعوم. راجع الإعدادات.", "unsupported provider: %s" % provider)
 
 
 def record_usage(provider, model, inp, out):
@@ -592,7 +641,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
     cost = record_usage(provider, row["model"], inp, out)
     match = re.search(r"\{.*\}", text, re.S)
     if not match:
-        raise ToolError("رد المزود ليس JSON صالحًا.")
+        raise ProviderError("المزود رد بشكل مش مفهوم، جرّب تاني بعد شوية.", "provider reply was not valid JSON")
     data = json.loads(match.group(0))
     plan = [str(p) for p in data.get("plan", [])][:10]
     calls = []
@@ -659,10 +708,14 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
                 message, image_base64, image_mime, file_text)
             usage = {"input_tokens": inp, "output_tokens": out, "estimated_cost": cost}
         except Exception as e:
-            record_error("فشل مزود الذكاء", str(e), "راجع المفتاح والنموذج والرصيد؛ استُخدم مخطط القواعد المحلي كبديل معلن.")
+            # Technical detail goes to the redacted error log only; the owner
+            # sees a simple Arabic message, never raw provider JSON.
+            detail = getattr(e, "detail", "") or str(e)
+            record_error("فشل مزود الذكاء", detail, "راجع المفتاح والنموذج والرصيد؛ استُخدم مخطط القواعد المحلي كبديل معلن.")
             plan, calls = local_plan(message, file_text)
             provider_used = "local_rules_after_provider_error"
-            reply_prefix = "مزود الذكاء المضبوط فشل (%s)، فاستخدمت مخطط القواعد المحلي بدلًا منه بصراحة." % e
+            user_message = getattr(e, "user_message", "") or PROVIDER_BUSY_MESSAGE
+            reply_prefix = user_message + " كمّلت بمخطط القواعد المحلي بدلًا منه بصراحة."
     else:
         plan, calls = local_plan(message, file_text)
         reply_prefix = "لا يوجد مزود ذكاء مربوط بعد، فأنا شغال بمخطط قواعد محلي معلن وبأدوات آمنة. اربط مزودك من الإعدادات عشان أفهم وأخطط بذكاء خارجي تختاره أنت."
