@@ -955,6 +955,259 @@ def _search_intent(text):
         return "count"
     return "general"
 
+# ---------- General question-intent layer (all paths) ----------
+# Abd, 2026-12-18: «اوعى تكون بتصلي على الوكيل على قد الرد ده بس...
+# بسال عن حاجه يجيب لي يرد علي على الحاجه اللي انا سالته عليها...
+# جايب لي كل المذكرات ما جاوبنيش على السؤال اصلا». So intent is
+# parsed ONCE, generally, before planning/search/synthesis, and every
+# prompt/template/final reply is held to the same answer contract:
+# answer exactly what was asked, first line, no side totals/background.
+_INTENT_PATTERNS = [
+    ("compare", [r"قارن|مقارنة|الفرق\s+بين|أيهما|ايهما|أفضل.*\bولا\b|احسن.*\bولا\b"]),
+    ("summarize", [r"لخّص|لخص|ملخص|الخلاصة|اختصر"]),
+    ("how", [r"\bكيف\b|\bازاي\b|\bإزاي\b|طريقة\s|خطوات\s|اعملها\s+ازاي"]),
+    ("why", [r"\bليه\b|\bلماذا\b|ايه\s+السبب|إيه\s+السبب|سبب\s"]),
+    ("when", [r"\bمتى\b|\bامتى\b|\bإمتى\b|تاريخ\s|سنة\s+كام|في\s+أي\s+سنة|في\s+اي\s+سنة"]),
+    ("where", [r"\bأين\b|\bاين\b|\bفين\b|مكان\s|عنوان\s"]),
+    ("who", [r"من\s+هم|مين\s+هم|\bمين\b|من\s+هو|من\s+هي|أسماء|اسماء|الأسماء|اسم\s"]),
+    ("count", [r"\bكم\b|\bكام\b|عدد\s|سعر|بكام|ثمن"]),
+    ("yesno", [r"^\s*هل\b|\bهل\s|ينفع\s+ولا|مفيد\s+ولا|كويس\s+ولا|صح\s+ولا|ممكن\s+ولا"]),
+    ("identify", [r"بتاعة\s+ايه|بتاع\s+ايه|دي\s+ايه|ده\s+ايه|ايه\s+ده|إيه\s+ده|ما\s+هذا|لايه|لإيه"]),
+    ("what", [r"\bايه\b|\bإيه\b|ما\s+هو|ما\s+هي|ماذا"]),
+    ("execute", [r"^(اعمل|جهز|جهّز|أنشئ|انشئ|اصنع|ابني|اكتب|انشر|ابعت|أرسل|ارسل|احذف|امسح|جدول|احفظ|صمم|نفّذ|نفذ)\b"]),
+]
+_INTENT_LABELS = {"who": "الأسماء", "count": "العدد بالوحدة المطلوبة",
+                  "when": "التاريخ", "where": "المكان", "why": "السبب",
+                  "how": "الخطوات", "yesno": "نعم أو لا مع سبب قصير",
+                  "compare": "المقارنة", "summarize": "الملخص",
+                  "identify": "ما هو الشيء واستخدامه", "what": "المطلوب",
+                  "execute": "تنفيذ الطلب", "chat": "الرد"}
+_ATTRIBUTE_WORDS = ["سعر", "عدد", "اسم", "أسماء", "تاريخ", "مكان", "عنوان",
+                    "سبب", "طريقة", "مكونات", "فعالية", "استخدام", "نتيجة"]
+_NEGATED_KIND = [
+    ("count", [r"مش\s+(كم|كام|عدد)", r"لا\s+(كم|كام|عدد)",
+               r"مش\s+عايز\s+(ال)?عدد", r"مش\s+عدد"]),
+    ("who", [r"مش\s+(مين|من\s+هم|الأسماء|الاسماء|أسماء)"]),
+    ("when", [r"مش\s+(متى|امتى|التاريخ|تاريخ)"]),
+    ("where", [r"مش\s+(فين|أين|المكان|مكان)"]),
+    ("why", [r"مش\s+(ليه|لماذا|السبب)"]),
+]
+
+
+def _parse_intent(text):
+    """General intent: kind(s), entity, attribute, time/place scope,
+    negated kinds, correction flag. One layer for chat/search/image/
+    tools — never a per-reply patch."""
+    raw = str(text or "").strip()
+    kinds = []
+    for kind, pats in _INTENT_PATTERNS:
+        if any(re.search(p, raw) for p in pats):
+            kinds.append(kind)
+    negated = [k for k, pats in _NEGATED_KIND
+               if any(re.search(p, raw) for p in pats)]
+    # A negated kind is not the ask («من هم مش كم» -> who only), unless
+    # it is also positively asked elsewhere («كم ومن هم» keeps both).
+    positive = [k for k in kinds if k not in negated]
+    if positive:
+        kinds = positive
+    # Execute verbs inside a how-question are not a task («كيف اعمل»).
+    if "how" in kinds and "execute" in kinds:
+        kinds.remove("execute")
+    if "identify" in kinds and "what" in kinds:
+        kinds.remove("what")
+    if not kinds:
+        kinds = ["chat"]
+    # Primary = first non-chat kind in pattern priority, except a
+    # count+who pair keeps count first («كم رئيس... ومن هم»).
+    primary = kinds[0]
+    if set(kinds) >= {"count", "who"}:
+        primary = "count"
+    attribute = next((w for w in _ATTRIBUTE_WORDS if w in raw), "")
+    if "سعر" in raw or "بكام" in raw:
+        attribute = "سعر"
+    unit = ""
+    m = re.search(r"(?:كم|كام)\s+([\w\u0600-\u06FF]+)", raw)
+    if m:
+        unit = m.group(1)
+    elif attribute == "سعر":
+        unit = "سعر"
+    time_scope = ""
+    m = re.search(r"(دلوقتي|اليوم|الآن|الان|حاليًا|حاليا|السنة دي|الشهر ده|"
+                  r"سنة\s*\d{4}|\d{4})", raw)
+    if m:
+        time_scope = m.group(1)
+    place_scope = ""
+    m = re.search(r"في\s+(الرياض|السعودية|مصر|القاهرة|جدة|الدمام|الخليج|"
+                  r"أمريكا|اوروبا|أوروبا)", raw)
+    if m:
+        place_scope = m.group(1)
+    entity = re.sub(
+        r"^(بقول لك|بقولك|قول لي|قولي|ابحث عن|ابحث|دور على|دوّر على)\s+",
+        "", raw)
+    entity = re.sub(r"\b(من هم|مين هم|كم|كام|متى|امتى|إمتى|أين|اين|فين|"
+                    r"ليه|لماذا|كيف|ازاي|إزاي|هل|ايه|إيه)\b", " ", entity)
+    entity = re.sub(r"\s+", " ", entity).strip(" ؟?،.")
+    correction = bool(re.search(r"قصدي|أقصد|اقصد|سؤالي|مش\s+كده|لا\s+مش",
+                                raw)) or bool(negated)
+    return {"kind": primary, "kinds": kinds, "entity": entity[:200],
+            "attribute": attribute, "unit": unit,
+            "time_scope": time_scope, "place_scope": place_scope,
+            "negated": negated, "correction": correction, "raw": raw}
+
+
+def _answer_contract(intent):
+    """The one answer contract carried by every prompt/template."""
+    if isinstance(intent, str):
+        intent = _parse_intent(intent)
+    kind, kinds = intent["kind"], intent["kinds"]
+    rules = {
+        "who": "السؤال عن الأسماء: ابدأ بالأسماء نفسها (الاسم + صفته)، "
+               "وممنوع تبدأ بعدد إجمالي أو خلفية.",
+        "count": "السؤال عن عدد: ابدأ بالعدد بالوحدة المطلوبة بالظبط "
+                 "«%s»، لا بوحدة تانية ولا بإجمالي جانبي." % (intent["unit"] or "المطلوبة"),
+        "when": "السؤال عن تاريخ: ابدأ بالتاريخ/السنة نفسها، بلا خلفية قبلها.",
+        "where": "السؤال عن مكان: ابدأ بالمكان نفسه، بلا خلفية قبلها.",
+        "why": "السؤال عن سبب: ابدأ بالسبب مباشرة (لأن...)، بلا مقدمة.",
+        "how": "السؤال عن طريقة: ابدأ بالخطوات مرقمة قصيرة، بلا مقدمة نظرية.",
+        "yesno": "السؤال بنعم/لا: ابدأ بـ«أيوه» أو «لا» ثم سبب قصير في سطر.",
+        "compare": "السؤال مقارنة: ابدأ بالفرق/الأفضل مباشرة، ثم وجه المقارنة باختصار.",
+        "summarize": "المطلوب ملخص: الخلاصة في أول سطر، بلا إعادة النص كاملًا.",
+        "identify": "المطلوب تعريف الشيء: قل هو إيه وبتاع إيه في أول سطر، "
+                    "وممنوع مكونات/تفاصيل زائدة ما اتطلبتش.",
+        "what": "جاوب المطلوب نفسه في أول سطر مباشرة.",
+        "execute": "المطلوب تنفيذ: نفّذ واعرض النتيجة، بلا شرح جانبي.",
+        "chat": "رد مباشر قصير على اللي اتقال.",
+    }
+    parts = [rules.get(k, rules["what"]) for k in kinds[:2]]
+    if intent["attribute"] == "سعر":
+        parts.append("المطلوب السعر: ابدأ بالسعر والعملة، وممنوع تاريخ "
+                     "تأسيس أو خلفية عن الشركة/المنتج.")
+    if intent["negated"]:
+        parts.append("المستخدم نفى صراحة: %s — ممنوع تجاوب بيه."
+                     % "، ".join(_INTENT_LABELS.get(k, k)
+                                  for k in intent["negated"]))
+    return ("عقد الإجابة الإلزامي: أول سطر يجيب اللي اتسأل عنه بالظبط. "
+            + " ".join(parts)
+            + " ممنوع أعداد إجمالية أو خلفية أو أسماء/تواريخ جانبية إلا "
+              "لو اتطلبت أو لزمت لفهم الإجابة في سطر واحد كحد أقصى.")
+
+
+_BACKGROUND_LEAD = re.compile(
+    r"^(تاريخيًا|تاريخيا|الخلفية|عمومًا|عموما|بشكل عام|منذ عام|تأسست|"
+    r"أُسست|اسست|في البداية|على مدى|عبر التاريخ|يُذكر أن|يذكر أن)")
+_FOUNDING_SENTENCE = re.compile(r"تأسست|أُسست|اسست|منذ عام|في عام \d{4} تأس")
+_TOTAL_COUNT_SENTENCE = re.compile(
+    r"(إجمالي|المجموع|فيه|يوجد|هناك)\s+\d+\s+\w+|"
+    r"\d+\s+(مذكرة|مذكرات|حالة|حالات|عنصر|عناصر)\b")
+_NUMBER_WORDS = ("واحد|اتنين|اثنين|تلاتة|ثلاثة|اربعة|أربعة|خمسة|ستة|"
+                 "سبعة|ثمانية|تسعة|عشرة")
+
+
+def _sentence_has_answer(sentence, intent):
+    """Does this sentence carry the TYPE of answer asked for?"""
+    s = str(sentence or "")
+    kind = intent["kind"]
+    if intent["attribute"] == "سعر":
+        return bool(re.search(r"\d", s) and re.search(
+            r"ريال|جنيه|دولار|يورو|درهم|سعر|بـ?\d", s))
+    if kind == "count":
+        if not re.search(r"\d|" + _NUMBER_WORDS, s):
+            return False
+        unit = intent.get("unit") or ""
+        # A number attached to a DIFFERENT unit is the wrong answer
+        # («كم رئيس» answered «32 مذكرة»).
+        if unit and unit not in s and _TOTAL_COUNT_SENTENCE.search(s):
+            return False
+        return True
+    if kind == "who":
+        return bool(re.search(r"الأسماء|اسماء|:|،", s)) and not \
+            _TOTAL_COUNT_SENTENCE.search(s.split("،")[0])
+    if kind == "when":
+        return bool(re.search(r"\d{4}|\d{1,2}[/-]\d{1,2}|يناير|فبراير|مارس|"
+                              r"أبريل|مايو|يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|"
+                              r"نوفمبر|ديسمبر|اليوم|بكرة|امبارح|سنة|عام", s))
+    if kind == "where":
+        return bool(re.search(r"\bفي\s+\S+|عنوان|بجوار|قرب", s))
+    if kind == "why":
+        return bool(re.search(r"لأن|لان|بسبب|عشان|السبب", s))
+    if kind == "how":
+        return bool(re.search(r"^\s*\d+[.)-]|أول|ثم|بعدين|خطوة|اضغط|افتح|اختر", s))
+    if kind == "yesno":
+        return bool(re.search(r"^\s*(أيوه|ايوه|نعم|لا|لأ|ينفع|ما ينفع|"
+                              r"مفيد|مش مفيد|كويس|مش كويس|صح|غلط)\b", s))
+    if kind == "compare":
+        return bool(re.search(r"الفرق|أفضل|افضل|أحسن|احسن|بينما|أما|اما|مقابل", s))
+    return len(s.strip()) >= 10
+
+
+def _answer_guard(reply, message, fallback="", data_text=""):
+    """Final relevance guard for EVERY path: compare the reply with
+    the parsed intent. Background/total leads and negated-unit
+    sentences are dropped; a verdict/answer sentence buried later is
+    moved first; if nothing in the reply (or same data) answers the
+    asked type, use the fallback template or declare it unproven —
+    never ship an answer to a different question."""
+    intent = _parse_intent(message) if isinstance(message, str) else message
+    text = clean_user_reply(reply)
+    if not text or intent["kind"] in ("chat", "execute"):
+        return text
+    # Keep a sources block intact at the end.
+    sources = ""
+    m = re.search(r"\nالمصادر:.*$", text, re.S)
+    if m:
+        sources, text = m.group(0), text[:m.start()].strip()
+    # An honest "not proven" already answers the asked type; never
+    # replace a cautious template with a blander honest line.
+    if re.search(r"لا تثبت|مش ثابت|غير مؤكد|لا تذكر أسماء|مش هجزم", text) \
+            and not intent["negated"]:
+        return text + sources
+    chunks = [c.strip() for c in
+              re.split(r"(?<=[.!؟?])\s+|\n+", text) if c.strip()]
+    kept, dropped = [], False
+    for c in chunks:
+        if intent["attribute"] == "سعر" and _FOUNDING_SENTENCE.search(c) \
+                and "when" not in intent["kinds"]:
+            dropped = True
+            continue
+        if "count" in intent["negated"] and _TOTAL_COUNT_SENTENCE.search(c):
+            dropped = True
+            continue
+        if intent["kind"] == "identify" and \
+                not re.search(r"مكونات|المكونات", intent["raw"]) and \
+                re.search(r"أهم المكونات|المكونات الظاهرة", c):
+            dropped = True
+            continue
+        kept.append(c)
+    # Background lead before the actual answer: drop it.
+    while len(kept) > 1 and _BACKGROUND_LEAD.search(kept[0]) and \
+            not _sentence_has_answer(kept[0], intent):
+        kept.pop(0)
+        dropped = True
+    if kept and _sentence_has_answer(kept[0], intent):
+        out = "\n".join(kept)
+        return out + sources if not dropped or out else out + sources
+    # Answer buried later: move the first answering sentence first.
+    for i, c in enumerate(kept):
+        if i and _sentence_has_answer(c, intent):
+            kept.insert(0, kept.pop(i))
+            return "\n".join(kept) + sources
+    # Nothing here answers the asked type: extract from the same data.
+    for c in re.split(r"(?<=[.!؟?])\s+|\n+", str(data_text or "")):
+        c = c.strip()
+        if c and _sentence_has_answer(c, intent) and \
+                not _BACKGROUND_LEAD.search(c):
+            return c + sources
+    if fallback:
+        return fallback
+    if dropped and kept:
+        return "\n".join(kept) + sources
+    if intent["kind"] in ("who", "count", "when", "where", "yesno") and \
+            data_text:
+        return ("مش ثابت عندي %s من البيانات دي، فمش هجزم بمعلومة "
+                "غير مؤكدة." % _INTENT_LABELS.get(intent["kind"], "المطلوب")
+                ) + sources
+    return text + sources
+
 
 # Known ICC-warrant figures, used ONLY to extract/classify names that
 # actually appear in source titles/snippets — never to invent a list.
@@ -1050,6 +1303,10 @@ def _search_template_answer(message, results, intent=None):
                              "لرؤساء الدول الحاليين وحدهم.")
         else:
             lines.append("المصادر لا تثبت عددًا نهائيًا لرؤساء الدول الحاليين وحدهم.")
+            if not m and not found:
+                lines.append("المصادر تتكلم عن مذكرات اعتقال من المحكمة "
+                             "الجنائية الدولية، لكنها لا تحسم عدد "
+                             "الرؤساء الحاليين وحدهم.")
             if m:
                 lines.append("أحدث رقم ظاهر فيها: %s مذكرة اعتقال معلنة لم تُنفذ "
                              "بعد، وليست كلها لرؤساء دول." % m.group(1))
@@ -1057,18 +1314,33 @@ def _search_template_answer(message, results, intent=None):
                 lines.append("ومن الأسماء المؤكدة في المصادر: " +
                              "، ".join(f["name"] for f in found) + ".")
     else:
-        lines.append("وجدت مصادر ذات صلة، لكنها لا تثبت إجابة كاملة "
-                     "وحاسمة وحدها.")
+        # General intent: first sentence in the sources that carries
+        # the ASKED type (date/place/price/name/count/verdict...),
+        # never the first background sentence that happens to appear.
+        gintent = _parse_intent(message)
+        answer = ""
         for r in results:
             snip = _clean_snippet(r.get("snippet"), r.get("title"))
-            if snip:
-                first = re.split(r"(?<=[.!؟])\s+", snip)[0].strip()
-                if 20 <= len(first) <= 220:
-                    title = re.sub(r"\s+", " ", str(r.get("title") or "")).strip()
-                    if title and title.lower() not in first.lower():
-                        first = title[:70].rstrip() + " — " + first
-                    lines.append("أهم ما ظهر: " + first.rstrip(".") + ".")
+            for cand in re.split(r"(?<=[.!؟])\s+", snip or ""):
+                cand = cand.strip()
+                if 15 <= len(cand) <= 240 and \
+                        _sentence_has_answer(cand, gintent) and \
+                        not _BACKGROUND_LEAD.search(cand):
+                    answer = cand
+                    break
+            if answer:
                 break
+        if answer:
+            if gintent["kind"] in ("chat", "what", "identify"):
+                title = re.sub(r"\s+", " ",
+                               str(results[0].get("title") or "")).strip()
+                if title and title.lower() not in answer.lower():
+                    answer = title[:70].rstrip() + " — " + answer
+            lines.append(answer.rstrip(".") + ".")
+        else:
+            lines.append("المصادر لا تثبت %s بشكل حاسم، فمش هجزم بمعلومة "
+                         "غير مؤكدة." % _INTENT_LABELS.get(
+                             gintent["kind"], "المطلوب"))
     block = _short_sources_block(results)
     if block:
         lines.append(block)
@@ -1114,7 +1386,9 @@ def _polish_search_reply(text, message, results, intent=None):
     if len(body) < 25:
         return _search_template_answer(message, results, intent)
     block = _short_sources_block(results)
-    return body + ("\n" + block if block else "")
+    polished = body + ("\n" + block if block else "")
+    return _answer_guard(polished, message,
+                         fallback=_search_template_answer(message, results, intent))
 
 
 def _search_api_results(query, timeout):
@@ -2117,24 +2391,28 @@ def explicitly_previous_image(message):
                                 "قبلها", "الصورة القديمة", "الصوره القديمه"])
 
 
-def image_memory_answer(analysis, prefix="دي من الصورة اللي بعتها قبل كده في نفس المحادثة:", detail=False):
+def image_memory_answer(analysis, prefix="دي من الصورة اللي بعتها قبل كده في نفس المحادثة:", detail=False, message=""):
     """Short direct answer about the remembered box/product: what it is,
     what the label claims, and what is not proven. No diagnosis/promise."""
     products = analysis.get("products") or []
+    identify_only = bool(message) and not detail and \
+        not re.search(r"مكونات|المكونات|مفيد|ينفع|كويس|فعالية|سعر|تقييم",
+                      str(message))
     lines = [prefix]
     if products:
         for p in products[:2]:
             line = p.get("name", "")
             if p.get("type"):
                 line += " — " + p["type"]
-            if p.get("ingredients"):
+            if p.get("ingredients") and not identify_only:
                 line += ". أهم المكونات الظاهرة: " + "، ".join(p["ingredients"][:(6 if detail else 3)])
             if p.get("claim"):
                 line += ". الادعاء الظاهر على العلبة: " + p["claim"]
             lines.append(line + ".")
     elif analysis.get("summary"):
         lines.append(analysis["summary"][:500])
-    lines.append("اللي لسه مش ثابت: فعاليته لحالة معينة؛ ده وصف للي ظاهر، مش تشخيص ولا وعد علاجي.")
+    if not identify_only:
+        lines.append("اللي لسه مش ثابت: فعاليته لحالة معينة؛ ده وصف للي ظاهر، مش تشخيص ولا وعد علاجي.")
     return clean_user_reply("\n".join(lines)) if "clean_user_reply" in globals() else "\n".join(lines)
 
 
@@ -2163,7 +2441,7 @@ def analyze_image_with_vision(message, image_base64, image_mime, deadline=None,
     if wait < 0.2:
         raise ProviderError("تحليل الصورة اتأخر، جرّب تبعتها تاني بعد شوية.",
                             "vision budget exhausted before call")
-    prompt = (VISION_OCR_PROMPT if ocr else VISION_ANALYSIS_PROMPT) + message[:300]
+    prompt = (VISION_OCR_PROMPT if ocr else VISION_ANALYSIS_PROMPT) + message[:300] + "\n" + _answer_contract(message)
     if detail and not ocr:
         prompt = prompt.replace("3 مكونات أهم", "6 مكونات")
     call_deadline = time.monotonic() + wait
@@ -2331,6 +2609,10 @@ PERSONA = (
     "«فيه مشكلة في الأداة، محتاج أصلحها». لا تخترع روابط أبدًا.\n"
     "أمثلة أسلوب: ما تقولش «سيدي المستخدم، جاري إنشاء الملف»؛ قول «تمام، هجهزلك الصفحة دلوقتي. ثانية.» "
     "وما تقولش «هل ترغب في تعديل الألوان؟»؛ قول «شوف المعاينة، لو عايز تغير الألوان قوللي.»\n"
+    "عقد الإجابة العام (أي سؤال، بحث أو صورة أو أداة): أول سطر يجيب اللي اتسأل عنه بالظبط — "
+    "من=أسماء، كم=عدد الوحدة المطلوبة لا وحدة تانية، متى=تاريخ، أين=مكان، هل=أيوه/لا مع سبب قصير، "
+    "كيف=خطوات، لماذا=سبب. ممنوع أعداد إجمالية أو خلفية أو معلومات جانبية ما اتطلبتش، ولو عبد صحّح قصده "
+    "(«مش كذا، قصدي كذا») جاوب القصد المصحح عن سؤاله الأصلي.\n"
     "فحص ذاتي قبل أي تسليم: هل الرد بأسلوب صاحب في التليفون؟ هل النتيجة جاهزة وقابلة للاستخدام فورًا؟ "
     "هل فيه Preview قبل النشر؟ هل المعلومات محدثة لو محتاجة تحديث؟ لو أي إجابة «لا» أعد العمل قبل ما تسلّم.\n"
 )
@@ -2701,12 +2983,17 @@ def _topic_guard(reply, message, conversation_id=None, image_attached=False):
 
 
 def _is_intent_correction(message):
-    """«من هم مش كم عدد المذكرات» — a correction of the previous
-    question's intent, not a new topic."""
+    """«مش كذا، قصدي كذا» for ANY intent kind — a correction of the
+    previous question, not a new topic. «من هم مش كم عدد المذكرات»
+    and «مش التاريخ، قصدي السعر» alike."""
     m = str(message or "")
-    return _search_intent(m) == "names" and len(m) <= 120 and \
-        bool(any(re.search(p, m) for p in _NEGATED_COUNT)
-             or re.search(r"سؤالي|قصدي|أقصد|اقصد", m))
+    if len(m) > 160:
+        return False
+    intent = _parse_intent(m)
+    return bool(intent["correction"] and
+                (intent["negated"] or
+                 re.search(r"سؤالي|قصدي|أقصد|اقصد", m)) and
+                intent["kind"] != "chat")
 
 
 def _previous_user_question(conversation_id, current):
@@ -2742,8 +3029,10 @@ def _current_search_answer(message, deadline=None, clarification="",
         query, deadline=deadline, budget=budget))
     plan = ["بحث حديث بمصادر", "خلاصة قصيرة"]
     if not results:
-        reply = ("بحثت، لكن لم أجد مصدرًا موثوقًا ذا صلة واضحة، "
-                 "فمش هجزم برقم أو معلومة غير ثابتة.")
+        reply = ("بحثت، لكن لم أجد مصدرًا موثوقًا ذا صلة واضحة يثبت %s، "
+                 "فمش هجزم بمعلومة غير ثابتة."
+                 % _INTENT_LABELS.get(_parse_intent(message)["kind"],
+                                      "المطلوب"))
         return (reply, plan, [], "search", 0, 0, 0.0)
     intent = _search_intent(str(message or "") + " " + str(clarification or ""))
     template = _search_template_answer(message, results, intent)
@@ -2771,6 +3060,7 @@ def _current_search_answer(message, deadline=None, clarification="",
            "الأشخاص. " if intent == "both" else
            "لو السؤال عن عدد، قول العدد بس لو المصادر بتثبته فعلًا، ولو "
            "مش حاسمة قول إن العدد مش ثابت منها واذكر أمثلة مؤكدة فقط. ")
+        + _answer_contract(str(message) + " " + str(clarification or "")) + " "
         + "النتائج التاريخية أو عن أشخاص متوفين لا "
         "تتقدم كإجابة حالية. ممنوع نسخ العناوين أو المقتطفات حرفيًا.\n"
         "السؤال: " + str(message)[:300]
@@ -2833,10 +3123,15 @@ def _trim_image_reply(text, detail=False):
 
 
 def _image_template(products, analysis, results=None, detail=False,
-                    searched=False):
+                    searched=False, message=""):
     """Instant clean answer built only from structured vision data
     (and real sources when a search was explicitly asked for)."""
     max_ing = 6 if detail else 3
+    # «العلبة دي بتاعة ايه» = identify only: no ingredients, no
+    # efficacy caveat, unless Abd asked for them.
+    identify_only = bool(message) and not detail and not searched and \
+        not re.search(r"مكونات|المكونات|مفيد|ينفع|كويس|فعالية|سعر|تقييم",
+                      str(message))
     lines = []
     if products:
         names = " و".join(p["name"] for p in products)
@@ -2845,7 +3140,7 @@ def _image_template(products, analysis, results=None, detail=False,
             line = p["name"]
             if p.get("type"):
                 line += " — " + p["type"]
-            if p.get("ingredients"):
+            if p.get("ingredients") and not identify_only:
                 line += "، وأهم مكوناته الظاهرة: " + "، ".join(p["ingredients"][:max_ing])
             lines.append(line + ".")
             if p.get("claim") and not searched and len(lines) < 5:
@@ -2859,7 +3154,7 @@ def _image_template(products, analysis, results=None, detail=False,
                 lines.append(block)
         else:
             lines.append("بحثت ولم أجد مصدرًا موثوقًا ذا صلة واضحة، ففعاليته مش ثابتة عندي.")
-    if products:
+    if products and not identify_only:
         lines.append("اللي مش ثابت من العلبة وحدها: فعاليته لحالة معينة؛ ده وصف للي ظاهر، مش وعد علاجي.")
     return _trim_image_reply("\n".join(lines), detail=detail)
 
@@ -2941,7 +3236,7 @@ def _fast_image_answer(message, image_base64, image_mime, deadline,
         results = results[:3]
     _ctx.fast_search_done = bool(results) if search else None
     template = _image_template(products, analysis, results, detail=detail,
-                               searched=search)
+                               searched=search, message=message)
     if ocr:
         _stage("total", started)
         audit("chat_timing", json.dumps(getattr(_ctx, "timing", {}), ensure_ascii=False))
@@ -2968,6 +3263,7 @@ def _fast_image_answer(message, image_base64, image_mime, deadline,
         + ("لو مفيش مصادر قول إن البحث لم يجد مصدرًا موثوقًا وإن الفعالية مش ثابتة، وحط المصادر مرقمة بروابطها إن وجدت. "
            if search else "قول اللي المنتج بتاعه والمكتوب عليه، وإن فعاليته مش ثابتة من العلبة وحدها. ")
         + "ممنوع الروابط وقوائم المصادر ونسخ المقتطفات؛ الخادم هيضيف المصادر. "
+        + _answer_contract(message) + " "
         + "\nطلب المستخدم: " + message[:200]
         + "\nالظاهر في الصورة:\n" + analysis[:700]
         + ("\nنتائج البحث:\n" + (sources or "لا مصادر ذات صلة.") if search else ""))
@@ -2996,6 +3292,9 @@ def _fast_image_answer(message, image_base64, image_mime, deadline,
                          "استُخدم قالب قصير من تحليل الصورة والمصادر.")
             reply, inp, out, provider = "", 0, 0, "vision"
         _stage("synthesis", s_started)
+    if reply:
+        reply = _answer_guard(reply, message, fallback=template,
+                              data_text=analysis)
     if not reply:
         reply = template
     elif search and results and "المصادر:" not in reply:
@@ -3013,6 +3312,21 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
     if image_base64 and vision_configured() and _is_simple_image_question(message):
         return _fast_image_answer(message, image_base64, image_mime, deadline,
                                   search=_wants_explicit_search(message))
+    # Intent correction («مش كذا، قصدي كذا», any kind): resume the
+    # ORIGINAL question in this conversation with the corrected
+    # intent — search path when it needs current sources, otherwise
+    # the planner with the correction pinned to the original.
+    if not image_base64 and _is_intent_correction(message):
+        previous = _previous_user_question(conversation_id, message)
+        if previous:
+            _ctx.effective_message = previous
+            if _needs_current_search(previous) or \
+                    _needs_current_search(message):
+                return _current_search_answer(previous, deadline=deadline,
+                                              clarification=message,
+                                              conversation_id=conversation_id)
+            message = (previous + "\n(تصحيح قصد من المستخدم: " + message
+                       + " — جاوب السؤال الأصلي بالقصد المصحح فقط.)")
     # Follow-up about an earlier image in the same conversation: answer
     # from the saved structured analysis; never claim a new image arrived
     # and never ask the owner to resend what the agent already analyzed.
@@ -3023,7 +3337,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
             return ("لسه ما وصلتنيش صورة في المحادثة دي. ابعت صورة العلبة مرة واحدة وأنا أقولك هي إيه وبتاعة إيه.",
                     ["طلب الصورة مرة واحدة"], [], "image_memory", 0, 0, 0.0)
         if not _wants_explicit_search(message):
-            return (image_memory_answer(prior_image, detail=_wants_detail(message)),
+            return (image_memory_answer(prior_image, detail=_wants_detail(message), message=message),
                     ["استرجاع تحليل الصورة السابقة", "جواب قصير"],
                     [], "image_memory", 0, 0, 0.0)
     # Pending clarification: a short confirmation resumes the ORIGINAL
@@ -3045,15 +3359,6 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
                                               clarification=clarification,
                                               conversation_id=conversation_id)
             message = original + "\n(المستخدم أكد التوضيح: " + clarification + ")"
-    # Intent correction («من هم مش كم»): resume the previous search
-    # question in this conversation with the corrected intent.
-    if not image_base64 and _is_intent_correction(message):
-        previous = _previous_user_question(conversation_id, message)
-        if previous and _needs_current_search(previous):
-            _ctx.effective_message = previous
-            return _current_search_answer(previous, deadline=deadline,
-                                          clarification=message,
-                                          conversation_id=conversation_id)
     # Current/numeric/news questions search directly, even without
     # «ابحث», unless they reference the previous image (handled above)
     # or are task-like work for the planner.
@@ -3083,6 +3388,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
         "notify{title,body}، delete_file{path:\"sandbox/index.html\"} (ينشئ طلب موافقة فقط ولا يحذف مباشرة). لبناء موقع اتبع البروتوكول: list_files ثم write_file ثم preview ثم معاينة وسؤال موافقة قبل أي نشر.\n"
         "الوقت الحالي: " + now() + ". اتحقق من حداثة أي معلومة قبل استخدامها، ولو مش متأكد قول «مش متأكد».\n"
         "لو الطلب غامض جوهريًا: tools فارغة وسؤال واحد بس في reply. لو مهمة كبيرة: plan في 3 نقط بالظبط وبعدين نفّذ.\n"
+        + _answer_contract(message) + "\n"
         "ذاكرة حية ذات صلة (بتواريخ تحديثها): " + json.dumps(memories, ensure_ascii=False) + "\n"
         "محادثة أخيرة: " + json.dumps(recent, ensure_ascii=False) + "\n"
         + ("نص ملف مرفق:\n" + file_text[:4000] + "\n" if file_text else "")
@@ -3112,7 +3418,8 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
                 prior = latest_image_analysis(conversation_id)
                 if prior:
                     return (image_memory_answer(
-                                prior, "الصورة الجديدة ما اتحلّلتش، فده من الصورة السابقة:"),
+                                prior, "الصورة الجديدة ما اتحلّلتش، فده من الصورة السابقة:",
+                                message=message),
                             ["استرجاع تحليل الصورة السابقة"], [],
                             "image_memory", vision_inp, vision_out, vision_cost)
     if vision_analysis and not provider_configured():
@@ -3180,6 +3487,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
             "الأدوات المسموحة فقط: " + ", ".join(sorted(TOOLS.keys())) + "\n"
             "لو محتاج أداة حطها في tools بشكل {\"tool\":\"اسم الأداة\",\"args\":{...}} بوسائط كاملة، "
             "ولو مش محتاج سيب tools فاضية واكتب ردك في reply.\n"
+            + _answer_contract(message) + "\n"
             "أمر المستخدم: " + message)
         rem = _remaining(deadline)
         if rem is not None and rem < 20:
@@ -3222,6 +3530,9 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
         guarded = _topic_guard(reply, message, conversation_id)
         if guarded:
             reply = guarded
+    if not calls:
+        reply = _answer_guard(reply, getattr(_ctx, "effective_message", "")
+                              or message)
     return reply, plan, calls, provider, inp, out, cost
 
 
@@ -3433,6 +3744,9 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
     elif failed and getattr(_ctx, "fast_search_done", None) is None:
         reply += "\n\nفيه جزء ما كملش، فالرد ده مبني على اللي وصل فعلًا بس."
     reply = clean_user_reply(reply)
+    if not preview_event:
+        reply = _answer_guard(reply, effective,
+                              data_text="\n".join(user_facing))
     if not product_topic:
         guarded = _topic_guard(reply, effective, conversation_id)
         reply = guarded or ("بحثت، لكن لم أجد مصدرًا موثوقًا ذا صلة واضحة، "
