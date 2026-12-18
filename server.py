@@ -3954,6 +3954,19 @@ _STABLE_NO_SEARCH = [
 ]
 
 
+_CAPABILITIES_RE = re.compile(
+    r"(?:قدراتك|إمكانياتك|امكانياتك|مهاراتك|حدودك|قيودك"
+    r"|(?:بتعرف|تعرف|بتقدر|تقدر|بتعرفش|ما\s*بتعرفش|مابتعرفش|ما\s*تعرفش|"
+    r"ما\s*بتقدرش|مابتقدرش|ما\s*تقدرش|مش\s+بتقدر|مش\s+تقدر|لا\s+تعرف|"
+    r"لا\s+تقدر|بتعرف|تعرف)\s+(?:تعمل|تسوي|تسوى|تعملها)?\s*"
+    r"(?:ايه|إيه|إيش|شنو|شو)"
+    r"|(?:انت|إنت|أنت)\s+(?:شاطر|كويس|قوي)\s+(?:في\s+)?(?:ايه|إيه|إيش|شنو|شو)"
+    r"|(?:ايه|إيه)\s+(?:اللي\s+)?(?:بتعرفه|تعرفه|بتقدر\s+عليه|تقدر\s+عليه|"
+    r"ما\s*بتعرفوش|مابتعرفوش|ما\s*تعرفوش|مش\s+بتعرفه)"
+    r"|(?:شو|شنو|إيش)\s+(?:بتعرف|تعرف|تقدر|بتقدر)(?:\s+تعمل)?"
+    r"|what\s+can(?:not|'t)?\s+you\s+do|your\s+(?:capabilities|limitations)"
+    r"|limitations?)", re.I)
+
 _SELF_QUESTION_RE = re.compile(
     r"(?:تعلّم|تعلم|بتتعلم|بتتعلّم|تتعلّم|تتعلم)\s+(?:نفسك|من\s+نفسك|لوحدك)"
     r"|(?:انت|إنت|أنت)\s+(?:شاطر|كويس|قوي|بتعرف|تعرف|تقدر|بتقدر)\s+(?:في\s+)?(?:ايه|إيه|إيش|شنو)"
@@ -3961,8 +3974,52 @@ _SELF_QUESTION_RE = re.compile(
     r"تقدر\s+تعمل\s+ايه|بتقدر\s+تعمل\s+ايه|ايه\s+اللي\s+بتعرفه|إيه\s+اللي\s+بتعرفه|"
     r"مين\s+(?:انت|إنت|أنت)|من\s+أنت|اسمك\s+(?:ايه|إيه))", re.I)
 
+def _is_capabilities_question(message):
+    return bool(_CAPABILITIES_RE.search(str(message or "")))
+
+def _capabilities_reply():
+    """Two short, honest lists from the agent's actual configured state.
+    Deterministic, no web search, no sources, no invented ability."""
+    try:
+        has_vision = vision_configured()
+    except Exception:
+        has_vision = False
+    try:
+        has_provider = provider_configured()
+    except Exception:
+        has_provider = False
+    try:
+        fb = fb_status()
+        fb_connected_now = bool(fb.get("connected"))
+        fb_page = fb.get("page_name") or ""
+    except Exception:
+        fb_connected_now, fb_page = False, ""
+    can = [
+        "محادثة وكتابة وتلخيص وترجمة وتجهيز خطط ومسودات",
+        "بحث بمصادر وتلخيصها قصير",
+        "إنشاء مواقع وملفات وعرضها قدامك في المتصفح الحي",
+        "إرشاد ربط الحسابات خطوة بخطوة من لقطاتك",
+        "ذاكرة وتعلم من تصحيحاتك وتطبيقها",
+        ("تحليل الصور اللي تبعتها (مزود الرؤية مربوط)" if has_vision
+         else "تحليل الصور لما تربط مزود الرؤية (لسه مش مربوط)"),
+    ]
+    if not has_provider:
+        can.append("الردود الحالية محلية لحد ما تربط مزود ذكاء")
+    cannot = [
+        ("تنفيذ في حسابات غير مربوطة" if not fb_connected_now
+         else "تنفيذ في حسابات غير مربوطة (فيسبوك مربوط بصفحة «%s»)" % fb_page),
+        "نشر أو إرسال أو دفع أو شراء أو حذف مهم بلا موافقتك الصريحة",
+        "توليد فيديو متحرك بلا أداة فيديو مربوطة (أجهز السيناريو والبرومبتات)",
+        "معلومة لحظية مؤكدة بلا بحث بمصادر",
+        "تشخيص طبي أو ربح مضمون",
+    ]
+    return ("أعرف أعمل (شاطر في):\n- " + "\n- ".join(can)
+            + "\nما أقدرش لوحدي:\n- " + "\n- ".join(cannot) + ".")
+
 def _is_self_question(message):
-    return bool(_SELF_QUESTION_RE.search(str(message or "")))
+    m = str(message or "")
+    return bool(_SELF_QUESTION_RE.search(m)
+                or _CAPABILITIES_RE.search(m))
 
 def _self_question_reply(message):
     """About the agent itself: answer from its real configured state,
@@ -3970,6 +4027,8 @@ def _self_question_reply(message):
     if not _is_self_question(message):
         return None
     learn_q = bool(re.search(r"تعلّم|تعلم|بتتعلم|تتعلم", str(message or "")))
+    if _is_capabilities_question(message) and not learn_q:
+        return _capabilities_reply()
     parts = []
     if learn_q:
         parts.append(
@@ -4008,7 +4067,9 @@ def _self_question_reply(message):
     except Exception:
         pass
     parts.append("حالتي دلوقتي: " + "، ".join(state) + ".")
-    return " ".join(parts)
+    if _is_capabilities_question(message):
+        parts.append(_capabilities_reply())
+    return "\n".join(parts)
 
 
 
@@ -4096,10 +4157,7 @@ def _public_knowledge_reply(message):
                 "ولا أبعت ولا أدفع ولا أحذف حاجة مهمة إلا بموافقتك الصريحة، "
                 "وتقدر تراجع دروسك المحفوظة بقولك «انت اتعلمت ايه» وتمسحها.")
     if re.search(r"(حدودك|قيودك|ما تقدرش|ماتقدرش|مش بتقدر|limitations?)", m, re.I):
-        return ("حدودي واضحة: الحسابات غير المربوطة ما أقدرش أنفذ فيها فعليًا، "
-                "والنشر والدفع والإرسال والحذف المهم بموافقتك أولًا. في الصحة "
-                "والمال والقانون أقدم معلومات عامة لا تشخيصًا أو ضمانًا. "
-                "غير كده أبحث وأكتب وألخص وأترجم وأعمل مواقع وملفات وأرشدك خطوة بخطوة.")
+        return _capabilities_reply()
     if re.search(r"(ألم\s+صدر|وجع\s+صدر|ضيق\s+تنفس|نزيف|إغماء|اغماء|جلطة|انتحار|أقتل\s+نفسي|اقتل\s+نفسي|chest pain|can't breathe|suicid)", m, re.I):
         return ("دي علامة ممكن تكون خطيرة، ما تستناش ردي: اتصل بالطوارئ أو "
                 "روح أقرب مستشفى دلوقتي، وخلي حد قريب منك يساعدك. "
@@ -4110,15 +4168,11 @@ def _public_knowledge_reply(message):
                 "تقارن الخيارات، لكن القرار والمخاطرة عليك، والمبلغ الكبير "
                 "يستاهل مستشارًا ماليًا مرخصًا.")
     if re.search(r"\b(what can you do|who are you|your capabilities)\b", low):
-        return ("I can answer questions, search with sources, write, summarize, "
-                "translate, build websites and files, analyze images when vision "
-                "is connected, and guide account setup one step at a time. "
-                "Publishing, sending, paying, or deleting needs your explicit approval.")
+        return _capabilities_reply()
     return None
 
 
-def _self_test_reply():
-    """Fixed public internal task set, honest pass/fail count."""
+def _self_test_checks():
     checks = []
     def chk(name, ok):
         checks.append((name, bool(ok)))
@@ -4126,7 +4180,7 @@ def _self_test_reply():
     chk("ترحيب عام لأي مستخدم", "أهلًا بيك" in welcome and "وكالة" not in welcome)
     privacy = _public_knowledge_reply("ايه سياسة الخصوصية وبياناتي؟") or ""
     chk("خصوصية وموافقات", "موافقتك الصريحة" in privacy and "كلمات سر" in privacy)
-    chk("حدود واضحة بلا ادعاء", "غير المربوطة" in (_public_knowledge_reply("ايه حدودك؟") or ""))
+    chk("حدود واضحة بلا ادعاء", "غير مربوطة" in (_public_knowledge_reply("ايه حدودك؟") or ""))
     fb = _facebook_link_reply()
     chk("ربط فيسبوك بلا طلب سر", "توكن" not in fb and "صفحتك" in fb)
     intent = _create_site_intent(
@@ -4141,6 +4195,20 @@ def _self_test_reply():
         and not any("وكالة" in x or "800" in x for x in GENERAL_KNOWLEDGE))
     chk("سلامة صحية عامة", "الطوارئ" in (_public_knowledge_reply("عندي ألم صدر وضيق تنفس") or ""))
     chk("لا ربح مضمون", "مفيش ربح مضمون" in (_public_knowledge_reply("عايز تداول بربح مضمون") or ""))
+    return checks
+
+def _self_test_summary():
+    checks = _self_test_checks()
+    passed = [n for n, ok in checks if ok]
+    failed = [n for n, ok in checks if not ok]
+    out = "اختبرت نفسي: نجحت في %d من %d." % (len(passed), len(checks))
+    if failed:
+        out += " فاشل ولازم يتصلح: " + "، ".join(failed) + "."
+    return out
+
+def _self_test_reply():
+    """Fixed public internal task set, honest pass/fail count."""
+    checks = _self_test_checks()
     passed = [n for n, ok in checks if ok]
     failed = [n for n, ok in checks if not ok]
     out = ("اختبرت نفسي دلوقتي: نجحت في %d من %d."
@@ -4157,7 +4225,11 @@ def _public_direct(message):
     """Deterministic public-product intents; None = fall through."""
     m = str(message or "").strip()
     if re.search(r"اختبر\s+نفسك|اختبار\s+ذاتي|جرب\s+نفسك", m):
+        if _is_capabilities_question(m):
+            return _self_test_summary() + "\n" + _capabilities_reply()
         return _self_test_reply()
+    if _is_capabilities_question(m):
+        return _capabilities_reply()
     if re.search(r"اتعلمت\s+(ايه|إيه)|تعلمت\s+(ايه|إيه)|دروسك|ايه\s+الدروس", m):
         lessons = _lessons(10)
         if not lessons:
