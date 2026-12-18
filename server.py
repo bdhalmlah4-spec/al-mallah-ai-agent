@@ -130,6 +130,12 @@ def init_db():
         CREATE TABLE IF NOT EXISTS chat_requests(
             request_id TEXT PRIMARY KEY, status TEXT, result TEXT,
             created TEXT, updated TEXT);
+        CREATE TABLE IF NOT EXISTS image_analyses(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT,
+            summary TEXT, products TEXT, other TEXT, source_message TEXT,
+            created TEXT);
+        CREATE INDEX IF NOT EXISTS idx_image_analyses_conv
+            ON image_analyses(conversation_id, id);
         INSERT OR IGNORE INTO agent_state(id, running) VALUES(1, 1);
         """)
 
@@ -1448,6 +1454,87 @@ def _vision_summary(products, other=""):
     return "\n".join(lines)
 
 
+def _conversation_key(value=None):
+    key = str(value or getattr(_ctx, "conversation_id", "") or "default").strip()
+    return key[:120] or "default"
+
+
+def save_image_analysis(summary, products=None, other="", source_message="",
+                        conversation_id=None):
+    """Persist structured vision result on the durable disk, tied to the
+    conversation, so a later text question about the box/product is
+    answered from memory instead of asking the owner to resend it."""
+    write("INSERT INTO image_analyses(conversation_id,summary,products,other,"
+          "source_message,created) VALUES(?,?,?,?,?,?)",
+          (_conversation_key(conversation_id), str(summary or "")[:2500],
+           json.dumps(products or [], ensure_ascii=False)[:4000],
+           str(other or "")[:300], str(source_message or "")[:300], now()))
+    audit("image_analysis_saved", _conversation_key(conversation_id))
+
+
+def latest_image_analysis(conversation_id=None):
+    row = q1("SELECT * FROM image_analyses WHERE conversation_id=? "
+             "ORDER BY id DESC LIMIT 1", (_conversation_key(conversation_id),))
+    if not row:
+        return None
+    try:
+        products = json.loads(row.get("products") or "[]")
+    except Exception:
+        products = []
+    return {"summary": row.get("summary") or "", "products": products,
+            "other": row.get("other") or "", "created": row.get("created") or ""}
+
+
+_IMAGE_REF_WORDS = ["الصورة", "الصوره", "العلبة", "العلبه", "العلب", "المنتج",
+                    "المنتجات", "الأدوية", "الادويه", "الأدويه", "الدواء",
+                    "الدوا", "العلاج اللي", "الحبوب دي", "اللوشن ده"]
+
+
+def references_previous_image(message):
+    m = str(message or "")
+    if any(w in m for w in _IMAGE_REF_WORDS):
+        return True
+    # Bare demonstratives only with a what/use question, so ordinary
+    # commands like «اعمل ده» never trigger image memory.
+    return bool(re.search(r"(ديت|دي|ده|دول)\s+[^؟?]{0,20}(ايه|إيه|بتاع|لايه|لإيه|مفيد|استخدام)", m)
+                or re.search(r"(بتاعة|بتاع|لايه|لإيه)\s+(ديت|دي|ده|دول)", m))
+
+
+def explicitly_previous_image(message):
+    m = str(message or "")
+    return any(w in m for w in ["قبل كده", "السابقة", "السابقه", "اللي فاتت",
+                                "قبلها", "الصورة القديمة", "الصوره القديمه"])
+
+
+def image_memory_answer(analysis, prefix="دي من الصورة اللي بعتها قبل كده في نفس المحادثة:"):
+    """Short direct answer about the remembered box/product: what it is,
+    what the label claims, and what is not proven. No diagnosis/promise."""
+    products = analysis.get("products") or []
+    lines = [prefix]
+    if products:
+        for p in products[:2]:
+            line = p.get("name", "")
+            if p.get("type"):
+                line += " — " + p["type"]
+            if p.get("ingredients"):
+                line += ". المكونات الظاهرة: " + "، ".join(p["ingredients"])
+            if p.get("claim"):
+                line += ". الادعاء الظاهر على العلبة: " + p["claim"]
+            lines.append(line + ".")
+    elif analysis.get("summary"):
+        lines.append(analysis["summary"][:500])
+    lines.append("اللي لسه مش ثابت: فعاليته لحالة معينة؛ ده وصف للي ظاهر، مش تشخيص ولا وعد علاجي.")
+    return clean_user_reply("\n".join(lines)) if "clean_user_reply" in globals() else "\n".join(lines)
+
+
+def image_memory_context(analysis):
+    return ("\nذاكرة آخر صورة في نفس المحادثة (تحليل منظم محفوظ):\n"
+            + (analysis.get("summary") or "")[:1200]
+            + "\nالمستخدم بيسأل عن الصورة/العلبة دي من غير ما يرفق صورة جديدة. "
+              "جاوب من التحليل المحفوظ ده باختصار، وممنوع تقول «الصورة وصلتني» "
+              "وممنوع تطلب إعادة إرسال الصورة أو اسم المنتج، وممنوع تخترع معلومة مش فيه.")
+
+
 def analyze_image_with_vision(message, image_base64, image_mime, deadline=None):
     """Short structured extraction only (product/brand/ingredients/claim),
     unless the user explicitly asked for full OCR."""
@@ -1469,11 +1556,14 @@ def analyze_image_with_vision(message, image_base64, image_mime, deadline=None):
     audit("vision_analysis_done", provider + "/" + str(row["model"]))
     if ocr:
         _ctx.vision_products = []
-        return str(text).strip()[:2500], inp, out, provider, cost
+        summary = str(text).strip()[:2500]
+        save_image_analysis(summary, [], "", message)
+        return summary, inp, out, provider, cost
     products, other = _parse_vision_products(str(text))
     _ctx.vision_products = products
-    summary = _vision_summary(products, other)
-    return (summary or str(text).strip()[:600]), inp, out, provider, cost
+    summary = _vision_summary(products, other) or str(text).strip()[:600]
+    save_image_analysis(summary, products, other, message)
+    return summary, inp, out, provider, cost
 
 
 # ---------- AUTONOMOUS AI CORE / ORCHESTRATOR ----------
@@ -1900,9 +1990,22 @@ def _fast_image_answer(message, image_base64, image_mime, deadline):
 
 
 
-def provider_plan(message, image_base64=None, image_mime=None, file_text=None, deadline=None):
+def provider_plan(message, image_base64=None, image_mime=None, file_text=None, deadline=None, conversation_id=None):
     if image_base64 and vision_configured() and any(w in message for w in _SEARCH_INTENT):
         return _fast_image_answer(message, image_base64, image_mime, deadline)
+    # Follow-up about an earlier image in the same conversation: answer
+    # from the saved structured analysis; never claim a new image arrived
+    # and never ask the owner to resend what the agent already analyzed.
+    prior_image = latest_image_analysis(conversation_id) \
+        if references_previous_image(message) else None
+    if not image_base64 and references_previous_image(message):
+        if not prior_image:
+            return ("لسه ما وصلتنيش صورة في المحادثة دي. ابعت صورة العلبة مرة واحدة وأنا أقولك هي إيه وبتاعة إيه.",
+                    ["طلب الصورة مرة واحدة"], [], "image_memory", 0, 0, 0.0)
+        if not any(w in message for w in ["ابحث", "بحث", "دور", "سعر", "تقييم"]):
+            return (image_memory_answer(prior_image),
+                    ["استرجاع تحليل الصورة السابقة", "جواب قصير"],
+                    [], "image_memory", 0, 0, 0.0)
     recent = [{"role": r["role"], "body": str(r["body"])[:300]}
               for r in q("SELECT role,body FROM messages ORDER BY id DESC LIMIT 6")[::-1]]
     memories = [{"kind": r["kind"], "body": str(r["body"])[:200]}
@@ -1924,7 +2027,8 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
         "ذاكرة حية ذات صلة (بتواريخ تحديثها): " + json.dumps(memories, ensure_ascii=False) + "\n"
         "محادثة أخيرة: " + json.dumps(recent, ensure_ascii=False) + "\n"
         + ("نص ملف مرفق:\n" + file_text[:4000] + "\n" if file_text else "")
-        + "أمر المستخدم: " + message)
+        + (image_memory_context(prior_image) if prior_image and not image_base64 else "")
+        + "\nأمر المستخدم: " + message)
     image_note = ""
     vision_analysis = ""
     vision_inp = vision_out = 0
@@ -1945,6 +2049,13 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
                          getattr(e, "detail", "") or str(e),
                          "راجع مفتاح/نموذج مزود الرؤية؛ أُكمل بالسلوك الصادق بدون تحليل بصري.")
             vision_analysis = ""
+            if explicitly_previous_image(message):
+                prior = latest_image_analysis(conversation_id)
+                if prior:
+                    return (image_memory_answer(
+                                prior, "الصورة الجديدة ما اتحلّلتش، فده من الصورة السابقة:"),
+                            ["استرجاع تحليل الصورة السابقة"], [],
+                            "image_memory", vision_inp, vision_out, vision_cost)
     if vision_analysis and not provider_configured():
         # Vision-only setup: return the real analysis, and search the web
         # for it when the owner asked for a search/evaluation.
@@ -1979,7 +2090,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
         # straight to one text attempt that is honest about the limit.
         image_note = IMAGE_FALLBACK_NOTE
         audit("image_vision_unsupported", "text-only model; image kept, text fallback used")
-        text, inp, out, provider = call_provider(prompt + IMAGE_FALLBACK_PROMPT, deadline=deadline)
+        text, inp, out, provider = call_provider(prompt + IMAGE_FALLBACK_PROMPT + "\nدي صورة جديدة مرفقة دلوقتي؛ ممنوع تستخدم منتجات أي صورة سابقة كأنها اللي في الصورة الجديدة.", deadline=deadline)
     elif image_base64:
         try:
             text, inp, out, provider = call_provider(prompt, image_base64, image_mime, deadline=deadline)
@@ -2038,12 +2149,14 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
                 [("web_search", {"query": q}) for q in queries]
             if not reply.strip() or "هدور" in reply or "ثانية" in reply:
                 reply = "اللي ظاهر في الصورة:\n" + vision_analysis
+    if not image_base64:
+        reply = reply.replace("الصورة وصلتني، بس", "").replace("الصورة وصلتني", "").strip()
     if image_note and image_note.strip() not in reply:
         reply = image_note + reply
     return reply, plan, calls, provider, inp, out, cost
 
 
-def orchestrate(message, image_base64=None, image_mime=None, file_name=None, file_text=None, public_base=""):
+def orchestrate(message, image_base64=None, image_mime=None, file_name=None, file_text=None, public_base="", conversation_id=None):
     # At most 2 concurrent orchestrations on the small instance; queued
     # requests start their budget only once they actually run.
     with _chat_sem:
@@ -2051,14 +2164,17 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
         _ctx.timing = {}
         _ctx.fast_search_done = None
         _ctx.vision_products = []
+        _ctx.conversation_id = _conversation_key(conversation_id)
         try:
             return _orchestrate_inner(message, image_base64, image_mime,
-                                      file_name, file_text, public_base)
+                                      file_name, file_text, public_base,
+                                      conversation_id)
         finally:
             _ctx.deadline = None
+            _ctx.conversation_id = None
 
 
-def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=None, file_text=None, public_base=""):
+def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=None, file_text=None, public_base="", conversation_id=None):
     if not agent_running():
         return {"reply": "الوكيل واقف حاليًا بأمرك. شغّله أولًا ثم أعد الأمر.",
                 "plan": [], "steps": [{"tool": "agent_state", "status": "stopped",
@@ -2131,10 +2247,12 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
     provider_used = "local_rules"
     usage = {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}
     reply_prefix = ""
-    if provider_configured() or (image_base64 and vision_configured()):
+    if provider_configured() or (image_base64 and vision_configured()) \
+            or (not image_base64 and references_previous_image(message)):
         try:
             reply_prefix, plan, calls, provider_used, inp, out, cost = provider_plan(
-                message, image_base64, image_mime, file_text, deadline=_deadline())
+                message, image_base64, image_mime, file_text, deadline=_deadline(),
+                conversation_id=conversation_id)
             usage = {"input_tokens": inp, "output_tokens": out, "estimated_cost": cost}
         except Exception as e:
             # Technical detail goes to the redacted error log only; the owner
@@ -2525,7 +2643,8 @@ class Handler(BaseHTTPRequestHandler):
             return orchestrate(message or "حلل المرفق",
                                body.get("image_base64"), body.get("image_mime"),
                                body.get("file_name"), body.get("file_text"),
-                               public_base=self.public_base())
+                               public_base=self.public_base(),
+                               conversation_id=body.get("conversation_id"))
         write("DELETE FROM chat_requests WHERE created < datetime('now','-1 day')")
         try:
             write("INSERT INTO chat_requests(request_id,status,result,created,updated)"
@@ -2547,7 +2666,8 @@ class Handler(BaseHTTPRequestHandler):
             result = orchestrate(message or "حلل المرفق",
                                  body.get("image_base64"), body.get("image_mime"),
                                  body.get("file_name"), body.get("file_text"),
-                                 public_base=self.public_base())
+                                 public_base=self.public_base(),
+                                 conversation_id=body.get("conversation_id"))
         except Exception as e:
             result = {"reply": "حصلت مشكلة عندي وأنا بنفذ طلبك، جرّب تبعت تاني.",
                       "plan": [], "steps": [], "task_id": None, "approval_id": None,
@@ -2606,7 +2726,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = orchestrate(message or "حلل المرفق",
                                      body.get("image_base64"), body.get("image_mime"),
                                      body.get("file_name"), body.get("file_text"),
-                                     public_base=self.public_base())
+                                     public_base=self.public_base(),
+                                     conversation_id=body.get("conversation_id"))
             except Exception as e:
                 result = {"reply": "حصلت مشكلة عندي وأنا بنفذ طلبك، جرّب تبعت تاني.",
                           "plan": [], "steps": [], "task_id": None, "approval_id": None,
