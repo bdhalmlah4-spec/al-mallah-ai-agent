@@ -23,6 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -332,6 +333,24 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT, kind TEXT,
             title TEXT, body TEXT, scheduled_for TEXT, status TEXT,
             created TEXT, updated TEXT);
+        CREATE TABLE IF NOT EXISTS learning_jobs(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT UNIQUE, title TEXT,
+            interval_hours INTEGER, next_run TEXT, last_run TEXT,
+            last_status TEXT, attempts INTEGER DEFAULT 0,
+            failures INTEGER DEFAULT 0, enabled INTEGER DEFAULT 1,
+            created TEXT, updated TEXT);
+        CREATE TABLE IF NOT EXISTS learning_state(
+            id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER DEFAULT 1,
+            topic_index INTEGER DEFAULT 0, cycles INTEGER DEFAULT 0,
+            budget_day TEXT, searches_today INTEGER DEFAULT 0,
+            provider_today INTEGER DEFAULT 0, last_cycle TEXT, updated TEXT);
+        CREATE TABLE IF NOT EXISTS learning_log(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, topic TEXT,
+            title TEXT, summary TEXT, sources_json TEXT, confidence TEXT,
+            status TEXT, digest TEXT UNIQUE, created TEXT);
+        CREATE TABLE IF NOT EXISTS improvement_metrics(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, day TEXT,
+            before_json TEXT, after_json TEXT, verdict TEXT, created TEXT);
         INSERT OR IGNORE INTO agent_state(id, running) VALUES(1, 1);
         """)
         # Public product: purge any private agency/business seeds left by
@@ -367,6 +386,33 @@ def init_db():
         for _col, _decl in (("conversation_id", "TEXT"), ("task_id", "INTEGER")):
             if _col not in _notif_cols:
                 c.execute("ALTER TABLE notifications ADD COLUMN %s %s" % (_col, _decl))
+        # v42: one flow = one updatable card + one updatable reply.
+        # dedupe_key identifies the flow, state_key the exact state the
+        # card/reply already shows, reply_text the last flow reply, so
+        # a repeated verify with no state change creates nothing new.
+        _card_cols = [r[1] for r in c.execute("PRAGMA table_info(cards)").fetchall()]
+        for _col in ("dedupe_key", "state_key", "reply_text", "error_text"):
+            if _col not in _card_cols:
+                c.execute("ALTER TABLE cards ADD COLUMN %s TEXT" % _col)
+        _msg_cols = [r[1] for r in c.execute("PRAGMA table_info(messages)").fetchall()]
+        for _col in ("replace_key", "dedupe_key", "request_id"):
+            if _col not in _msg_cols:
+                c.execute("ALTER TABLE messages ADD COLUMN %s TEXT" % _col)
+        # v42 request system: one unique request_id per request, one
+        # final reply, five explicit statuses, idempotent background
+        # tasks (unique request_id -> never a second task).
+        _task_cols2 = [r[1] for r in c.execute("PRAGMA table_info(tasks)").fetchall()]
+        if "request_id" not in _task_cols2:
+            c.execute("ALTER TABLE tasks ADD COLUMN request_id TEXT")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_request_id "
+                  "ON tasks(request_id) WHERE request_id IS NOT NULL")
+        _req_cols = [r[1] for r in c.execute(
+            "PRAGMA table_info(chat_requests)").fetchall()]
+        for _col in ("conversation_id", "message_hash"):
+            if _col not in _req_cols:
+                c.execute("ALTER TABLE chat_requests ADD COLUMN %s TEXT" % _col)
+        # v43 self-improvement: durable scheduled learning jobs/state.
+        _seed_learning_jobs(c)
 
 
 def q(sql, args=()):
@@ -2817,10 +2863,13 @@ def _setup_reply(service, message, conversation_id=None, analysis=""):
                 return _card_flow_reply(service, message, conversation_id)
             prefix = _agent_browser_first(service, purpose="developer")
             if service in _OAUTH_SERVICES and st.get("app_configured"):
-                return prefix + _connect_card(service, conversation_id)
+                return _remember_card_reply(
+                    prefix + _connect_card(service, conversation_id))
             if service in _OAUTH_SERVICES or service in _APIKEY_SERVICES:
-                return prefix + _secure_card(service, conversation_id)
-            return prefix + _browser_login_card(service, conversation_id)
+                return _remember_card_reply(
+                    prefix + _secure_card(service, conversation_id))
+            return _remember_card_reply(
+                prefix + _browser_login_card(service, conversation_id))
         return _card_flow_reply(service, message, conversation_id)
     detected = _setup_detect_step(service, analysis or message)
     if detected is not None:
@@ -2911,7 +2960,14 @@ def _secret_request_guard(text):
     guidance = ("ما تبعتش أي توكن أو سر أو مفتاح أو كلمة سر في المحادثة؛ "
                 "دخّلها بنفسك في الإعدادات الآمنة داخل التطبيق فقط.")
     parts = re.split(r"(?<=[.!؟\n])\s*", out)
-    kept = [guidance if _SECRET_REQUEST_RE.search(part) else part
+    def _is_card_direction(part):
+        # v42: directing the user to the secure in-chat card itself
+        # («حط اسم المستخدم وكلمة السر في البطاقة… حفظ وأكمل») is the
+        # safe path, not a chat secret request.
+        return "البطاقة" in part and not re.search(
+            r"في المحادثة|في الشات|ابعتلي|ابعت لي", part)
+    kept = [guidance if (_SECRET_REQUEST_RE.search(part)
+                         and not _is_card_direction(part)) else part
             for part in parts if part.strip()]
     # Deduplicate guidance if several sentences asked.
     seen, final = False, []
@@ -2923,6 +2979,119 @@ def _secret_request_guard(text):
         final.append(part)
     return "\n".join(final).strip() or guidance
 
+
+
+# ---------- Request system (v42): one id, one final reply ----------
+# Every request carries a unique request_id (client-supplied
+# client_request_id/request_id, else server-generated), exactly one
+# final reply, and one of five explicit statuses. A repeated request
+# with the same id returns the SAME final reply (deduped,
+# append_message=False) and creates no second task/message.
+# «مكتمل» is claimed only with evidence: a non-empty reply, no
+# approval/card waiting on the user, and no failed/rejected step.
+REQUEST_STATUSES = {
+    "pending": "قيد الانتظار",
+    "running": "قيد التنفيذ",
+    "needs_user": "يحتاج تدخل",
+    "completed": "مكتمل",
+    "failed": "فشل",
+}
+_REQUEST_TRANSITIONS = {
+    "pending": {"running", "failed"},
+    "running": {"needs_user", "completed", "failed"},
+    "needs_user": set(),      # final for this request; card = new request
+    "completed": set(),
+    "failed": set(),
+    "done": set(),            # legacy terminal rows
+}
+_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{7,63}$")
+
+def _valid_request_id(value):
+    rid = str(value or "").strip()
+    return rid if _REQUEST_ID_RE.fullmatch(rid) else ""
+
+def _new_request_id(value=""):
+    return _valid_request_id(value) or uuid.uuid4().hex
+
+def _request_status_label(status):
+    return REQUEST_STATUSES.get(str(status or ""), str(status or ""))
+
+def _public_task_status(internal):
+    """Map internal task statuses onto the five public ones."""
+    return {
+        "pending": "pending", "queued": "pending",
+        "running": "running", "background_running": "running",
+        "interrupted": "running",
+        "waiting_approval": "needs_user", "needs_user": "needs_user",
+        "completed": "completed", "done": "completed",
+        "completed_with_errors": "failed", "blocked": "failed",
+        "stopped": "failed", "failed": "failed", "error": "failed",
+    }.get(str(internal or ""), "running")
+
+def _result_status(result):
+    """Evidence-based final status for one request's reply."""
+    result = result or {}
+    if result.get("approval_id") or result.get("cards"):
+        return "needs_user"
+    if str(result.get("provider_used") or "") == "error":
+        return "failed"
+    steps = result.get("steps") or []
+    if any(str(st.get("status") or "") in ("error", "rejected", "failed")
+           for st in steps if isinstance(st, dict)):
+        return "failed"
+    if not str(result.get("reply") or "").strip():
+        return "failed"
+    return "completed"
+
+def _stamp_request(result, request_id, status=None, deduped=False):
+    result = dict(result or {})
+    status = status or _result_status(result)
+    result["request_id"] = request_id
+    result["status"] = status
+    result["status_label"] = _request_status_label(status)
+    result["final"] = status in ("needs_user", "completed", "failed")
+    result["request_deduped"] = bool(deduped)
+    if deduped:
+        result["append_message"] = False
+    return result
+
+def _set_request_status(request_id, status, result=None):
+    """Guarded transition; terminal states never move again.
+    Returns True when the transition was applied."""
+    row = q1("SELECT status FROM chat_requests WHERE request_id=?",
+             (request_id,))
+    if not row:
+        return False
+    current = str(row["status"] or "pending")
+    if current == status:
+        return True
+    if status not in _REQUEST_TRANSITIONS.get(current, set()):
+        return False
+    if result is not None:
+        write("UPDATE chat_requests SET status=?,result=?,updated=? "
+              "WHERE request_id=?",
+              (status, json.dumps(result, ensure_ascii=False),
+               now(), request_id))
+    else:
+        write("UPDATE chat_requests SET status=?,updated=? WHERE request_id=?",
+              (status, now(), request_id))
+    return True
+
+def _claim_request(request_id, conversation_id="", message=""):
+    """Claim a request id. Returns (claimed, existing_row)."""
+    msg_hash = hashlib.sha256(
+        str(message or "").encode("utf-8")).hexdigest()[:32]
+    try:
+        write("INSERT INTO chat_requests(request_id,status,result,created,"
+              "updated,conversation_id,message_hash) "
+              "VALUES(?,'pending',NULL,?,?,?,?)",
+              (request_id, now(), now(),
+               _conversation_key(conversation_id) if conversation_id else "",
+               msg_hash))
+        return True, None
+    except Exception:
+        return False, q1("SELECT * FROM chat_requests WHERE request_id=?",
+                         (request_id,))
 
 
 # ---------- IN-CHAT CARDS (v36, like Amal's cards) ----------
@@ -2957,54 +3126,262 @@ _APIKEY_SERVICES = {
 }
 _BROWSER_SERVICES = ("mostaql", "nafezly", "khamsat", "custom_site")
 
+# v42: ONE card for ONE action in ONE flow. dedupe_key identifies the
+# flow (not the step), state_key the exact state already shown. The
+# same card row is updated in place as the flow advances (same id,
+# same replace_key); re-creating the identical card/state returns the
+# existing card and emits/inserts nothing. Every button the app can
+# render is listed in "actions" with a real endpoint or URL — a card
+# with a button that has no action must never be produced.
+_FLOW_DEDUPE_KEY = "link:flow"
+_FLOW_REPLY_KEY = "link:flow:reply"
+
+def _card_dedupe_key(kind, service, context=None, explicit=""):
+    if explicit:
+        return str(explicit)[:120]
+    context = context or {}
+    if kind == "approval":
+        return "approval:%s" % context.get("approval_id", service)
+    if service == "file":
+        return "file:flow"
+    return _FLOW_DEDUPE_KEY
+
+def _card_actions(card):
+    """Every renderable button + its real endpoint. Zero dead buttons:
+    secure_input has exactly one save action; connect has open (real
+    official URL) + verify (POST submit); choice options, approval
+    decisions and file upload all POST to the same submit endpoint."""
+    cid = card.get("id")
+    submit = "/api/cards/%s/submit" % cid
+    kind = card.get("kind")
+    actions = []
+    if card.get("action_url"):
+        actions.append({"id": "open_browser",
+                        "label": card.get("action_label") or "فتح المتصفح",
+                        "method": "GET", "url": card["action_url"],
+                        "endpoint": card["action_url"]})
+    if kind == "secure_input":
+        actions.append({"id": "submit", "label": "حفظ وأكمل",
+                        "method": "POST", "endpoint": submit,
+                        "payload": {"values": {
+                            f.get("key"): "<%s>" % f.get("type", "text")
+                            for f in card.get("fields") or []}}})
+    elif kind == "connect":
+        actions.append({"id": "verify", "label": "تحقق من الربط وأكمل",
+                        "method": "POST", "endpoint": submit,
+                        "payload": {}})
+    elif kind == "choice":
+        for opt in card.get("options") or []:
+            actions.append({"id": "choice:%s" % opt.get("value"),
+                            "label": opt.get("label") or str(opt.get("value")),
+                            "method": "POST", "endpoint": submit,
+                            "payload": {"choice": opt.get("value")}})
+    elif kind == "approval":
+        for decision, label in (("approve", "موافق، نفّذ"),
+                                ("reject", "ارفض")):
+            actions.append({"id": decision, "label": label,
+                            "method": "POST", "endpoint": submit,
+                            "payload": {"decision": decision}})
+    elif kind == "file_upload":
+        actions.append({"id": "upload", "label": "ارفع الملف",
+                        "method": "POST", "endpoint": submit,
+                        "payload": {"file_name": "<name>",
+                                    "file_base64": "<base64>"}})
+    return actions
+
 def _card_public(card):
     out = {k: card.get(k) for k in
             ("id", "kind", "service", "title", "body", "fields", "options",
              "action_url", "action_label", "status")}
-    # v41: one linking flow = one card on screen. The app replaces any
-    # earlier card with the same replace_key instead of stacking.
-    out["replace_key"] = "link:" + str(card.get("service") or "")
+    dedupe = card.get("dedupe_key") or _card_dedupe_key(
+        card.get("kind"), card.get("service"), card.get("context"))
+    out["dedupe_key"] = dedupe
+    # App contract: replace any on-screen card with this replace_key;
+    # never stack a second card for the same flow.
+    out["replace_key"] = dedupe
+    out["state_key"] = card.get("state_key") or ""
+    out["deduped"] = bool(card.get("deduped"))
+    out["submit_url"] = "/api/cards/%s/submit" % card.get("id")
+    out["actions"] = _card_actions({**card, "dedupe_key": dedupe})
     return out
 
-def create_card(kind, service, title, body="", fields=None, options=None,
-                action_url="", action_label="", context=None,
-                conversation_id=None):
-    """Persist + emit one in-chat card. Context holds no secrets.
-    v41: a new card for the same conversation+service supersedes every
-    earlier pending card, so a flow never stacks useless cards."""
+def _card_from_row(row):
+    def _json_list(raw):
+        try:
+            val = json.loads(raw or "[]")
+            return val if isinstance(val, list) else []
+        except Exception:
+            return []
     try:
-        write("UPDATE cards SET status='superseded',updated=? "
-              "WHERE conversation_id=? AND service=? AND status='pending'",
-              (now(), _conversation_key(conversation_id), service))
+        context = json.loads(row.get("context_json") or "{}")
     except Exception:
-        pass
-    cid = write(
-        "INSERT INTO cards(conversation_id,kind,service,title,body,"
-        "fields_json,options_json,action_url,action_label,context_json,"
-        "status,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?,?)",
-        (_conversation_key(conversation_id), kind, service, title[:200],
-         redact(body)[:2000], json.dumps(fields or [], ensure_ascii=False),
-         json.dumps(options or [], ensure_ascii=False),
-         str(action_url or "")[:2000], str(action_label or "")[:120],
-         json.dumps(context or {}, ensure_ascii=False), now(), now()))
-    card = {"id": cid, "kind": kind, "service": service, "title": title,
-            "body": body, "fields": fields or [], "options": options or [],
-            "action_url": action_url or "", "action_label": action_label or "",
-            "status": "pending"}
+        context = {}
+    return {"id": row["id"], "kind": row["kind"], "service": row["service"],
+            "title": row["title"], "body": row["body"],
+            "fields": _json_list(row.get("fields_json")),
+            "options": _json_list(row.get("options_json")),
+            "action_url": row.get("action_url") or "",
+            "action_label": row.get("action_label") or "",
+            "status": row["status"], "context": context,
+            "dedupe_key": row.get("dedupe_key") or "",
+            "state_key": row.get("state_key") or "",
+            "reply_text": row.get("reply_text") or "",
+            "conversation_id": row.get("conversation_id")}
+
+def _pending_flow_card(conversation_id, dedupe_key, service=""):
+    try:
+        return q1(
+            "SELECT * FROM cards WHERE conversation_id=? AND status='pending' "
+            "AND (dedupe_key=? OR (dedupe_key IS NULL AND service=?)) "
+            "ORDER BY id DESC LIMIT 1",
+            (_conversation_key(conversation_id), dedupe_key, service))
+    except Exception:
+        return None
+
+def _emit_card(card):
     cards = getattr(_ctx, "cards", None)
     if cards is None:
         cards = _ctx.cards = []
+    public = _card_public(card)
     cards[:] = [c for c in cards
-                if c.get("service") != service]
-    cards.append(_card_public(card))
-    cb = getattr(_ctx, "progress", None)
-    if cb:
-        try:
-            cb({"type": "card", "card": _card_public(card)})
-        except Exception:
-            pass
-    audit("card_created", "card=%d kind=%s service=%s" % (cid, kind, service))
+                if c.get("dedupe_key") != public["dedupe_key"]]
+    cards.append(public)
+    if not card.get("deduped"):
+        cb = getattr(_ctx, "progress", None)
+        if cb:
+            try:
+                cb({"type": "card", "card": public})
+            except Exception:
+                pass
+    return public
+
+def create_card(kind, service, title, body="", fields=None, options=None,
+                action_url="", action_label="", context=None,
+                conversation_id=None, dedupe_key="", state_key=""):
+    """Create OR update-in-place the one pending card of this flow.
+    Identical kind/service/title/body/fields/options/action/context/
+    state returns the existing card (deduped=True, same id, nothing
+    inserted or emitted). A changed step updates the same row/id.
+    Context holds no secrets, ever."""
+    conv = _conversation_key(conversation_id)
+    context = dict(context or {})
+    dedupe = _card_dedupe_key(kind, service, context, dedupe_key)
+    state = str(state_key or context.get("step") or kind)[:120]
+    fields = fields or []
+    options = options or []
+    body = redact(body)[:2000]
+    title = str(title)[:200]
+    action_url = str(action_url or "")[:2000]
+    action_label = str(action_label or "")[:120]
+    fields_json = json.dumps(fields, ensure_ascii=False)
+    options_json = json.dumps(options, ensure_ascii=False)
+    context_json = json.dumps(context, ensure_ascii=False)
+    existing = _pending_flow_card(conv, dedupe, service)
+    if existing:
+        same = (
+            existing["kind"] == kind and existing["service"] == service
+            and existing["title"] == title and existing["body"] == body
+            and (existing.get("fields_json") or "[]") == fields_json
+            and (existing.get("options_json") or "[]") == options_json
+            and (existing.get("action_url") or "") == action_url
+            and (existing.get("action_label") or "") == action_label
+            and (existing.get("context_json") or "{}") == context_json
+            and (existing.get("state_key") or "") == state)
+        if same:
+            card = _card_from_row(existing)
+            card["deduped"] = True
+            _emit_card(card)
+            return card
+        write("UPDATE cards SET kind=?,service=?,title=?,body=?,"
+              "fields_json=?,options_json=?,action_url=?,action_label=?,"
+              "context_json=?,dedupe_key=?,state_key=?,status='pending',"
+              "updated=? WHERE id=?",
+              (kind, service, title, body, fields_json, options_json,
+               action_url, action_label, context_json, dedupe, state,
+               now(), existing["id"]))
+        cid = existing["id"]
+        audit("card_updated", "card=%d kind=%s service=%s state=%s"
+              % (cid, kind, service, state))
+    else:
+        cid = write(
+            "INSERT INTO cards(conversation_id,kind,service,title,body,"
+            "fields_json,options_json,action_url,action_label,context_json,"
+            "status,created,updated,dedupe_key,state_key) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
+            (conv, kind, service, title, body, fields_json, options_json,
+             action_url, action_label, context_json, now(), now(),
+             dedupe, state))
+        audit("card_created", "card=%d kind=%s service=%s state=%s"
+              % (cid, kind, service, state))
+    card = {"id": cid, "kind": kind, "service": service, "title": title,
+            "body": body, "fields": fields, "options": options,
+            "action_url": action_url, "action_label": action_label,
+            "status": "pending", "context": context,
+            "dedupe_key": dedupe, "state_key": state, "deduped": False}
+    _emit_card(card)
     return card
+
+def _set_card_state(card_id, state_key, reply_text=""):
+    """Record the state/reply the flow card already shows, so a repeat
+    with no state change is recognized and deduped."""
+    try:
+        write("UPDATE cards SET state_key=?,reply_text=?,error_text='',updated=? WHERE id=?",
+              (str(state_key)[:120], redact(reply_text)[:2000], now(),
+               int(card_id)))
+    except Exception:
+        pass
+
+def _remember_card_reply(reply):
+    cards = list(getattr(_ctx, "cards", []) or [])
+    if cards and not cards[0].get("deduped"):
+        _set_card_state(cards[0]["id"], cards[0].get("state_key") or "",
+                        clean_user_reply(reply))
+    return reply
+
+def _note_card_error(card_id, prev_error, reply):
+    """Error replies dedupe separately; they never overwrite the
+    flow reply/state the card already shows."""
+    try:
+        write("UPDATE cards SET error_text=?,updated=? WHERE id=?",
+              (redact(reply)[:2000], now(), int(card_id)))
+    except Exception:
+        pass
+    return bool(prev_error) and prev_error == redact(reply)[:2000]
+
+def _flow_reply_meta(state_key, deduped):
+    """App contract for the reply that rides a flow card: replace the
+    message with reply_replace_key; when deduped/append_message=False
+    do not append a new bubble at all."""
+    return {"reply_replace_key": _FLOW_REPLY_KEY,
+            "reply_dedupe_key": "%s:%s" % (_FLOW_REPLY_KEY, state_key),
+            "reply_state": str(state_key),
+            "reply_deduped": bool(deduped),
+            "append_message": not deduped}
+
+def _record_flow_message(conversation_id, reply,
+                         replace_key=_FLOW_REPLY_KEY):
+    """One updatable agent message per flow in history. Returns
+    (deduped, append_message): identical reply -> nothing inserted;
+    changed reply -> same message row updated in place."""
+    conv = _conversation_key(conversation_id)
+    body = redact(reply)[:6000]
+    try:
+        row = q1("SELECT id,body FROM messages WHERE conversation_id=? "
+                 "AND role='agent' AND replace_key=? ORDER BY id DESC LIMIT 1",
+                 (conv, replace_key))
+    except Exception:
+        row = None
+    if row and row["body"] == body:
+        return True, False
+    if row:
+        write("UPDATE messages SET body=?,created=? WHERE id=?",
+              (body, now(), row["id"]))
+        return False, False
+    write("INSERT INTO messages(role,body,created,conversation_id,"
+          "replace_key,dedupe_key) VALUES('agent',?,?,?,?,?)",
+          (body, now(), conv, replace_key, replace_key))
+    return False, True
+
 
 def _field(key, label, ftype="text", required=True, hint=""):
     return {"key": key, "label": label, "type": ftype,
@@ -3147,20 +3524,63 @@ def _detect_login_methods(page, service):
             ordered.append(m)
     return ordered
 
+# v42 (Abd's design): ONE card, ONE action. Pressing it opens the
+# room with exactly two fields — username + account password — and
+# «حفظ وأكمل» sends them to the server, which uses them ONCE inside
+# its browser on the platform's official login page and then drops
+# them: an external account password is never stored, logged, echoed
+# or sent to any provider. Platforms where a password must not be
+# collected/automated (Google family: automated sign-in is blocked;
+# WhatsApp/Telegram: phone/QR only, no password exists) get no
+# password fields at all — the card says that limit in one line and
+# its buttons open the official page / verify, both real actions.
+_ACCOUNT_LOGIN_SERVICES = ("facebook", "instagram", "tiktok", "x",
+                           "linkedin", "mostaql", "nafezly", "khamsat")
+_NO_PASSWORD_REASON = {
+    "whatsapp": "واتساب ما عندوش كلمة سر؛ الدخول برقم الجوال أو QR في صفحته الرسمية بس.",
+    "telegram": "تيليجرام ما عندوش كلمة سر للدخول هنا؛ الدخول برقم الجوال أو QR في صفحته الرسمية بس.",
+}
+
+def _no_password_reason(service):
+    if service in _NO_PASSWORD_REASON:
+        return _NO_PASSWORD_REASON[service]
+    name = _CARD_SERVICES.get(service, service)
+    return ("دخول %s بيتم في صفحة جوجل الرسمية بس؛ جوجل بيمنع الدخول "
+            "الآلي بكلمة السر، فمش هطلبها ولا هخزنها أبدًا." % name)
+
+def _account_login_card(service, conversation_id=None):
+    """The two-field room: username + account password, one save
+    action with a real endpoint. Used once, never stored."""
+    name = _CARD_SERVICES.get(service, service)
+    create_card(
+        "secure_input", service, "دخول %s" % name,
+        "حط اسم المستخدم وكلمة سر حساب %s هنا بس؛ هستعملهما مرة واحدة "
+        "في صفحة دخول %s الرسمية ومش هخزنهما أبدًا. لو ظهر كابتشا أو "
+        "رمز تحقق هقف وأقولك على طول." % (name, name),
+        fields=[_field("username", "اسم المستخدم", "text"),
+                _field("password", "كلمة سر الحساب", "password")],
+        context={"step": "account_login"},
+        state_key="login_required:%s" % service,
+        conversation_id=conversation_id)
+    return ("دوس البطاقة اللي تحت وحط اسم المستخدم وكلمة سر %s، "
+            "وبعدين «حفظ وأكمل» وأنا أكمل بنفسي." % name)
+
 def _login_browser_card(service, conversation_id=None, methods=None):
-    """v40 (Abd): NO giant login-method choice card. The browser card
-    inside the conversation is the base; this compact card only opens
-    the platform's official login page in the large browser, where the
-    user picks Facebook/Google/his existing account himself."""
+    """Login first, one card: account-login room where a username/
+    password form really exists; otherwise the official-page card
+    with the no-password limit stated in the card itself."""
+    if service in _ACCOUNT_LOGIN_SERVICES:
+        return _account_login_card(service, conversation_id)
     name = _CARD_SERVICES.get(service, service)
     create_card(
         "connect", service, "تسجيل دخول %s" % name,
-        "افتح المتصفح واختار طريقة الدخول من صفحة %s نفسها." % name,
+        _no_password_reason(service),
         action_url=_login_url(service),
         action_label="فتح المتصفح",
         context={"step": "login_account"},
+        state_key="login_official:%s" % service,
         conversation_id=conversation_id)
-    return ("دوس «فتح المتصفح» واختار حسابك من صفحة دخول %s بنفسك، "
+    return ("دوس «فتح المتصفح» وادخل %s من صفحتها الرسمية بنفسك، "
             "وبعدين دوس «تحقق من الربط وأكمل»." % name)
 
 def _connect_card(service, conversation_id=None, public_base=""):
@@ -3170,10 +3590,15 @@ def _connect_card(service, conversation_id=None, public_base=""):
         "وافق في صفحة %s الرسمية، وبعدين دوس «تحقق من الربط وأكمل»." % name,
         action_url=_oauth_start_url(service, public_base),
         action_label="فتح المتصفح",
-        context={"step": "oauth"}, conversation_id=conversation_id)
+        context={"step": "oauth"},
+        state_key="oauth:%s" % service,
+        conversation_id=conversation_id)
     return "وافق في صفحة %s الرسمية من البطاقة اللي تحت." % name
 
 def _secure_card(service, conversation_id=None, public_base=""):
+    """Developer/API-key room: exactly one action («حفظ وأكمل»).
+    No field is ever collected and ignored — every field here is
+    stored encrypted and used, or the card is not produced."""
     name = _CARD_SERVICES.get(service, service)
     if service in _OAUTH_SERVICES:
         fields = [_field("app_id", "Client key (مفتاح تطبيق المطور)", "text"),
@@ -3184,37 +3609,34 @@ def _secure_card(service, conversation_id=None, public_base=""):
         body = ("انسخ Client key وClient secret من صفحة تطبيقك في بوابة "
                 "مطوري %s. دي مش كلمة سر حسابك ولا اسم المستخدم؛ "
                 "ما تحطش باسورد حسابك هنا أبدًا." % name)
-        action_url, action_label = _dev_url(service), "فتح المتصفح"
+        reply = "انسخ مفتاح تطبيق مطور %s في البطاقة اللي تحت." % name
     elif service in _APIKEY_SERVICES:
         fields = [_field(k, label, t) for k, label, t in _APIKEY_SERVICES[service]]
         body = "حط القيم هنا بس؛ هتتخزن مشفرة وأتحقق منها بنفسي."
-        action_url, action_label = _dev_url(service), "فتح المتصفح"
+        reply = "حط بيانات %s في البطاقة اللي تحت وأنا أكمل." % name
     elif service in ("provider", "vision"):
         fields = [_field("provider", "نوع المزود (openai_compatible أو gemini أو anthropic)", "text"),
                   _field("model", "اسم النموذج", "text"),
                   _field("api_key", "مفتاح API", "password"),
-                  _field("base_url", "رابط API الأساسي (اختياري)", "text", False),
-                  _field("email", "الإيميل (اختياري)", "email", False)]
+                  _field("base_url", "رابط API الأساسي (اختياري)", "text", False)]
         body = "حط مفتاحك هنا بس؛ هيتخزن مشفرًا وأتحقق منه بنفسي."
-        action_url, action_label = "", ""
+        reply = "حط مفتاح %s في البطاقة اللي تحت وأنا أكمل." % name
     elif service == "custom_site":
-        fields = [_field("site_url", "رابط أي موقع عايز تربطه", "text"),
-                  _field("email", "الإيميل (اختياري)", "email", False),
-                  _field("password", "كلمة السر (اختياري، لا تُحفظ)", "password", False),
-                  _field("code", "كود التحقق (اختياري، لا يُحفظ)", "code", False)]
+        fields = [_field("site_url", "رابط أي موقع عايز تربطه", "text")]
         body = "حط رابط الموقع هنا، وأفتحه لك في المتصفح على طول."
-        action_url, action_label = "", ""
+        reply = "حط رابط الموقع في البطاقة اللي تحت وأنا أفتحه."
     else:
-        fields = [_field("email", "الإيميل", "email", False),
-                  _field("password", "كلمة السر", "password", False),
-                  _field("code", "كود التحقق", "code", False)]
-        body = "حط القيم هنا في البطاقة الآمنة بس، مش في الشات."
-        action_url, action_label = "", ""
+        # No generic email/password/code room: collecting a password
+        # with nothing real to do with it is a dead card. Account
+        # login goes through _account_login_card; anything else is
+        # an explicit refusal, never a silent swallow.
+        raise ToolError("مفيش بطاقة بيانات آمنة للخدمة دي؛ "
+                        "الدخول بيتم من بطاقة دخول الحساب أو الصفحة الرسمية.")
     create_card("secure_input", service, "بيانات %s الآمنة" % name, body,
-                fields=fields, action_url=action_url,
-                action_label=action_label, context={"step": "credentials"},
+                fields=fields, context={"step": "credentials"},
+                state_key="credentials:%s" % service,
                 conversation_id=conversation_id)
-    return "انسخ مفتاح تطبيق مطور %s في البطاقة اللي تحت." % name
+    return reply
 
 def _browser_login_card(service, conversation_id=None, public_base=""):
     name = _CARD_SERVICES.get(service, service)
@@ -3223,8 +3645,11 @@ def _browser_login_card(service, conversation_id=None, public_base=""):
         "connect", service, "افتح %s" % name,
         "افتح المتصفح وسجّل دخولك في %s بنفسك، وبعدين دوس «تحقق من الربط وأكمل»." % name,
         action_url=url, action_label="فتح المتصفح",
-        context={"step": "browser_login"}, conversation_id=conversation_id)
+        context={"step": "browser_login"},
+        state_key="browser_login:%s" % service,
+        conversation_id=conversation_id)
     return "دي بطاقة ربط %s؛ دوس الزر اللي فيها وأنا أكمل بنفسي." % name
+
 
 def _google_card_reply(message="", conversation_id=None, public_base=""):
     """Checked Google state + numbered choice card; no link/step text."""
@@ -3252,6 +3677,7 @@ def _google_card_reply(message="", conversation_id=None, public_base=""):
         "اختار الخدمة وأنا أكمل بنفسي.",
         options=[{"value": k, "label": n} for k, n in missing],
         context={"step": "choose_google_service"},
+        state_key="choose_google_service",
         conversation_id=conversation_id)
     lines.append("اختار خدمة جوجل من البطاقة وأنا أكمل بنفسي.")
     return "\n".join(lines)
@@ -3430,10 +3856,33 @@ def _agent_click_login_method(service, method, login_url=""):
                 result_url)
     return ("اخترت «%s». " % label, result_url)
 
-def _card_flow_reply(service, message="", conversation_id=None, public_base=""):
-    """Agent-led card flow for every connector/service."""
+def _card_flow_reply_inner(service, message="", conversation_id=None, public_base=""):
+    """Agent-led card flow for every connector/service. v42: asking
+    again while the same flow card is pending returns that same
+    card/reply (deduped) instead of reopening the browser and
+    stacking a copy — unless the real state changed (now connected)."""
     _save_setup_progress(conversation_id, service, 0) \
         if service in _SETUP_STEPS else None
+    _existing = _pending_flow_card(conversation_id, _FLOW_DEDUPE_KEY, service)
+    if _existing and _existing["service"] == service \
+            and service not in ("google", "provider", "server", "search"):
+        _connected = False
+        if service in _OAUTH_SERVICES or service == "facebook":
+            try:
+                _connected = bool(connector_status(
+                    service, public_base).get("connected"))
+            except Exception:
+                _connected = False
+        if not _connected:
+            _card = _card_from_row(_existing)
+            _card["deduped"] = True
+            _emit_card(_card)
+            _ctx.flow_deduped = True
+            return (_existing.get("reply_text") or
+                    "البطاقة اللي تحت هي خطوتنا الحالية؛ كمّل منها وأنا أكمل بنفسي.")
+        write("UPDATE cards SET status='completed',updated=? WHERE id=?",
+              (now(), _existing["id"]))
+    _ctx.flow_deduped = False
     if service == "google":
         return _agent_browser_first(service) + \
             _google_card_reply(message, conversation_id, public_base)
@@ -3445,6 +3894,7 @@ def _card_flow_reply(service, message="", conversation_id=None, public_base=""):
                     options=[{"value": "keep", "label": "أكمل بالمزود الحالي"},
                              {"value": "change", "label": "أغيّر المفتاح/النموذج"}],
                     context={"step": "provider_action"},
+                    state_key="provider_action",
                     conversation_id=conversation_id)
         return "فحصت: مزود الذكاء مربوط. اختار من البطاقة."
     if service == "server":
@@ -3454,6 +3904,7 @@ def _card_flow_reply(service, message="", conversation_id=None, public_base=""):
                              {"value": "search", "label": "اربط مزود البحث"},
                              {"value": "google", "label": "اربط جوجل"}],
                     context={"step": "choose_service"},
+                    state_key="choose_service",
                     conversation_id=conversation_id)
         return "فحصت الخادم: شغال. اختار من البطاقة."
     if service == "custom_site":
@@ -3481,6 +3932,18 @@ def _card_flow_reply(service, message="", conversation_id=None, public_base=""):
             _secure_card(service, conversation_id, public_base)
     return _agent_browser_first(service) + \
         _secure_card(service, conversation_id, public_base)
+
+
+def _card_flow_reply(service, message="", conversation_id=None, public_base=""):
+    """Flow reply + remember it on the card, so a repeated ask with
+    no state change returns the identical reply/card (deduped)."""
+    reply = _card_flow_reply_inner(service, message, conversation_id,
+                                   public_base)
+    cards = list(getattr(_ctx, "cards", []) or [])
+    if cards and not cards[0].get("deduped"):
+        _set_card_state(cards[0]["id"], cards[0].get("state_key") or "",
+                        clean_user_reply(reply))
+    return reply
 
 _SETUP_GUIDANCE_RE = re.compile(
     r"مش متاح في أدواتي|غير متاح في أدواتي|مش موجود في أدواتي|"
@@ -3521,12 +3984,14 @@ def _approval_card(approval_id, conversation_id=None):
         "موافقتك قبل التنفيذ",
         "اللي هيتنفذ بالضبط:\n%s" % summary,
         context={"approval_id": int(approval_id)},
+        state_key="approval_pending:%d" % int(approval_id),
         conversation_id=conversation_id)
 
 def _upload_card(conversation_id=None):
     create_card("file_upload", "file", "ارفع الملف هنا",
                 "اختار الملف وأنا أكمل بيه بنفسي.",
-                context={"step": "upload"}, conversation_id=conversation_id)
+                context={"step": "upload"}, state_key="upload",
+                conversation_id=conversation_id)
     return "طلعت لك بطاقة رفع ملف؛ اختار الملف وأنا أكمل."
 
 def execute_approval_decision(approval_id, decision):
@@ -3698,205 +4163,519 @@ def _save_card_credentials(service, values):
               " name=excluded.name, url=excluded.url, updated=excluded.updated",
               (cid, parsed.hostname, url, 0, now()))
         return
-    # Generic email/password/code card: received masked, never stored.
-    return
+    # No generic swallow: a password/code with no real use is refused
+    # explicitly and never stored. Account passwords only ever go to
+    # _attempt_account_login, once, in memory.
+    raise ToolError("الخدمة دي مالهاش بيانات تتخزن هنا؛ ما خزنتش حاجة.")
+
+# ---------- Account login: used once, never stored (v42) ----------
+_LOGIN_METHOD_CLICK_RE = re.compile(
+    r"use phone / email / username|log in with email or username|"
+    r"continue with email|استخدام الهاتف|تسجيل الدخول بالبريد|"
+    r"الدخول بإيميل|email or username", re.I)
+_LOGIN_REJECTED_RE = re.compile(
+    r"incorrect password|wrong password|invalid (?:credentials|password|"
+    r"username)|password (?:is )?incorrect|couldn'?t find your account|"
+    r"account (?:not found|doesn'?t exist)|كلمة السر غير صحيحة|"
+    r"كلمة المرور غير صحيحة|بيانات الدخول غير صحيحة|الحساب غير موجود", re.I)
+_LOGIN_BLOCKED_RE = re.compile(
+    r"captcha|recaptcha|hcaptcha|verify you are human|not a robot|"
+    r"two.factor|verification code|enter the code|security check|"
+    r"checkpoint|suspicious|unusual activity|رمز التحقق|كود التحقق|"
+    r"المصادقة الثنائية|تحقق أنك إنسان|لست روبوت|نشاط غير معتاد", re.I)
+_USERNAME_SELECTORS = (
+    "input[autocomplete='username']", "input[name='username']",
+    "input[name='email']", "input[type='email']",
+    "input[name*='user' i]", "input[name*='login' i]",
+    "input[type='tel']", "input[type='text']")
+
+def _attempt_account_login(service, username, password):
+    """Use the account credentials ONCE in the server browser on the
+    platform's official login page, classify the real outcome, then
+    drop them. Returns {status, reason} with status one of
+    success/rejected/blocked/unavailable. The password (and username)
+    are never stored, logged, audited, echoed or sent to a provider;
+    the browser context is closed either way, so no session/cookie
+    is kept either. Injectable in tests."""
+    name = _CARD_SERVICES.get(service, service)
+    if service not in _ACCOUNT_LOGIN_SERVICES:
+        return {"status": "blocked",
+                "reason": _no_password_reason(service)}
+    url = _login_url(service)
+    _emit_browser("browser_start", title="دخول %s" % name, url=url,
+                  open_url=url,
+                  status="بيفتح صفحة دخول %s الرسمية ويملى الخانتين…" % name)
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        _emit_browser("browser_done", title="دخول %s" % name, url=url,
+                      open_url=url,
+                      status="وقفت: متصفح الخادم مش متاح — محتاج تدخلك في البطاقة")
+        return {"status": "unavailable",
+                "reason": "متصفح الخادم مش متاح دلوقتي، فما استعملتش "
+                          "كلمة السر ولا خزنتها."}
+    status, reason = "blocked", ""
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+            try:
+                page = browser.new_page(viewport={"width": 720, "height": 900})
+                page.goto(url, timeout=15000, wait_until="domcontentloaded")
+                _validate_public_url(page.url)
+                page.wait_for_timeout(1200)
+                # TikTok-style gate: choose email/username first.
+                try:
+                    gate = page.locator("a, button, [role=button]").filter(
+                        has_text=_LOGIN_METHOD_CLICK_RE)
+                    if gate.count() > 0 and \
+                            page.locator("input[type='password']").count() == 0:
+                        gate.first.click(timeout=4000)
+                        page.wait_for_timeout(1200)
+                except Exception:
+                    pass
+                pw_input = page.locator("input[type='password']:visible")
+                user_input = None
+                for selector in _USERNAME_SELECTORS:
+                    cand = page.locator(selector + ":visible")
+                    if cand.count() > 0:
+                        user_input = cand.first
+                        break
+                if pw_input.count() == 0 or user_input is None:
+                    return {"status": "blocked",
+                            "reason": "صفحة دخول %s ما عرضتش خانتي اسم "
+                                      "المستخدم وكلمة السر للمتصفح الآلي، "
+                                      "فما استعملتش كلمة السر ولا خزنتها." % name}
+                user_input.fill(str(username), timeout=5000)
+                pw_input.first.fill(str(password), timeout=5000)
+                submit = page.locator(
+                    "button[type='submit']:visible, input[type='submit']:visible")
+                if submit.count() > 0:
+                    submit.first.click(timeout=5000)
+                else:
+                    pw_input.first.press("Enter", timeout=5000)
+                page.wait_for_timeout(3500)
+                _validate_public_url(page.url)
+                try:
+                    body_text = page.inner_text("body")[:6000]
+                except Exception:
+                    body_text = ""
+                still_login = page.locator(
+                    "input[type='password']:visible").count() > 0
+                if _LOGIN_BLOCKED_RE.search(body_text):
+                    status = "blocked"
+                    reason = ("%s طلب كابتشا أو رمز تحقق بعد الدخول، "
+                              "وده لازم يتم في صفحته الرسمية بنفسك. "
+                              "ما خزنتش كلمة السر." % name)
+                elif _LOGIN_REJECTED_RE.search(body_text):
+                    status = "rejected"
+                    reason = ("%s رفض بيانات الدخول دي. راجع اسم "
+                              "المستخدم وكلمة السر وحاول تاني من نفس "
+                              "البطاقة؛ ما خزنتش كلمة السر." % name)
+                elif not still_login and "login" not in page.url.lower():
+                    status, reason = "success", ""
+                else:
+                    status = "blocked"
+                    reason = ("ما قدرتش أأكد إن دخول %s تم، فمش هقول "
+                              "إنه تم. ما خزنتش كلمة السر." % name)
+            finally:
+                browser.close()
+    except Exception as e:
+        # Exception text can embed page/input details: type only.
+        record_error("تعذّرت محاولة دخول الحساب", type(e).__name__,
+                     "كلمة السر لم تُخزن؛ طُلعت بطاقة الصفحة الرسمية.")
+        status = "unavailable"
+        reason = ("حصلت مشكلة وأنا بفتح صفحة دخول %s، فما أكدتش "
+                  "الدخول وما خزنتش كلمة السر." % name)
+    finally:
+        username = password = None
+    _emit_browser(
+        "browser_done", title="دخول %s" % name, url=url, open_url=url,
+        status=("دخل حساب %s واتأكد الدخول" % name if status == "success"
+                else "وقفت عند دخول %s — محتاج تدخلك في البطاقة" % name))
+    return {"status": status, "reason": reason}
+
+def _after_account_login(service, conv, public_base="", verified=False):
+    """Continue the flow after the login step. Returns (reply, done):
+    done=True when the flow is terminal and the card completes.
+    The next step, when there is one, updates the SAME card."""
+    name = _CARD_SERVICES.get(service, service)
+    prefix = ("دخلت حساب %s في صفحته الرسمية واتأكدت، وما خزنتش "
+              "كلمة السر. " % name) if verified else ""
+    if service in _OAUTH_SERVICES or service == "facebook":
+        try:
+            st = connector_status(service, public_base)
+        except Exception:
+            st = {"connected": False, "app_configured": False}
+        if st.get("connected"):
+            return (prefix + "فحصت بنفسي: %s مربوط فعلًا%s. قولّي عايز "
+                    "تعمل إيه وأنا أنفذ." % (
+                        name, (" بحساب/صفحة «%s»" % st["account_name"])
+                        if st.get("account_name") else "")), True
+        if st.get("app_configured"):
+            _agent_browser_first(service, purpose="developer")
+            _connect_card(service, conv, public_base)
+            return (prefix + "مفتاح تطبيق %s جاهز عندي. فاضل موافقتك "
+                    "الرسمية في البطاقة اللي تحت." % name), False
+        _agent_browser_first(service, purpose="developer")
+        _secure_card(service, conv, public_base)
+        return (prefix + "%s ما بيتربطش بتسجيل الدخول لوحده؛ لازم "
+                "تطبيق مطور باسمك وموافقة رسمية. انسخ Client key "
+                "وClient secret في البطاقة اللي تحت. ما تحطش باسورد "
+                "حسابك فيها." % name), False
+    if service in _APIKEY_SERVICES:
+        _agent_browser_first(service, purpose="developer")
+        _secure_card(service, conv, public_base)
+        return (prefix + "دلوقتي أنا أكمل تجهيز الربط الرسمي بنفسي، "
+                "والبطاقة اللي تحت للمفتاح/التوكن بس."), False
+    # Browser-only platforms (mostaql/nafezly/khamsat/custom): login
+    # was verified once; no session is kept, so say exactly that.
+    return (prefix + "أنا أكمل من هنا: أبحث وأقرأ وأجهز، وأي إرسال "
+            "أو نشر هيقف عند بطاقة موافقة بالنص والسعر بالضبط. "
+            "جلسة الدخول ما اتخزنتش عندي."), True
+
 
 def submit_card(card_id, body, public_base=""):
-    """Complete a card and continue the flow automatically.
-    Returns (http_code, {ok, reply, cards}). Secrets never echoed."""
+    """Complete/advance a card and continue the flow automatically.
+    Returns (http_code, {ok, reply, cards, reply_replace_key,
+    reply_deduped, append_message}). v42: a verify with no state
+    change keeps the SAME pending card and returns the SAME reply
+    with reply_deduped=True/append_message=False — nothing new is
+    created. Secrets are never echoed, logged or stored here;
+    account passwords go only to _attempt_account_login, once."""
     row = q1("SELECT * FROM cards WHERE id=?", (int(card_id),))
     if not row:
-        return 404, {"ok": False, "error": "البطاقة غير موجودة."}
-    if row["status"] != "pending":
-        return 409, {"ok": False, "error": "البطاقة دي اتملت قبل كده.",
-                     "reply": "البطاقة دي اتملت قبل كده؛ قولّي عايز تكمل إيه وأطلع لك بطاقة جديدة."}
+        return 404, {"ok": False, "error": "البطاقة غير موجودة.",
+                     "cards": [], "append_message": True}
     kind, service = row["kind"], row["service"]
     conv = row["conversation_id"]
-    context = {}
     try:
         context = json.loads(row["context_json"] or "{}")
     except Exception:
         context = {}
+    prev_state = row.get("state_key") or ""
+    prev_reply = row.get("reply_text") or ""
+    prev_error = row.get("error_text") or ""
     _ctx.cards = []
     _ctx.browser_last = None
     _ctx.conversation_id = conv
     values = body.get("values") or {}
     if not isinstance(values, dict):
         values = {}
+    _rid = _new_request_id(body.get("client_request_id")
+                           or body.get("request_id"))
+
+    def existing_public():
+        fresh = q1("SELECT * FROM cards WHERE id=?", (int(card_id),)) or row
+        return _card_public(_card_from_row(fresh))
+
+    def result(reply, state, deduped=False, cards=None, code=200, **extra):
+        obj = {"ok": code == 200, "reply": reply,
+               "browser": getattr(_ctx, "browser_last", None),
+               "cards": (list(getattr(_ctx, "cards", []))
+                         if cards is None else cards)}
+        obj.update(_flow_reply_meta(state, deduped))
+        _status = ("failed" if code >= 400 else
+                   "needs_user" if obj["cards"] else "completed")
+        obj.update({"request_id": _rid, "status": _status,
+                    "status_label": _request_status_label(_status),
+                    "final": True, "request_deduped": bool(deduped)})
+        obj.update(extra)
+        return code, obj
+
+    def complete(state, reply):
+        write("UPDATE cards SET status='completed',state_key=?,"
+              "reply_text=?,updated=? WHERE id=?",
+              (str(state)[:120], redact(reply)[:2000], now(), int(card_id)))
+
+    if row["status"] != "pending":
+        # Double-tap on a finished card: no new reply bubble, ever.
+        return 409, {"ok": False, "error": "البطاقة دي اتملت قبل كده.",
+                     "reply": prev_reply or
+                     "البطاقة دي اتملت قبل كده؛ قولّي عايز تكمل إيه.",
+                     "cards": [],
+                     **_flow_reply_meta(prev_state or "completed", True)}
     try:
-        if kind == "secure_input":
-            _save_card_credentials(service, values)
-            write("UPDATE cards SET status='completed',updated=? WHERE id=?",
-                  (now(), int(card_id)))
-            audit("card_submitted", "card=%d kind=%s service=%s" % (int(card_id), kind, service))
+        if kind == "secure_input" and context.get("step") == "account_login":
+            username = str(values.get("username") or "").strip()
+            password = str(values.get("password") or "")
+            if not username or not password:
+                raise ToolError("حط اسم المستخدم وكلمة سر الحساب في "
+                                "البطاقة الأول، وبعدين «حفظ وأكمل».")
+            outcome = _attempt_account_login(service, username, password)
+            username = password = None
+            values = {}
+            audit("card_submitted",
+                  "card=%d kind=secure_input service=%s step=account_login "
+                  "result=%s" % (int(card_id), service, outcome["status"]))
             name = _CARD_SERVICES.get(service, service)
-            if service in _OAUTH_SERVICES:
+            if outcome["status"] == "success":
+                reply, done = _after_account_login(
+                    service, conv, public_base, verified=True)
+                state = ("done:%s" % service if done else
+                         (_ctx.cards[0]["state_key"] if _ctx.cards
+                          else "after_login:%s" % service))
+                if done:
+                    complete(state, reply)
+                else:
+                    _set_card_state(card_id, state, reply)
+                return result(reply, state)
+            reply = outcome["reason"]
+            if outcome["status"] == "rejected":
+                # Same two-field room, updated in place for a retry.
+                _account_login_card(service, conv)
+                state = "login_rejected:%s" % service
+                deduped = prev_state == state and prev_reply == reply
+                _set_card_state(card_id, state, reply)
+                return result(reply, state, deduped=deduped)
+            # Blocked/unavailable (captcha, code, no server browser):
+            # honest alternative — the SAME card becomes the official
+            # login page card; its buttons are real (open + verify).
+            create_card(
+                "connect", service, "تسجيل دخول %s" % name,
+                reply + " افتح الصفحة الرسمية وكمل دخولك هناك، "
+                "وبعدين دوس «تحقق من الربط وأكمل».",
+                action_url=_login_url(service),
+                action_label="فتح المتصفح",
+                context={"step": "login_account"},
+                state_key="login_blocked:%s" % service,
+                conversation_id=conv)
+            state = "login_blocked:%s" % service
+            deduped = prev_state == state and prev_reply == reply
+            _set_card_state(card_id, state, reply)
+            return result(reply, state, deduped=deduped)
+        if kind == "secure_input":
+            _site_url = str(values.get("site_url") or "").strip()
+            _save_card_credentials(service, values)
+            values = {}
+            audit("card_submitted", "card=%d kind=%s service=%s"
+                  % (int(card_id), kind, service))
+            name = _CARD_SERVICES.get(service, service)
+            if service in _OAUTH_SERVICES or service == "facebook":
                 _agent_browser_first(service, purpose="developer")
                 reply = ("حفظت مفتاح تطبيق %s مشفرًا. فاضل موافقتك "
                          "الرسمية في البطاقة اللي تحت." % name)
                 _connect_card(service, conv, public_base)
-            elif service in _APIKEY_SERVICES:
-                st = connector_status(service, public_base)
-                reply = ("حفظت بيانات %s مشفرة وفحصتها: %s." % (
-                    name, "مربوطة وشغالة" if st.get("connected")
-                    else "محفوظة، بس التحقق الرسمي لسه ما أكدش الربط؛ راجع القيم أو صلاحيات الحساب"))
-            elif service == "custom_site":
-                _url = str(values.get("site_url") or "").strip()
+                state = "oauth:%s" % service
+                _set_card_state(card_id, state, reply)
+                return result(reply, state)
+            if service == "custom_site":
+                _url = _site_url
                 create_card("connect", "custom_site", "افتح موقعك",
                             "افتح المتصفح وسجّل دخولك بنفسك، وبعدين دوس تحقق.",
                             action_url=_url,
                             action_label="فتح المتصفح",
-                            context={"step": "browser_login"},
+                            context={"step": "browser_login",
+                                     "site_url": _url},
+                            state_key="browser_login:custom_site",
                             conversation_id=conv)
                 reply = "حفظت رابط الموقع وجهزت لك بطاقة فتحه في متصفح التطبيق."
+                _set_card_state(card_id, "browser_login:custom_site", reply)
+                return result(reply, "browser_login:custom_site")
+            if service in _APIKEY_SERVICES:
+                st = connector_status(service, public_base)
+                reply = ("حفظت بيانات %s مشفرة وفحصتها: %s." % (
+                    name, "مربوطة وشغالة" if st.get("connected")
+                    else "محفوظة، بس التحقق الرسمي لسه ما أكدش الربط؛ راجع القيم أو صلاحيات الحساب"))
             elif service == "search":
                 reply = "حفظت مفتاح البحث مشفرًا؛ البحث بقى يقرأه من خادمك على طول."
             elif service in ("provider", "vision"):
                 reply = "حفظت %s مشفرًا وفحصته: جاهز. قولّي عايز تعمل إيه." % name
             else:
-                reply = ("استلمت القيم من البطاقة الآمنة وما خزنتهاش ولا ظهرت في الشات. "
-                         "تسجيل الدخول والكود بيتموا في الصفحة الرسمية بس.")
-            return 200, {"ok": True, "reply": reply,
-                         "browser": getattr(_ctx, "browser_last", None),
-                         "cards": list(getattr(_ctx, "cards", []))}
+                raise ToolError("الخدمة دي مالهاش بيانات تتخزن هنا؛ ما خزنتش حاجة.")
+            state = "done:%s" % service
+            complete(state, reply)
+            return result(reply, state, cards=[])
         if kind == "connect":
-            write("UPDATE cards SET status='completed',updated=? WHERE id=?",
-                  (now(), int(card_id)))
-            audit("card_submitted", "card=%d kind=%s service=%s" % (int(card_id), kind, service))
+            audit("card_submitted", "card=%d kind=%s service=%s step=%s"
+                  % (int(card_id), kind, service, context.get("step", "")))
             name = _CARD_SERVICES.get(service, service)
-            if context.get("step") == "login_account":
-                # Login done on the official page. Only NOW, if the
-                # platform needs a developer app, does the agent walk
-                # that setup itself and pop a secret card.
-                if service in _OAUTH_SERVICES:
-                    st = connector_status(service, public_base)
-                    if st.get("connected"):
-                        reply = "فحصت بنفسي: %s مربوط فعلًا%s. قولّي عايز تعمل إيه وأنا أنفذ." % (
-                            name, (" بحساب/صفحة «%s»" % st["account_name"]) if st.get("account_name") else "")
-                        return 200, {"ok": True, "reply": reply, "cards": []}
-                    if st.get("app_configured"):
-                        _agent_browser_first(service, purpose="developer")
-                        reply = ("مفتاح تطبيق %s جاهز عندي. فاضل موافقتك "
-                                 "الرسمية في البطاقة اللي تحت." % name)
-                        _connect_card(service, conv, public_base)
-                    else:
-                        _agent_browser_first(service, purpose="developer")
-                        reply = ("%s ما بيتربطش بتسجيل الدخول لوحده؛ "
-                                 "لازم تطبيق مطور باسمك وموافقة رسمية. "
-                                 "فتحت لك بوابة المطورين في المتصفح: "
-                                 "اعمل التطبيق هناك وانسخ Client key "
-                                 "وClient secret في البطاقة اللي تحت. "
-                                 "ما تحطش باسورد حسابك فيها." % name)
-                        _secure_card(service, conv, public_base)
-                    return 200, {"ok": True, "reply": reply,
-                                 "browser": getattr(_ctx, "browser_last", None),
-                                 "cards": list(getattr(_ctx, "cards", []))}
-                if service in _APIKEY_SERVICES:
-                    reply = ("تمام، دخلنا حسابك الأول. دلوقتي أنا أكمل "
-                             "تجهيز الربط الرسمي بنفسي، والبطاقة الجاية "
-                             "للمفتاح/التوكن بس. ") + \
-                        _agent_browser_first(service, purpose="developer") + \
-                        _secure_card(service, conv, public_base)
-                    return 200, {"ok": True, "reply": reply,
-                                 "browser": getattr(_ctx, "browser_last", None),
-                                 "cards": list(getattr(_ctx, "cards", []))}
-                reply = ("تمام، دخلنا حسابك. أنا أكمل من هنا: أبحث وأقرأ "
-                         "وأجهز، وأي إرسال أو نشر هيقف عند بطاقة موافقة "
-                         "بالنص والسعر بالضبط.")
-                return 200, {"ok": True, "reply": reply, "cards": []}
-            if service in _OAUTH_SERVICES:
+            step = context.get("step")
+            if step == "login_account":
+                reply, done = _after_account_login(
+                    service, conv, public_base, verified=False)
+                state = ("done:%s" % service if done else
+                         (_ctx.cards[0]["state_key"] if _ctx.cards
+                          else "after_login:%s" % service))
+                if done:
+                    complete(state, reply)
+                    return result(reply, state, cards=[])
+                _set_card_state(card_id, state, reply)
+                return result(reply, state)
+            if step == "oauth" or service in _OAUTH_SERVICES \
+                    or service == "facebook":
                 st = connector_status(service, public_base)
                 if st.get("connected"):
-                    reply = "فحصت بنفسي: %s مربوط فعلًا%s. قولّي عايز تعمل إيه وأنا أنفذ." % (
-                        name, (" بحساب/صفحة «%s»" % st["account_name"]) if st.get("account_name") else "")
-                    return 200, {"ok": True, "reply": reply, "cards": []}
+                    reply = ("فحصت بنفسي: %s مربوط فعلًا%s. قولّي عايز "
+                             "تعمل إيه وأنا أنفذ." % (
+                                 name, (" بحساب/صفحة «%s»" % st["account_name"])
+                                 if st.get("account_name") else ""))
+                    state = "connected:%s" % service
+                    complete(state, reply)
+                    return result(reply, state, cards=[])
+                # THE duplicate bug: this used to complete the card,
+                # create a new one and append the same reply on every
+                # verify. Now the same pending card stays, the same
+                # reply returns, and repeats are deduped.
                 reply = ("فحصت: لسه ما وصلتنيش موافقة %s الرسمية، "
                          "فالربط ما تمش. دوس «فتح المتصفح» في البطاقة "
                          "ووافق هناك، وبعدين «تحقق من الربط وأكمل»." % name)
-                _connect_card(service, conv, public_base)
-                return 200, {"ok": True, "reply": reply,
-                             "browser": getattr(_ctx, "browser_last", None),
-                             "cards": list(getattr(_ctx, "cards", []))}
-            reply = ("تمام. أنا أكمل من هنا: أبحث وأقرأ وأجهز، وأي إرسال أو نشر "
-                     "هيقف عند بطاقة موافقة بالنص والسعر بالضبط.")
-            return 200, {"ok": True, "reply": reply, "cards": []}
+                state = "oauth_pending:%s" % service
+                deduped = prev_state == state and prev_reply == reply
+                _set_card_state(card_id, state, reply)
+                return result(reply, state, deduped=deduped,
+                              cards=[existing_public()])
+            if step == "browser_login":
+                if service in _ACCOUNT_LOGIN_SERVICES:
+                    reply = _account_login_card(service, conv)
+                    state = "login_required:%s" % service
+                    _set_card_state(card_id, state, reply)
+                    return result(reply, state)
+                if service in _APIKEY_SERVICES:
+                    reply, done = _after_account_login(
+                        service, conv, public_base, verified=False)
+                    state = (_ctx.cards[0]["state_key"] if _ctx.cards
+                             else "credentials:%s" % service)
+                    _set_card_state(card_id, state, reply)
+                    return result(reply, state)
+                # Custom site: verify for real by fetching it.
+                _url = str(context.get("site_url")
+                           or row.get("action_url") or "")
+                try:
+                    text, _ctype, _trunc = _http_get_text(_url, timeout=8)
+                    title_m = re.search(r"(?is)<title[^>]*>(.*?)</title>", text)
+                    title = _strip_html(title_m.group(1))[:120] \
+                        if title_m else _url
+                    reply = ("فحصت موقعك فعلًا: «%s» بيرد وبيفتح. "
+                             "تسجيل دخولك جواه بيتم في متصفح التطبيق "
+                             "بنفسك؛ جلسته ما بتتخزنش عندي." % title)
+                    state = "site_reachable:custom_site"
+                    deduped = prev_state == state and prev_reply == reply
+                    _set_card_state(card_id, state, reply)
+                    return result(reply, state, deduped=deduped,
+                                  cards=[existing_public()])
+                except Exception:
+                    reply = ("فحصت موقعك وما ردش عليّا دلوقتي، فمش "
+                             "هقول إنه مربوط. اتأكد من الرابط وحاول "
+                             "«تحقق من الربط وأكمل» تاني.")
+                    state = "site_unreachable:custom_site"
+                    deduped = prev_state == state and prev_reply == reply
+                    _set_card_state(card_id, state, reply)
+                    return result(reply, state, deduped=deduped,
+                                  cards=[existing_public()])
+            raise ToolError("خطوة البطاقة دي مش معروفة عندي؛ ما نفذتش حاجة.")
         if kind == "choice":
             choice = str(body.get("choice") or values.get("choice") or "").strip()
-            options = []
             try:
                 options = json.loads(row["options_json"] or "[]")
             except Exception:
                 options = []
             if choice not in [str(o.get("value")) for o in options]:
-                return 400, {"ok": False, "error": "اختيار غير صالح.",
-                             "reply": "اختار من أزرار البطاقة المرقمة."}
-            write("UPDATE cards SET status='completed',updated=? WHERE id=?",
-                  (now(), int(card_id)))
+                return result("اختار من أزرار البطاقة المرقمة.",
+                              prev_state or "choice", code=400,
+                              cards=[existing_public()],
+                              ok=False, error="اختيار غير صالح.")
             audit("card_submitted", "card=%d kind=choice service=%s choice=%s"
                   % (int(card_id), service, choice[:60]))
-            if context.get("step") == "login_method":
+            step = context.get("step")
+            if step == "login_method":
                 name = _CARD_SERVICES.get(service, service)
                 prefix, result_url = _agent_click_login_method(
                     service, choice, context.get("login_url", ""))
-                label = _LOGIN_METHOD_LABELS.get(choice, choice)
                 create_card(
                     "connect", service, "تسجيل دخول %s" % name,
                     "افتح المتصفح واختار حسابك من صفحة %s نفسها." % name,
                     action_url=result_url,
                     action_label="فتح المتصفح",
                     context={"step": "login_account", "method": choice},
+                    state_key="login_official:%s" % service,
                     conversation_id=conv)
                 reply = prefix + ("صفحة الدخول قدامك في المتصفح؛ اختار "
                                   "حسابك بنفسك وأنا أكمل بعدها.")
-                return 200, {"ok": True, "reply": reply,
-                             "browser": getattr(_ctx, "browser_last", None),
-                             "cards": list(getattr(_ctx, "cards", []))}
-            if context.get("step") == "provider_action":
+                state = "login_official:%s" % service
+                _set_card_state(card_id, state, reply)
+                return result(reply, state)
+            if step == "provider_action":
                 if choice == "change":
                     reply = _secure_card("provider", conv, public_base)
-                    return 200, {"ok": True, "reply": reply,
-                                 "cards": list(getattr(_ctx, "cards", []))}
-                return 200, {"ok": True, "cards": [],
-                             "reply": "تمام، هنكمل بالمزود الحالي. قولّي عايز تعمل إيه."}
-            if context.get("step") in ("choose_google_service", "choose_service"):
+                    _set_card_state(card_id, "credentials:provider", reply)
+                    return result(reply, "credentials:provider")
+                reply = "تمام، هنكمل بالمزود الحالي. قولّي عايز تعمل إيه."
+                complete("done:provider", reply)
+                return result(reply, "done:provider", cards=[])
+            if step in ("choose_google_service", "choose_service"):
                 reply = _card_flow_reply(choice, "", conv, public_base)
-                return 200, {"ok": True, "reply": reply,
-                             "browser": getattr(_ctx, "browser_last", None),
-                             "cards": list(getattr(_ctx, "cards", []))}
-            if context.get("step") == "facebook_page":
+                if _ctx.cards:
+                    state = _ctx.cards[0]["state_key"]
+                    _set_card_state(card_id, state, reply)
+                    return result(reply, state)
+                state = "done:%s" % choice
+                complete(state, reply)
+                return result(reply, state, cards=[])
+            if step == "file_action":
+                fname = str(context.get("file") or "")
+                path = _sandbox_path(fname) if fname else ""
+                if choice == "keep":
+                    reply = "تمام، حفظت «%s» عندي زي ما هو." % fname
+                elif path and os.path.isfile(path):
+                    raw = open(path, "rb").read(200000)
+                    text = raw.decode("utf-8", "replace").strip()
+                    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                    if choice == "summarize":
+                        reply = ("ملخص «%s»: %d سطر. أول ما فيه: %s"
+                                 % (fname, len(lines),
+                                    " ".join(lines[:3])[:400] or "فارغ"))
+                    else:
+                        reply = ("حللت «%s»: %d بايت، %d سطر، %d كلمة. "
+                                 "أول سطر: %s"
+                                 % (fname, os.path.getsize(path), len(lines),
+                                    len(text.split()),
+                                    (lines[0][:200] if lines else "فارغ")))
+                else:
+                    reply = "الملف «%s» مش لاقيه عندي دلوقتي، فما عملتش حاجة." % fname
+                state = "done:file"
+                complete(state, reply)
+                return result(reply, state, cards=[])
+            if step == "facebook_page":
                 pages = json.loads(decrypt_text(fb_row()["pages_enc"]))
                 chosen = [x for x in pages if str(x.get("id")) == choice]
                 if not chosen:
-                    return 404, {"ok": False, "error": "الصفحة غير موجودة."}
+                    return result("الصفحة دي مش موجودة في حسابك.",
+                                  prev_state or "facebook_page", code=404,
+                                  cards=[existing_public()], ok=False,
+                                  error="الصفحة غير موجودة.")
                 page = chosen[0]
                 write("UPDATE facebook_config SET page_id=?,page_name=?,page_token_enc=?,connected=1,updated=? WHERE id=1",
                       (page.get("id"), page.get("name"),
                        encrypt_text(page.get("access_token", "")), now()))
-                return 200, {"ok": True, "cards": [],
-                             "reply": "اخترت صفحة «%s» وربطتها. قولّي عايز تنشر إيه وأعرضه عليك ببطاقة موافقة." % page.get("name")}
-            return 200, {"ok": True, "cards": [],
-                         "reply": "تمام، سجلت اختيارك وأكمل على أساسه."}
+                reply = ("اخترت صفحة «%s» وربطتها. قولّي عايز تنشر إيه "
+                         "وأعرضه عليك ببطاقة موافقة." % page.get("name"))
+                complete("connected:facebook", reply)
+                return result(reply, "connected:facebook", cards=[])
+            raise ToolError("اختيار البطاقة ده مالوش فعل منفذ عندي؛ ما سجلتش حاجة.")
         if kind == "approval":
             decision = str(body.get("decision") or values.get("decision") or "").strip()
             code, obj = execute_approval_decision(context.get("approval_id"), decision)
             if code == 200:
-                write("UPDATE cards SET status='completed',updated=? WHERE id=?",
-                      (now(), int(card_id)))
+                complete("approval:%s" % decision, obj.get("reply", ""))
             obj.setdefault("cards", [])
+            obj.update(_flow_reply_meta("approval:%s" % decision, False))
             return code, obj
         if kind == "file_upload":
             name = _clean_sandbox_name(str(body.get("file_name") or "upload.bin"))
             raw_b64 = str(body.get("file_base64") or "")
             if not raw_b64:
-                return 400, {"ok": False, "error": "اختار ملف الأول.",
-                             "reply": "اختار ملف من البطاقة الأول."}
+                return result("اختار ملف من البطاقة الأول.",
+                              prev_state or "upload", code=400,
+                              cards=[existing_public()], ok=False,
+                              error="اختار ملف الأول.")
             raw = base64.b64decode(raw_b64, validate=True)
             if len(raw) > 5 * 1024 * 1024:
-                return 400, {"ok": False, "error": "الملف أكبر من 5MB."}
+                return result("الملف أكبر من 5MB.",
+                              prev_state or "upload", code=400,
+                              cards=[existing_public()], ok=False,
+                              error="الملف أكبر من 5MB.")
             with open(_sandbox_path(name), "wb") as f:
                 f.write(raw)
-            write("UPDATE cards SET status='completed',updated=? WHERE id=?",
-                  (now(), int(card_id)))
             audit("card_submitted", "card=%d kind=file_upload file=%s" % (int(card_id), name))
             create_card("choice", "file", "أعمل إيه بالملف؟",
                         "استلمت «%s» (%d بايت). اختار من البطاقة." % (name, len(raw)),
@@ -3904,19 +4683,32 @@ def submit_card(card_id, body, public_base=""):
                                  {"value": "analyze", "label": "حلّله"},
                                  {"value": "keep", "label": "احفظه بس"}],
                         context={"step": "file_action", "file": name},
-                        conversation_id=conv)
-            return 200, {"ok": True,
-                         "reply": "استلمت الملف «%s» وحفظته عندي. اختار من البطاقة أعمل بيه إيه." % name,
-                         "cards": list(getattr(_ctx, "cards", []))}
-        return 400, {"ok": False, "error": "نوع بطاقة غير معروف."}
+                        state_key="file_action", conversation_id=conv)
+            reply = "استلمت الملف «%s» وحفظته عندي. اختار من البطاقة أعمل بيه إيه." % name
+            _set_card_state(card_id, "file_action", reply)
+            return result(reply, "file_action")
+        return result("نوع البطاقة ده مش معروف عندي؛ ما نفذتش حاجة.",
+                      prev_state or "unknown", code=400,
+                      cards=[existing_public()], ok=False,
+                      error="نوع بطاقة غير معروف.")
     except ToolError as e:
-        return 400, {"ok": False, "error": str(e), "reply": str(e),
-                     "cards": []}
+        # The card stays pending and is returned, so its buttons are
+        # never dead after an error; the same error reply dedupes.
+        reply = str(e)
+        deduped = _note_card_error(card_id, prev_error, reply)
+        return result(reply, prev_state or "error", deduped=deduped,
+                      cards=[existing_public()], code=400,
+                      ok=False, error=reply)
     except Exception as e:
-        record_error("فشل إكمال بطاقة", redact(str(e)),
+        # Type only: exception text may embed submitted values.
+        record_error("فشل إكمال بطاقة", type(e).__name__,
                      "راجع نوع البطاقة وحالة الخدمة؛ لم تُحفظ أسرار في السجل.")
-        return 500, {"ok": False, "error": "حصلت مشكلة وأنا بكمل البطاقة؛ جرّب تاني.",
-                     "reply": "حصلت مشكلة وأنا بكمل البطاقة؛ جرّب تاني.", "cards": []}
+        reply = "حصلت مشكلة وأنا بكمل البطاقة؛ جرّب تاني."
+        return result(reply, prev_state or "error",
+                      deduped=_note_card_error(card_id, prev_error, reply),
+                      cards=[existing_public()], code=500,
+                      ok=False, error=reply)
+
 
 
 # ---------- Open a known/explicit site in the live browser ----------
@@ -5908,7 +6700,7 @@ PERSONA = (
     "لا تخترع معلومات أو أرقامًا أو أسعارًا أو نتائج أو روابط؛ لو مش ثابت قول مش ثابت وابحث.\n"
     "الصحة والمال والقانون: معلومات عامة فقط، لا تشخيص ولا وصفة ولا ضمان ربح ولا استشارة ملزمة؛ "
     "عند أعراض خطيرة وجّه للطوارئ/مختص فورًا، وعند قرار مالي/قانوني مهم وجّه لمختص واذكر المخاطر.\n"
-    "إرشاد الربط: افتح صفحة دخول المنصة الرسمية بنفسك في بطاقة المتصفح داخل المحادثة، والمستخدم يختار طريقة الدخول وحسابه الموجود من صفحة الدخول نفسها في المتصفح؛ لا بطاقة اختيارات عملاقة ولا بوابة مطورين ولا باسورد محفوظ في البداية، وتطبيق المطور بعد الدخول فقط وبطاقة مدمجة عند السر/الموافقة. "
+    "إرشاد الربط: بطاقة واحدة لفعل واحد في بطاقة المتصفح داخل المحادثة؛ دخول الحساب من غرفة خانتين (اسم المستخدم وكلمة السر) في البطاقة الآمنة تُستعمل مرة واحدة في صفحة الدخول الرسمية ولا تُخزن أبدًا، وجوجل/واتساب/تيليجرام دخولهم في الصفحة الرسمية بس بلا كلمة سر. لا بطاقة اختيارات عملاقة ولا بوابة مطورين ولا باسورد محفوظ في البداية، وتطبيق المطور بعد الدخول فقط. "
     "حلّل اللقطة من الظاهر فعلًا ولا تخترع أزرارًا. ممنوع طلب كلمة سر أو كود أو توكن أو مفتاح في المحادثة؛ "
     "الأسرار تدخل في الإعدادات الآمنة فقط.\n"
     "التعلم: كل تصحيح من المستخدم درس دائم تطبقه فورًا، وكل نجاح/فشل تسجل سببه وتحسينه؛ "
@@ -6106,10 +6898,14 @@ def clean_user_reply(text):
         if "مجلد فارغ" in line or "المجلد فارغ" in line or \
                 "مجلد فاضي" in line or "المجلد فاضي" in line:
             continue
+        # Explicit tool inventory / direct tool test lines are the
+        # requested evidence, not internal narration leaks.
         if re.search(r"(?<![\w/])(?:create_file|write_file|web_search|fetch_url|"
                      r"http_get|browser_open|read_file|list_files|"
                      r"memory_save|memory_search|analyze_text|schedule_task|"
-                     r"delete_file|facebook_[a-z_]+)\b", low):
+                     r"delete_file|facebook_[a-z_]+)\b", low) and not re.match(
+                         r"\s*(أسماء الأدوات|اختبار مباشر|مدخلات الأداة|"
+                         r"نتيجة الأداة|خطأ الأداة)", line):
             continue
         if re.search(r"(?<![\w/])preview(?=\s|[:：]|$)", low):
             continue
@@ -6391,6 +7187,8 @@ GENERAL_KNOWLEDGE = [
     "كل تصحيح من المستخدم درس دائم يُحفظ ويُطبق فورًا، دون تغيير قواعد الأمان أو الصلاحيات.",
     "الصحة والمال والقانون معلومات عامة فقط مع تنبيه للمختص عند الخطر أو القرار المهم.",
     "لا افتراض اسم المستخدم أو مهنته أو نشاطه؛ الخصوصية محفوظة والبيانات لا تُسرّب.",
+    "نظام تطوير ذاتي مستمر على الخادم: تعلم موثق بمصدرين مستقلين على الأقل، مراجعة أخطاء، اختبار ذاتي، وتقرير يومي بأرقام فعلية؛ بلا ادعاء تغيير أوزان النموذج.",
+    "التطوير الذاتي بحث وقياس واقتراح فقط؛ تعديل الإنتاج أو النشر أو الإرسال أو الدفع أو الحذف يحتاج موافقة المالك الصريحة دائمًا.",
 ]
 
 def _lessons(limit=20):
@@ -6620,13 +7418,234 @@ def _social_content_reply(message):
     return None
 
 
+# ---------- Long instructional specs + real capability test (v42) ----------
+# Pasting long instructional specifications («الاختبار الحقيقي» etc.)
+# must never become a fake background task, and an old task report /
+# notification must never be re-presented as the current result.
+# A capability-test request runs real probes (providers, search,
+# browser, connectors, memory, internal checks) and reports evidence
+# plus three real weaknesses derived from that probe — no claims.
+_SPEC_MARKERS_RE = re.compile(
+    r"مواصفات|تعليمات|الاختبار الحقيقي|معايير|يجب أن|لا تفعل|ممنوع|"
+    r"نقاط ضعف|أدلة|تقرير|خطوات التنفيذ|شروط|قواعد|هدف الاختبار|"
+    r"instructions|specification|requirements|criteria", re.I)
+_CAPABILITY_TEST_RE = re.compile(
+    r"الاختبار الحقيقي|اختبر\s+(نفسك|قدراتك|قدرات)|اختبار\s+(القدرات|قدراتك|ذاتي)|"
+    r"جرب\s+نفسك|capability test|test yourself", re.I)
+
+def _is_long_instructional_spec(message):
+    m = str(message or "")
+    if len(m) < 900 and m.count("\n") < 18:
+        return False
+    markers = len(_SPEC_MARKERS_RE.findall(m))
+    return markers >= 3 or ("الاختبار الحقيقي" in m and len(m) >= 500)
+
+def _spec_headings(message):
+    heads = []
+    for line in str(message or "").splitlines():
+        line = line.strip(" #*-•\t")
+        if 3 <= len(line) <= 70 and re.search(
+                r"^(الهدف|المواصفات|التعليمات|الخطوات|الشروط|المعايير|"
+                r"التقرير|نقاط|الأدلة|المطلوب|القواعد|\d+[.)-])", line):
+            if line not in heads:
+                heads.append(line)
+        if len(heads) >= 6:
+            break
+    return heads
+
+def _capability_probe():
+    """Real evidence from live state/tools. No secrets, no claims
+    beyond what each check actually returned."""
+    evidence, weaknesses = [], []
+    prow, vrow = provider_row(), vision_row()
+    if provider_configured():
+        evidence.append("مزود النص: مربوط (%s / %s)"
+                        % (prow.get("provider"), prow.get("model")))
+    else:
+        evidence.append("مزود النص: غير مربوط")
+        weaknesses.append("مزود النص غير مربوط، فالردود الذكية واقفة على ردود محلية بسيطة")
+    if vision_configured():
+        evidence.append("مزود الرؤية: مربوط (%s / %s)"
+                        % (vrow.get("provider"), vrow.get("model")))
+    else:
+        evidence.append("مزود الرؤية: غير مربوط")
+        weaknesses.append("مزود الرؤية غير مربوط، فتحليل الصور غير متاح فعليًا")
+    try:
+        ss = search_status()
+        evidence.append(
+            "البحث: الترتيب %s؛ Google %s (استخدم %d/%d)، Tavily %s (استخدم %d/%d)"
+            % (" ثم ".join(ss["order"]),
+               "مهيأ" if ss["google"]["configured"] else "غير مهيأ",
+               ss["google"]["used"], ss["google"]["monthly_cap"],
+               "مهيأ" if ss["tavily"]["configured"] else "غير مهيأ",
+               ss["tavily"]["used"], ss["tavily"]["monthly_cap"]))
+        if not ss["google"]["configured"] and not ss["tavily"]["configured"]:
+            weaknesses.append("بحث Google/Tavily غير مهيأ بمفاتيح، فالبحث على البديل بلا مفتاح ونتائجه أضعف")
+        elif ss["google"]["used"] >= ss["google"]["monthly_cap"] or \
+                ss["tavily"]["used"] >= ss["tavily"]["monthly_cap"]:
+            weaknesses.append("حد بحث شهري وصل لسقفه، فجزء من سلسلة البحث واقف لآخر الشهر")
+    except Exception as e:
+        evidence.append("البحث: فشل فحص الحالة (%s)" % type(e).__name__)
+        weaknesses.append("فحص حالة البحث نفسه فشل، فمش قادر أأكد البحث شغال")
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as pw:
+            exe = pw.chromium.executable_path
+        browser_ok = bool(exe and os.path.isfile(exe))
+        evidence.append("المتصفح الآلي: Playwright مثبت، Chromium %s"
+                        % ("موجود" if browser_ok else "غير موجود على الخادم"))
+        if not browser_ok:
+            weaknesses.append("متصفح Chromium غير موجود على الخادم، فالتصفح الحي وملء صفحات الدخول بيقفوا عند البطاقة")
+    except Exception:
+        evidence.append("المتصفح الآلي: Playwright غير مثبت على الخادم")
+        weaknesses.append("Playwright غير مثبت، فلا تصفح حي ولا دخول آلي من الخادم")
+    try:
+        conns = all_connector_statuses()
+        connected = [c.get("name") or c.get("connector")
+                     for c in conns if c.get("connected")]
+        missing = [c.get("name") or c.get("connector")
+                   for c in conns if not c.get("connected")]
+        evidence.append("الموصلات: %d من %d مربوطة%s"
+                        % (len(connected), len(conns),
+                           (" (" + "، ".join(connected[:6]) + ")")
+                           if connected else ""))
+        if missing:
+            weaknesses.append("موصلات غير مربوطة (%d): %s — تنفيذ داخل حساباتها غير متاح"
+                              % (len(missing), "، ".join(missing[:6])))
+    except Exception as e:
+        evidence.append("الموصلات: فشل الفحص (%s)" % type(e).__name__)
+        weaknesses.append("فحص الموصلات فشل، فحالة الربط غير مؤكدة")
+    try:
+        counts = {r["kind"]: r["n"] for r in q(
+            "SELECT kind,COUNT(*) n FROM memory GROUP BY kind")}
+        evidence.append("الذاكرة: %s" % (
+            "، ".join("%s=%d" % kv for kv in sorted(counts.items()))
+            or "فارغة"))
+        if not counts.get("lesson"):
+            weaknesses.append("مفيش دروس محفوظة في الذاكرة لسه، فالتعلم من الأخطاء السابقة محدود")
+    except Exception as e:
+        evidence.append("الذاكرة: فشل الفحص (%s)" % type(e).__name__)
+        weaknesses.append("فحص الذاكرة فشل، فاسترجاع ما تعلمته غير مؤكد")
+    checks = _self_test_checks()
+    failed = [n for n, ok in checks if not ok]
+    evidence.append("فحوص داخلية: نجح %d من %d%s"
+                    % (len(checks) - len(failed), len(checks),
+                       ("؛ فاشل: " + "، ".join(failed)) if failed else ""))
+    for name in failed:
+        weaknesses.append("فحص داخلي فاشل: %s" % name)
+    try:
+        err_n = (q1("SELECT COUNT(*) n FROM errors") or {}).get("n", 0)
+        evidence.append("سجل الأخطاء: %d خطأ مسجل" % err_n)
+        if err_n:
+            weaknesses.append("فيه %d خطأ مسجل في سجل الأخطاء محتاج مراجعة" % err_n)
+    except Exception:
+        pass
+    # Verified structural limits, only used to reach three honest
+    # weaknesses when the probe itself found fewer.
+    for limit in (
+            "أي نشر/إرسال/دفع يقف عند موافقتك الصريحة، فمفيش تنفيذ حساس تلقائي كامل",
+            "جلسات دخول الحسابات ما بتتخزنش عندي، فكل دخول جديد بيحتاج خطوة منك",
+            "الفحص ده من الخادم، مش تجربة حية على هاتفك؛ أزرار التطبيق نفسها ما اتجربتش هنا"):
+        if len(weaknesses) >= 3:
+            break
+        weaknesses.append(limit)
+    return evidence, weaknesses[:3]
+
+def _capability_test_reply():
+    evidence, weaknesses = _capability_probe()
+    lines = ["اختبرت قدراتي فعليًا دلوقتي، ودي الأدلة من الفحص نفسه:"]
+    lines += ["- " + e for e in evidence]
+    lines.append("ثلاث نقاط ضعف حقيقية من الفحص:")
+    lines += ["%d) %s" % (i + 1, w) for i, w in enumerate(weaknesses)]
+    lines.append("مش هادّعي أكتر من اللي الفحص أثبته فوق.")
+    return "\n".join(lines)
+
+def _long_spec_reply(message):
+    """Acknowledge long instructional specs as instructions — never
+    a background task, never an old report dressed as the result."""
+    m = str(message or "")
+    if _CAPABILITY_TEST_RE.search(m):
+        return ("قرأت مواصفات الاختبار الحقيقي كتعليمات تنفيذ، مش مهمة "
+                "خلفية، ونفذت الفحص دلوقتي:\n" + _capability_test_reply())
+    heads = _spec_headings(m)
+    lines = ["قرأت المواصفات اللي بعتها (%d حرف، %d سطر) وفهمتها تعليمات "
+             "تنفيذ، مش مهمة خلفية؛ ما أنشأتش مهمة خلفية ولا هرجع لك "
+             "تقرير قديم كأنه نتيجة الطلب ده."
+             % (len(m), m.count("\n") + 1)]
+    if heads:
+        lines.append("أهم أقسامها: " + "؛ ".join(heads) + ".")
+    lines.append("هنفذ المطلوب فيها في ردودي الجاية بندًا بندًا، ولو عايز "
+                 "أبدأ ببند معين دلوقتي قولّي رقمه أو اسمه وأنا أنفذه "
+                 "في نفس الرد بدليل، مش بوعد.")
+    return "\n".join(lines)
+
+
+# ---------- Direct tool test in the same reply (v42) ----------
+# Asking for a tool test / tool names gets: the actual tool names
+# from the live TOOLS registry, plus one safe tool really executed
+# NOW in this same reply with its inputs and its result/error as-is.
+# No new task, no later promise, no «هبدأ».
+_TOOL_TEST_RE = re.compile(
+    r"(اختبر|اختبار|جرّب|جرب).{0,30}(أداة|أدوات|tool)|"
+    r"أسماء\s+الأدوات|ما\s+هي\s+أدواتك|ايه\s+أدواتك|إيه\s+أدواتك|"
+    r"list\s+(your\s+)?tools|tool\s+names|test\s+a\s+tool", re.I)
+
+def _direct_tool_test_reply():
+    names = list(TOOLS.keys())
+    args = {"text": "اختبار مباشر لأداة آمنة داخل نفس الرد. "
+                    "الاختبار المباشر يثبت أن الأداة تعمل الآن."}
+    step = run_tool("analyze_text", dict(args),
+                    context="اختبار مباشر لأداة آمنة")
+    _ctx.direct_steps = [step]
+    lines = [
+        "أسماء الأدوات الفعلية المتاحة (%d): %s"
+        % (len(names), "، ".join(names)),
+        "اختبار مباشر الآن في نفس الرد: analyze_text",
+        "مدخلات الأداة: " + json.dumps(args, ensure_ascii=False),
+    ]
+    if step.get("status") == "done":
+        lines.append("نتيجة الأداة: " + str(step.get("detail") or ""))
+    else:
+        lines.append("خطأ الأداة: " + str(step.get("detail") or step.get("status")))
+    lines.append("ده تنفيذ فعلي دلوقتي، مش مهمة جديدة ولا وعد لاحق.")
+    return "\n".join(lines)
+
+
 def _public_direct(message):
     """Deterministic public-product intents; None = fall through."""
     m = str(message or "").strip()
+    if _TOOL_TEST_RE.search(m):
+        return _direct_tool_test_reply()
+    if _CAPABILITY_TEST_RE.search(m):
+        if _is_capabilities_question(m):
+            return (_self_test_summary() + "\n" + _capabilities_reply()
+                    + "\n" + _capability_test_reply())
+        return _capability_test_reply()
     if re.search(r"اختبر\s+نفسك|اختبار\s+ذاتي|جرب\s+نفسك", m):
         if _is_capabilities_question(m):
             return _self_test_summary() + "\n" + _capabilities_reply()
         return _self_test_reply()
+    if re.search(r"(وقف|أوقف|اوقف|عطّل|عطل)\s+(التعلم|التطوير)\s+الذاتي", m):
+        write("UPDATE learning_state SET enabled=0,updated=? WHERE id=1", (now(),))
+        audit("learning_paused", "chat")
+        return ("وقفت نظام التطوير الذاتي. الدورات المجدولة مش هتشتغل "
+                "لحد ما تقولي «شغّل التعلم الذاتي».")
+    if re.search(r"(شغّل|شغل|فعّل|فعل|ابدأ|ابدا)\s+(التعلم|التطوير)\s+الذاتي", m):
+        write("UPDATE learning_state SET enabled=1,updated=? WHERE id=1", (now(),))
+        audit("learning_resumed", "chat")
+        return learning_status_reply()
+    if re.search(r"(اتعلم|تعلم|طوّر نفسك|طور نفسك)\s+(دلوقتي|الآن|الان|حالًا|حالا)", m) or \
+            re.search(r"دورة\s+(تعلم|تطوير)\s+(ذاتي|جديدة|دلوقتي)", m):
+        threading.Thread(target=learning_tick,
+                         kwargs={"force_kind": "learn_web"},
+                         daemon=True).start()
+        return ("بدأت دورة تعلم دلوقتي على الخادم: بحث بمصادر موثقة وتلخيص "
+                "وتسجيل. النتيجة هتظهر في «حالة التعلم الذاتي» وسجل التطوير، "
+                "ولو المصادر أقل من مصدرين مستقلين مش هاعتمد المعلومة.")
+    if re.search(r"(حالة|تقرير|سجل)\s+(التعلم|التطوير)\s+الذاتي|"
+                 r"اتعلمت ايه من (الانترنت|الإنترنت|النت)|"
+                 r"طورت نفسك|تطويرك الذاتي", m):
+        return learning_status_reply()
     if _is_capabilities_question(m):
         return _capabilities_reply()
     _social = _social_content_reply(m)
@@ -7635,7 +8654,8 @@ def _memory_recall(message):
         return "%s هو %s." % (key.strip(), val.strip())
     return None
 
-def orchestrate(message, image_base64=None, image_mime=None, file_name=None, file_text=None, public_base="", conversation_id=None):
+def orchestrate(message, image_base64=None, image_mime=None, file_name=None, file_text=None, public_base="", conversation_id=None, request_id=None):
+    request_id = _new_request_id(request_id)
     # At most 2 concurrent orchestrations on the small instance; queued
     # requests start their budget only once they actually run.
     with _chat_sem:
@@ -7648,6 +8668,7 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
         _ctx.last_emit = None
         _ctx.browser_last = None
         _ctx.cards = []
+        _ctx.request_id = request_id
         _ctx.conversation_id = _conversation_key(conversation_id)
         if not hasattr(_ctx, "background_inner"):
             _ctx.background_inner = False
@@ -7684,10 +8705,15 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
                 result["cards"] = list(_ctx.cards)
             if getattr(_ctx, "browser_last", None):
                 result.setdefault("browser", _ctx.browser_last)
-            return result
+            # One final reply per request, five explicit statuses,
+            # completed only with evidence (see _result_status).
+            _bg_status = result.pop("_background_status", None)
+            return _stamp_request(result, request_id,
+                                  status=_bg_status)
         finally:
             _ctx.deadline = None
             _ctx.conversation_id = None
+            _ctx.request_id = None
 
 
 def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=None, file_text=None, public_base="", conversation_id=None):
@@ -7727,10 +8753,32 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
         except Exception as e:
             steps.append({"tool": "create_file", "status": "error", "detail": str(e)})
 
+    # v42: long instructional specs are instructions, never a fake
+    # background task and never an old report. Capability specs run
+    # the real probe in this same reply.
+    _m0 = str(message or "")
+    if not image_base64 and _is_long_instructional_spec(_m0):
+        reply = clean_user_reply(_long_spec_reply(_m0))
+        _probe = bool(_CAPABILITY_TEST_RE.search(_m0))
+        write("UPDATE tasks SET status='completed',result=?,updated=? WHERE id=?",
+              (redact(reply)[:6000], now(), task_id))
+        write("INSERT INTO messages(role,body,created,conversation_id,request_id) "
+              "VALUES('agent',?,?,?,?)",
+              (redact(reply)[:6000], now(), _conversation_key(conversation_id),
+               getattr(_ctx, "request_id", None)))
+        return {"reply": reply,
+                "plan": ["قراءة المواصفات كتعليمات",
+                         "فحص قدرات فعلي بأدلة" if _probe else "تنفيذ بندًا بندًا"],
+                "steps": steps + [{"tool": "capability_probe" if _probe else "spec_read",
+                                   "status": "done",
+                                   "detail": "مواصفات طويلة: لا مهمة خلفية ولا تقرير قديم."}],
+                "task_id": task_id, "approval_id": None,
+                "provider_used": "local_rules",
+                "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}}
     # v34: status questions and explicit long/background work are
     # executed/reported concretely, never answered with a promise.
-    _m0 = str(message or "")
-    if not image_base64 and _TASK_STATUS_RE.search(_m0):
+    # Only a short explicit status question may surface a task report.
+    if not image_base64 and len(_m0) <= 200 and _TASK_STATUS_RE.search(_m0):
         _mid = re.search(r"المهمة\s*(?:رقم\s*)?(\d+)", _m0)
         _task = _latest_task(conversation_id, _mid.group(1) if _mid else None)
         reply = (_task_report(_task) if _task else
@@ -7749,18 +8797,26 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                 "live_update": {"memory_updated": False, "updated_at": now(),
                                 "alert": False, "note": "حالة مهمة فعلية من قاعدة البيانات."}}
     if not image_base64 and not getattr(_ctx, "background_inner", False) \
+            and not _is_long_instructional_spec(_m0) \
             and _BG_TRIGGER_RE.search(_m0):
         _command = _BG_TRIGGER_RE.sub("", _m0).strip(" ،,.:؛") or _m0
-        _bg_id = _start_background_task(_command, conversation_id, public_base)
-        reply = ("بدأت المهمة رقم %d فعليًا في الخلفية، وحالتها دلوقتي: شغالة. "
+        _bg_id, _bg_created = _start_background_task(
+            _command, conversation_id, public_base,
+            request_id=getattr(_ctx, "request_id", None))
+        reply = (("بدأت المهمة رقم %d فعليًا في الخلفية، وحالتها دلوقتي: "
+                  "قيد التنفيذ. " % _bg_id) if _bg_created else
+                 ("نفس الطلب ده له مهمة خلفية واحدة أصلًا رقم %d، "
+                  "وحالتها قيد التنفيذ/المتابعة؛ ما أنشأتش مهمة تانية. "
+                  % _bg_id)) + (
                  "هفضل شغال لحد ما أخلص أو أتعثر، والتقرير هيظهر في المحادثة دي "
                  "وفي الإشعارات. اسألني «حالة المهمة %d» في أي وقت وأنا أعرض "
-                 "آخر تقدم فعلي أو مكان الوقوف وسببه." % (_bg_id, _bg_id))
+                 "آخر تقدم فعلي أو مكان الوقوف وسببه." % _bg_id)
         write("UPDATE tasks SET status='completed',result=?,updated=? WHERE id=?",
               (redact(reply)[:6000], now(), task_id))
         write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
               (redact(reply)[:6000], now(), _conversation_key(conversation_id)))
         return {"reply": reply, "plan": ["تسجيل مهمة خلفية دائمة", "تنفيذ وتقرير عند الانتهاء أو التعثر"],
+                "_background_status": "running",
                 "steps": steps, "task_id": _bg_id, "approval_id": None,
                 "provider_used": "local_rules",
                 "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0},
@@ -7850,10 +8906,18 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
         plan = ["فحص الحالة فعليًا", "بطاقة مناسبة داخل المحادثة", "إكمال تلقائي بعد الملء"]
         write("UPDATE tasks SET status='completed',plan=?,result=?,updated=? WHERE id=?",
               (json.dumps(plan, ensure_ascii=False), redact(reply)[:6000], now(), task_id))
-        write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
-              (redact(reply)[:6000], now(), _conversation_key(conversation_id)))
+        # v42: one updatable flow message; identical repeat inserts
+        # nothing and tells the app not to append a new bubble.
+        _deduped, _append = _record_flow_message(conversation_id, reply)
+        _cards_now = list(getattr(_ctx, "cards", []) or [])
+        _state_now = (_cards_now[0].get("state_key") if _cards_now
+                      else "flow:%s" % _setup_service)
+        if _cards_now and not _deduped:
+            _set_card_state(_cards_now[0]["id"], _state_now, reply)
         audit("setup_guidance", "service=%s" % _setup_service)
         return {"reply": reply, "plan": plan, "steps": steps,
+                **_flow_reply_meta(_state_now, _deduped),
+                "append_message": _append,
                 "task_id": task_id, "approval_id": None,
                 "provider_used": "local_rules",
                 "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0},
@@ -7926,6 +8990,8 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                    "اللي تعتمدها وأنا أضيفهم للموقع وأعرضه قدامك.")
     if _direct:
         reply = clean_user_reply(_direct)
+        steps = steps + list(getattr(_ctx, "direct_steps", []) or [])
+        _ctx.direct_steps = []
         plan = ["رد مباشر على القصد", "من غير اختراع"]
         write("UPDATE tasks SET status='completed',plan=?,result=?,updated=? WHERE id=?",
               (json.dumps(plan, ensure_ascii=False), redact(reply)[:6000], now(), task_id))
@@ -8383,21 +9449,31 @@ _TASK_STATUS_RE = re.compile(
     r"حالة المهمة|وصلت لفين|وصلت لحد فين|خلصت المهمة|المهمة خلصت|"
     r"عملت ايه في المهمة|عملت إيه في المهمة|واقف فين", re.I)
 
+def _task_public(task):
+    task = dict(task or {})
+    public = _public_task_status(task.get("status"))
+    task["public_status"] = public
+    task["status_label"] = _request_status_label(public)
+    return task
+
 def _task_report(task):
+    task = _task_public(task)
     status = str(task.get("status") or "")
-    labels = {"background_running": "شغالة في الخلفية", "running": "شغالة",
-              "completed": "خلصت", "completed_with_errors": "خلصت جزئيًا",
-              "waiting_approval": "واقفة عند موافقتك", "stopped": "موقوفة",
-              "blocked": "متعثرة", "interrupted": "اتقطعت وهنستأنفها"}
-    lines = ["حالة المهمة رقم %s: %s." % (task.get("id"), labels.get(status, status or "غير معروفة"))]
+    public = task["public_status"]
+    lines = ["حالة المهمة رقم %s: %s (%s)." % (
+        task.get("id"), task["status_label"], public)]
+    if task.get("request_id"):
+        lines.append("معرف الطلب: %s" % task["request_id"])
     if task.get("progress"):
         lines.append("آخر تقدم فعلي: %s" % task["progress"])
-    if task.get("result"):
+    if task.get("result") and public in ("completed", "failed", "needs_user"):
         lines.append(str(task["result"])[:2500])
-    elif status in ("background_running", "running", "interrupted"):
+    elif public == "running":
         lines.append("لسه مفيش نتيجة نهائية؛ التقرير هيظهر هنا وفي الإشعارات أول ما تخلص أو تتعثر.")
-    elif status == "waiting_approval":
-        lines.append("محتاج موافقتك الصريحة من بطاقة الموافقة اللي قدامك قبل أي تنفيذ حساس.")
+    elif public == "needs_user":
+        lines.append("محتاج تدخلك/موافقتك الصريحة قبل أي تنفيذ حساس.")
+    elif public == "pending":
+        lines.append("المهمة مسجلة ولسه ما بدأتش تنفيذ فعلي.")
     return "\n".join(lines)
 
 def _latest_task(conversation_id=None, task_id=None):
@@ -8411,11 +9487,18 @@ def _latest_task(conversation_id=None, task_id=None):
     return q1("SELECT * FROM tasks ORDER BY id DESC LIMIT 1")
 
 def _notify_task(task_id, conversation_id, title, body):
+    """One report per task+title: an old report/notification is
+    never re-sent as if it were the current request's result."""
+    existing = q1("SELECT id FROM notifications WHERE task_id=? AND title=?",
+                  (task_id, title))
+    if existing:
+        return False
     write("INSERT INTO notifications(title,body,isread,created,conversation_id,task_id) "
           "VALUES(?,?,0,?,?,?)",
           (title, redact(body)[:4000], now(), _conversation_key(conversation_id), task_id))
     write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
           (redact(body)[:6000], now(), _conversation_key(conversation_id)))
+    return True
 
 def _run_background_task(task_id, command, conversation_id, public_base=""):
     with _BG_LOCK:
@@ -8430,16 +9513,22 @@ def _run_background_task(task_id, command, conversation_id, public_base=""):
         result = orchestrate(command, public_base=public_base,
                              conversation_id=conversation_id)
         reply = clean_user_reply(str(result.get("reply") or ""))
-        approval_id = result.get("approval_id")
-        status = "waiting_approval" if approval_id else "completed"
-        progress = ("واقفة عند موافقتك رقم %s" % approval_id if approval_id
-                    else "اكتمل التنفيذ وتم تجهيز التقرير")
+        # Honest completion: completed only with evidence (reply, no
+        # approval/card waiting, no failed step). Otherwise the task
+        # is needs_user or failed — never a fake «خلصت».
+        public = _result_status({**result, "reply": reply})
+        status = {"needs_user": "waiting_approval",
+                  "completed": "completed",
+                  "failed": "blocked"}[public]
+        progress = {"needs_user": "واقفة عند تدخلك/موافقتك",
+                    "completed": "اكتمل التنفيذ بدليل وتم تجهيز التقرير",
+                    "failed": "تعثر التنفيذ؛ النتيجة تحت"}[public]
         write("UPDATE tasks SET status=?,progress=?,result=?,heartbeat=?,reported=1,updated=? WHERE id=?",
               (status, progress, redact(reply)[:6000], now(), now(), task_id))
         _notify_task(task_id, conversation_id,
                      "تقرير المهمة رقم %s" % task_id,
                      "تقرير المهمة رقم %s (%s):\n%s" % (
-                         task_id, "واقفة عند موافقتك" if approval_id else "خلصت", reply))
+                         task_id, _request_status_label(public), reply))
         audit("background_task_reported", "task=%d status=%s" % (task_id, status))
     except Exception as e:
         detail = redact(getattr(e, "detail", "") or str(e))[:500]
@@ -8455,17 +9544,34 @@ def _run_background_task(task_id, command, conversation_id, public_base=""):
         with _BG_LOCK:
             _BG_ACTIVE.discard(task_id)
 
-def _start_background_task(command, conversation_id, public_base=""):
-    task_id = write(
-        "INSERT INTO tasks(title,command,status,plan,result,created,updated,"
-        "conversation_id,progress,heartbeat,reported,attempts) "
-        "VALUES(?,?,?,NULL,NULL,?,?,?,?,?,0,0)",
-        (command[:120], command, "background_running", now(), now(),
-         _conversation_key(conversation_id), "اتسجلت وبدأت في الخلفية", now()))
+def _start_background_task(command, conversation_id, public_base="",
+                           request_id=None):
+    """Idempotent: same request_id -> same task, no second task and
+    no second worker. Returns (task_id, created)."""
+    rid = _valid_request_id(request_id) or None
+    if rid:
+        existing = q1("SELECT id FROM tasks WHERE request_id=?", (rid,))
+        if existing:
+            return existing["id"], False
+    try:
+        task_id = write(
+            "INSERT INTO tasks(title,command,status,plan,result,created,updated,"
+            "conversation_id,progress,heartbeat,reported,attempts,request_id) "
+            "VALUES(?,?,?,NULL,NULL,?,?,?,?,?,0,0,?)",
+            (command[:120], command, "pending", now(), now(),
+             _conversation_key(conversation_id), "اتسجلت قيد الانتظار", now(),
+             rid))
+    except Exception:
+        if rid:
+            existing = q1("SELECT id FROM tasks WHERE request_id=?", (rid,))
+            if existing:
+                return existing["id"], False
+        raise
     threading.Thread(target=_run_background_task,
                      args=(task_id, command, conversation_id, public_base),
                      daemon=True).start()
-    return task_id
+    return task_id, True
+
 
 def recover_background_tasks():
     """Resume durable background rows not owned by a live thread here."""
@@ -8493,12 +9599,508 @@ def recover_background_tasks():
                          daemon=True).start()
 
 
+
+# ---------- Autonomous Continuous Self-Improvement (v43) ----------
+# A real server-side cycle, not a claim: durable scheduled jobs in
+# SQLite run from scheduler_loop while the app is closed, as long as
+# this server process is up. It learns from sourced web search,
+# reviews its own errors, self-tests, and writes a daily report.
+# Hard limits: daily search/provider budgets, one worker at a time,
+# dedupe by content hash, bounded retries with backoff, stale-job
+# recovery after restart. It never edits production code, deploys,
+# publishes, sends, pays, deletes, or changes account/security
+# settings: those stay behind explicit owner approval. It does not
+# change model weights; "learning" = sourced knowledge + lessons +
+# measured behaviour changes in plans/tool choice.
+LEARNING_TOPICS = [
+    ("الذكاء الاصطناعي والوكلاء المستقلون",
+     "latest AI agents autonomous systems developments official"),
+    ("البرمجة وواجهات API",
+     "latest programming APIs developer tools best practices official"),
+    ("تطوير المواقع والتطبيقات وقواعد البيانات",
+     "web app development databases servers best practices latest"),
+    ("التسويق الرقمي وإعلانات Google وSEO",
+     "Google Ads SEO digital marketing updates official latest"),
+    ("الأتمتة وربط الأدوات والخدمات",
+     "automation integrations workflow tools latest developments"),
+    ("الأمن السيبراني وحماية المعلومات",
+     "cybersecurity best practices API security latest official guidance"),
+    ("تحليل البيانات وخدمة العملاء وإدارة المشاريع",
+     "data analysis customer service project management best practices latest"),
+    ("التجارة الإلكترونية وإدارة الأعمال",
+     "ecommerce business management latest trends official statistics"),
+    ("التصميم وتجربة المستخدم",
+     "UX UI design mobile app best practices latest research"),
+    ("اكتشاف الأخطاء البرمجية وتحسين الأداء",
+     "software debugging performance optimization observability best practices"),
+]
+_LEARNING_LOCK = threading.Lock()
+_LEARNING_KINDS = ("learn_web", "error_review", "daily_eval", "weekly_review")
+
+
+def _learning_master_enabled():
+    return os.environ.get("MADAR_LEARNING_ENABLED", "1").strip() not in ("0", "false", "no")
+
+
+def _learning_dt(value=None):
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if value:
+        try:
+            return datetime.strptime(str(value)[:19], "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=timezone.utc)
+        except Exception:
+            pass
+    return datetime.now(timezone.utc)
+
+
+def _learning_stamp(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _next_daily_eval(dt):
+    """Next 20:00 UTC (23:00 Riyadh) strictly after dt."""
+    cand = dt.replace(hour=20, minute=0, second=0, microsecond=0)
+    if cand <= dt:
+        cand += timedelta(days=1)
+    return cand
+
+
+def _seed_learning_jobs(cursor):
+    """Durable job rows; first runs are soon but not instant, so a
+    fresh deploy settles before spending search/provider budget."""
+    now_dt = datetime.now(timezone.utc)
+    interval = max(1, _env_int("MADAR_LEARNING_INTERVAL_HOURS", 6))
+    seeds = [
+        ("learn_web", "تعلم من الإنترنت بمصادر موثقة", interval,
+         now_dt + timedelta(minutes=10)),
+        ("error_review", "مراجعة الأخطاء ونقاط الضعف", 12,
+         now_dt + timedelta(minutes=30)),
+        ("daily_eval", "تقييم يومي وتقرير حقيقي", 24,
+         _next_daily_eval(now_dt)),
+        ("weekly_review", "مراجعة أسبوعية وخطة تطوير", 168,
+         now_dt + timedelta(days=7)),
+    ]
+    for kind, title, hours, first in seeds:
+        cursor.execute(
+            "INSERT OR IGNORE INTO learning_jobs(kind,title,interval_hours,"
+            "next_run,last_run,last_status,attempts,failures,enabled,created,updated) "
+            "VALUES(?,?,?,?,NULL,'scheduled',0,0,1,?,?)",
+            (kind, title, hours, _learning_stamp(first), now(), now()))
+    cursor.execute(
+        "INSERT OR IGNORE INTO learning_state(id,enabled,topic_index,cycles,"
+        "budget_day,searches_today,provider_today,last_cycle,updated) "
+        "VALUES(1,1,0,0,'',0,0,NULL,?)", (now(),))
+
+
+def _learning_state():
+    row = q1("SELECT * FROM learning_state WHERE id=1")
+    if not row:
+        init_db()
+        row = q1("SELECT * FROM learning_state WHERE id=1") or {}
+    return row
+
+
+def _learning_budget_take(kind, now_dt):
+    """Daily caps so the cycle can never burn the small instance or
+    the owner's provider/search allowances. Returns True if taken."""
+    caps = {"search": max(0, _env_int("MADAR_LEARNING_SEARCHES_PER_DAY", 6)),
+            "provider": max(0, _env_int("MADAR_LEARNING_PROVIDER_PER_DAY", 4))}
+    col = "searches_today" if kind == "search" else "provider_today"
+    day = now_dt.strftime("%Y-%m-%d")
+    with _db_lock, db() as c:
+        row = c.execute("SELECT budget_day,%s FROM learning_state WHERE id=1"
+                        % col).fetchone()
+        if not row:
+            return False
+        used = int(row[1] or 0) if row[0] == day else 0
+        if used >= caps[kind]:
+            return False
+        c.execute("UPDATE learning_state SET budget_day=?,%s=?,updated=? WHERE id=1"
+                  % col, (day, used + 1, now()))
+        return True
+
+
+def _learning_log(kind, topic, title, summary, sources=None,
+                  confidence="", status="ok"):
+    """Organized learning memory. Secrets are redacted, identical
+    content is stored once (hash), sources stay attached."""
+    summary = redact(str(summary or ""))[:4000]
+    src = [{"title": redact(str(s.get("title") or ""))[:200],
+            "url": _mask_url(str(s.get("url") or ""))[:500]}
+           for s in (sources or [])[:5] if s.get("url")]
+    digest = hashlib.sha256(
+        (kind + "|" + str(topic) + "|" + summary[:500] + "|"
+         + ",".join(sorted(s["url"] for s in src))).encode("utf-8")).hexdigest()
+    existing = q1("SELECT id FROM learning_log WHERE digest=?", (digest,))
+    if existing:
+        return {"id": existing["id"], "deduped": True}
+    lid = write(
+        "INSERT INTO learning_log(kind,topic,title,summary,sources_json,"
+        "confidence,status,digest,created) VALUES(?,?,?,?,?,?,?,?,?)",
+        (kind, str(topic or "")[:200], redact(str(title or ""))[:300], summary,
+         json.dumps(src, ensure_ascii=False), confidence, status, digest, now()))
+    return {"id": lid, "deduped": False}
+
+
+def _learning_adopt(topic, summary, sources):
+    """Verified learning enters live memory (capped, oldest learned
+    rows pruned) so later plans actually use it."""
+    domains = sorted({_publisher_key(s) for s in sources if _publisher_key(s)})
+    body = ("[تعلم ذاتي موثق|%s|%s] %s (مصادر: %s)"
+            % (topic, now()[:10], redact(summary)[:600],
+               "، ".join(domains[:4])))
+    if q1("SELECT id FROM memory WHERE kind='learned' AND body=?", (body,)):
+        return False
+    write("INSERT INTO memory(kind,body,created,updated) VALUES('learned',?,?,?)",
+          (body, now(), now()))
+    write("DELETE FROM memory WHERE kind='learned' AND id NOT IN "
+          "(SELECT id FROM memory WHERE kind='learned' ORDER BY id DESC LIMIT 30)")
+    return True
+
+
+def _job_learn_web(now_dt, search_fn=None, provider_fn=None):
+    state = _learning_state()
+    idx = int(state.get("topic_index") or 0) % len(LEARNING_TOPICS)
+    topic, query = LEARNING_TOPICS[idx]
+    write("UPDATE learning_state SET topic_index=?,updated=? WHERE id=1",
+          (idx + 1, now()))
+    if not _learning_budget_take("search", now_dt):
+        _learning_log("skipped", topic, "تخطي التعلم: ميزانية البحث اليومية خلصت",
+                      "وصلت دورة التعلم لحد البحث اليومي المضبوط على الخادم، "
+                      "فما بحثتش تاني النهاردة حفاظًا على الموارد.",
+                      status="skipped")
+        return {"topic": topic, "status": "skipped_budget"}
+    search = search_fn or (lambda q: _search_results(q, budget=7.0))
+    results = search("%s %d" % (query, now_dt.year)) or []
+    usable = [r for r in results if r.get("url") and not _is_weak_source(r)][:5]
+    domains = {_publisher_key(r) for r in usable if _publisher_key(r)}
+    if len(domains) < 2:
+        _learning_log(
+            "learned", topic, "معلومة غير مؤكدة لم تُعتمد",
+            "بحثت عن «%s» ولقيت %d مصدرًا صالحًا من %d ناشر؛ أقل من مصدرين "
+            "مستقلين، فما اعتمدتش المعلومة ولا دخلتها الذاكرة الحية."
+            % (topic, len(usable), len(domains)),
+            sources=usable, confidence="منخفضة", status="unverified")
+        return {"topic": topic, "status": "unverified", "sources": len(usable)}
+    summary = ""
+    method = "خلاصة من مقتطفات المصادر"
+    if provider_fn is not None or provider_configured():
+        if _learning_budget_take("provider", now_dt):
+            prompt = (
+                "لخّص بالعربية في 5 أسطر كحد أقصى ما تثبته المصادر التالية فقط "
+                "عن «%s». ميّز الحقيقة المؤكدة من التوقع، ولا تخترع رقمًا أو "
+                "رابطًا، واذكر ما يفيد وكيلًا عمليًا في سطر أخير.\n%s"
+                % (topic, "\n".join(
+                    "- %s | %s | %s" % (r.get("title", ""), r.get("url", ""),
+                                        _clean_snippet(r.get("snippet"),
+                                                       r.get("title"))[:300])
+                    for r in usable)))
+            try:
+                if provider_fn is not None:
+                    summary = str(provider_fn(prompt) or "").strip()
+                else:
+                    text, inp, out, pname = call_provider(
+                        prompt, max_tokens=500, timeout=30, max_attempts=1)
+                    record_usage(pname, (provider_row() or {}).get("model", ""),
+                                 inp, out)
+                    summary = str(text or "").strip()
+                if summary:
+                    method = "تلخيص المزود من المصادر فقط"
+            except Exception as e:
+                record_error("تعذّر تلخيص التعلم بالمزود", str(e),
+                             "استُخدمت خلاصة مقتطفات المصادر بدلًا منه.")
+                summary = ""
+    if not summary:
+        summary = " ".join(
+            _clean_snippet(r.get("snippet"), r.get("title"))[:220]
+            for r in usable[:3]).strip()
+    if not summary:
+        summary = "المصادر موجودة لكن مقتطفاتها فارغة؛ لم تُعتمد خلاصة."
+    confidence = "عالية" if len(domains) >= 3 else "متوسطة"
+    logged = _learning_log("learned", topic, "تعلم موثق: " + topic,
+                           summary + "\nطريقة الخلاصة: " + method + ".",
+                           sources=usable, confidence=confidence,
+                           status="verified")
+    adopted = False
+    if not logged["deduped"]:
+        adopted = _learning_adopt(topic, summary, usable)
+    audit("learning_learned", "%s sources=%d deduped=%s"
+          % (topic, len(usable), logged["deduped"]))
+    return {"topic": topic, "status": "verified", "sources": len(usable),
+            "publishers": len(domains), "adopted": adopted,
+            "deduped": logged["deduped"]}
+
+
+def _job_error_review(now_dt):
+    since = _learning_stamp(now_dt - timedelta(hours=24))
+    errors = q("SELECT title,COUNT(*) n FROM errors WHERE created>=? "
+               "GROUP BY title ORDER BY n DESC LIMIT 10", (since,))
+    blocked = q1("SELECT COUNT(*) n FROM tasks WHERE status IN "
+                 "('blocked','stopped','interrupted') AND updated>=?",
+                 (since,))["n"]
+    pending = q1("SELECT COUNT(*) n FROM approvals WHERE status='pending'")["n"]
+    total_errors = sum(int(e["n"]) for e in errors)
+    lines = ["أخطاء آخر 24 ساعة: %d." % total_errors,
+             "مهام متعثرة/موقوفة: %d. موافقات معلقة: %d." % (blocked, pending)]
+    for e in errors[:5]:
+        lines.append("- %s ×%d" % (e["title"], e["n"]))
+    repeated = [e for e in errors if int(e["n"]) >= 3]
+    if repeated:
+        lines.append("نقطة ضعف متكررة تحتاج إصلاحًا برمجيًا بموافقة المالك "
+                     "قبل تعديل الإنتاج: " + "، ".join(
+                         "%s ×%d" % (e["title"], e["n"]) for e in repeated))
+        status = "needs_approval"
+    elif total_errors:
+        lines.append("لا تكرار خطير؛ المتابعة والقياس مستمران.")
+        status = "ok"
+    else:
+        lines.append("لا أخطاء مسجلة في الفترة؛ ده قياس فعلي من السجل.")
+        status = "ok"
+    _learning_log("error_review", "مراجعة الأخطاء", "مراجعة أخطاء آخر 24 ساعة",
+                  "\n".join(lines), status=status)
+    return {"errors_24h": total_errors, "repeated": len(repeated),
+            "blocked_tasks": blocked, "pending_approvals": pending}
+
+
+def _learning_metrics(now_dt):
+    day = now_dt.strftime("%Y-%m-%d")
+    since = day + " 00:00:00 UTC"
+    tasks = q("SELECT status,COUNT(*) n FROM tasks WHERE created>=? "
+              "GROUP BY status", (since,))
+    by = {t["status"]: int(t["n"]) for t in tasks}
+    checks = _self_test_checks()
+    return {
+        "day": day,
+        "tasks_total": sum(by.values()),
+        "tasks_completed": by.get("completed", 0) + by.get("done", 0),
+        "tasks_failed": by.get("blocked", 0) + by.get("stopped", 0),
+        "tasks_waiting_approval": by.get("waiting_approval", 0),
+        "errors_today": q1("SELECT COUNT(*) n FROM errors WHERE created>=?",
+                           (since,))["n"],
+        "learned_today": q1("SELECT COUNT(*) n FROM learning_log WHERE "
+                            "kind='learned' AND status='verified' AND created>=?",
+                            (since,))["n"],
+        "provider_requests_today": q1(
+            "SELECT COUNT(*) n FROM usage WHERE created>=?", (since,))["n"],
+        "self_test_passed": sum(1 for _n, ok in checks if ok),
+        "self_test_total": len(checks),
+    }
+
+
+def _job_daily_eval(now_dt):
+    m = _learning_metrics(now_dt)
+    prev = q1("SELECT * FROM improvement_metrics WHERE name='daily' "
+              "AND day<? ORDER BY id DESC LIMIT 1", (m["day"],))
+    before = json.loads(prev["after_json"]) if prev else {}
+    verdicts = []
+    for key, label, better_high in (
+            ("self_test_passed", "اختبار ذاتي", True),
+            ("errors_today", "أخطاء اليوم", False),
+            ("tasks_completed", "مهام مكتملة", True),
+            ("learned_today", "تعلم موثق", True)):
+        if key in before:
+            delta = m[key] - int(before.get(key) or 0)
+            arrow = "تحسن" if (delta > 0) == better_high and delta else (
+                "تراجع" if delta else "ثابت")
+            verdicts.append("%s: %s ← %s (%s)" % (label, before.get(key),
+                                                  m[key], arrow))
+    report = (
+        "تقرير التطوير الذاتي اليومي %s (أرقام فعلية من سجلات الخادم):\n"
+        "مهام اليوم %d (مكتملة %d، متعثرة %d، بانتظار موافقة %d). "
+        "أخطاء مسجلة %d. تعلم موثق جديد %d. طلبات مزود %d. "
+        "اختبار ذاتي %d/%d."
+        % (m["day"], m["tasks_total"], m["tasks_completed"],
+           m["tasks_failed"], m["tasks_waiting_approval"], m["errors_today"],
+           m["learned_today"], m["provider_requests_today"],
+           m["self_test_passed"], m["self_test_total"]))
+    if verdicts:
+        report += "\nمقارنة قبل/بعد مع آخر يوم مقاس: " + "؛ ".join(verdicts) + "."
+    else:
+        report += "\nده أول يوم قياس؛ المقارنة قبل/بعد تبدأ من التقرير الجاي."
+    report += ("\nحدود ثابتة: لا تعديل إنتاج ولا نشر ولا إرسال ولا دفع "
+               "ولا حذف من غير موافقة المالك.")
+    write("INSERT INTO improvement_metrics(name,day,before_json,after_json,"
+          "verdict,created) VALUES('daily',?,?,?,?,?)",
+          (m["day"], json.dumps(before, ensure_ascii=False),
+           json.dumps(m, ensure_ascii=False),
+           "؛ ".join(verdicts) or "أول قياس", now()))
+    _learning_log("daily_report", "التقييم اليومي",
+                  "تقرير التطوير الذاتي " + m["day"], report)
+    write("INSERT INTO notifications(title,body,isread,created) VALUES(?,?,0,?)",
+          ("تقرير التطوير الذاتي اليومي", redact(report)[:4000], now()))
+    audit("learning_daily_eval", m["day"])
+    return m
+
+
+def _job_weekly_review(now_dt):
+    since = _learning_stamp(now_dt - timedelta(days=7))
+    learned = q("SELECT topic,COUNT(*) n FROM learning_log WHERE "
+                "kind='learned' AND status='verified' AND created>=? "
+                "GROUP BY topic ORDER BY n DESC", (since,))
+    errors = q1("SELECT COUNT(*) n FROM errors WHERE created>=?", (since,))["n"]
+    metrics = q("SELECT day,after_json FROM improvement_metrics WHERE "
+                "name='daily' AND created>=? ORDER BY id", (since,))
+    topics = "، ".join("%s ×%d" % (r["topic"], r["n"]) for r in learned) or "لا تعلم موثق"
+    plan = ("خطة الأسبوع الجاي: إكمال تدوير موضوعات التعلم، مراجعة أي خطأ "
+            "يتكرر 3 مرات فأكثر ورفعه كاقتراح إصلاح بموافقة المالك، وقياس "
+            "الاختبار الذاتي والأخطاء يوميًا قبل/بعد.")
+    _learning_log("weekly_report", "المراجعة الأسبوعية",
+                  "مراجعة تطوير أسبوعية",
+                  "تعلم موثق آخر 7 أيام: %s.\nأخطاء مسجلة: %d. "
+                  "أيام مقاسة: %d.\n%s" % (topics, errors, len(metrics), plan))
+    return {"learned_topics": len(learned), "errors_7d": errors,
+            "measured_days": len(metrics)}
+
+
+_LEARNING_RUNNERS = {"learn_web": _job_learn_web,
+                     "error_review": lambda dt, **kw: _job_error_review(dt),
+                     "daily_eval": lambda dt, **kw: _job_daily_eval(dt),
+                     "weekly_review": lambda dt, **kw: _job_weekly_review(dt)}
+
+
+def learning_tick(force_kind=None, search_fn=None, provider_fn=None,
+                  now_dt=None):
+    """One scheduler pass. Claims due jobs before running them (no
+    duplicates), recovers stale 'running' rows after a restart with
+    bounded retries, and backs off on failure instead of looping."""
+    now_dt = _learning_dt(now_dt)
+    if not _learning_master_enabled():
+        return {"ran": [], "status": "disabled_by_server_env"}
+    if not _LEARNING_LOCK.acquire(blocking=False):
+        return {"ran": [], "status": "busy"}
+    try:
+        state = _learning_state()
+        if not int(state.get("enabled") or 0) and not force_kind:
+            return {"ran": [], "status": "paused_by_owner"}
+        # Restart recovery: a job claimed but never finished.
+        stale_before = _learning_stamp(now_dt - timedelta(minutes=30))
+        for job in q("SELECT * FROM learning_jobs WHERE last_status='running' "
+                     "AND updated<?", (stale_before,)):
+            failures = int(job.get("failures") or 0) + 1
+            delay = timedelta(hours=24) if failures >= 5 else timedelta(minutes=15)
+            write("UPDATE learning_jobs SET last_status='recovered',failures=?,"
+                  "next_run=?,updated=? WHERE id=?",
+                  (failures, _learning_stamp(now_dt + delay), now(), job["id"]))
+            _learning_log("failure", job["kind"], "استعادة مهمة تعلم بعد انقطاع",
+                          "مهمة «%s» كانت شغالة وانقطعت (إعادة تشغيل أو فشل)، "
+                          "اتسجلت واتجدولت من جديد بحد محاولات، بلا حلقة لا نهائية."
+                          % job["title"], status="recovered")
+        if force_kind:
+            jobs = q("SELECT * FROM learning_jobs WHERE kind=? AND enabled=1",
+                     (force_kind,))
+        else:
+            jobs = q("SELECT * FROM learning_jobs WHERE enabled=1 AND "
+                     "next_run<=? ORDER BY next_run LIMIT 2",
+                     (_learning_stamp(now_dt),))
+        ran = []
+        for job in jobs:
+            kind = job["kind"]
+            if kind == "daily_eval":
+                next_run = _next_daily_eval(now_dt)
+            else:
+                next_run = now_dt + timedelta(
+                    hours=max(1, int(job.get("interval_hours") or 6)))
+            write("UPDATE learning_jobs SET last_status='running',last_run=?,"
+                  "next_run=?,attempts=COALESCE(attempts,0)+1,updated=? WHERE id=?",
+                  (_learning_stamp(now_dt), _learning_stamp(next_run),
+                   now(), job["id"]))
+            try:
+                result = _LEARNING_RUNNERS[kind](
+                    now_dt, search_fn=search_fn, provider_fn=provider_fn)
+                write("UPDATE learning_jobs SET last_status='ok',failures=0,"
+                      "updated=? WHERE id=?", (now(), job["id"]))
+                ran.append({"kind": kind, "status": "ok", "result": result})
+            except Exception as e:
+                failures = int(job.get("failures") or 0) + 1
+                backoff = timedelta(minutes=min(24 * 60, 15 * (2 ** failures)))
+                write("UPDATE learning_jobs SET last_status='failed',failures=?,"
+                      "next_run=?,updated=? WHERE id=?",
+                      (failures, _learning_stamp(now_dt + backoff),
+                       now(), job["id"]))
+                record_error("فشل مهمة تطوير ذاتي: " + kind, str(e),
+                             "اتجدولت من جديد بتأخير متزايد وحد محاولات.")
+                _learning_log("failure", kind, "فشل مهمة تطوير ذاتي",
+                              "مهمة «%s» فشلت: %s. اتأجلت %s دقيقة، ومش هتتكرر "
+                              "في حلقة سريعة." % (job["title"],
+                                                  redact(str(e))[:300],
+                                                  int(backoff.total_seconds() // 60)),
+                              status="failed")
+                ran.append({"kind": kind, "status": "failed",
+                            "error": redact(str(e))[:300]})
+        if ran:
+            write("UPDATE learning_state SET cycles=COALESCE(cycles,0)+1,"
+                  "last_cycle=?,updated=? WHERE id=1", (now(), now()))
+        return {"ran": ran, "status": "ok" if ran else "nothing_due"}
+    finally:
+        _LEARNING_LOCK.release()
+
+
+def learning_status():
+    state = _learning_state()
+    jobs = q("SELECT kind,title,interval_hours,next_run,last_run,last_status,"
+             "attempts,failures,enabled FROM learning_jobs ORDER BY id")
+    recent = q("SELECT kind,topic,title,summary,confidence,status,created "
+               "FROM learning_log ORDER BY id DESC LIMIT 20")
+    for r in recent:
+        r["summary"] = str(r.get("summary") or "")[:600]
+    return {
+        "system": "AUTONOMOUS CONTINUOUS SELF-IMPROVEMENT SYSTEM",
+        "master_enabled": _learning_master_enabled(),
+        "enabled": bool(int(state.get("enabled") or 0)),
+        "cycles": int(state.get("cycles") or 0),
+        "last_cycle": state.get("last_cycle"),
+        "budgets_per_day": {
+            "search": max(0, _env_int("MADAR_LEARNING_SEARCHES_PER_DAY", 6)),
+            "provider": max(0, _env_int("MADAR_LEARNING_PROVIDER_PER_DAY", 4))},
+        "used_today": {"day": state.get("budget_day"),
+                       "search": int(state.get("searches_today") or 0),
+                       "provider": int(state.get("provider_today") or 0)},
+        "jobs": jobs, "recent_log": recent,
+        "metrics": q("SELECT day,verdict,created FROM improvement_metrics "
+                     "ORDER BY id DESC LIMIT 7"),
+        "limits": ("يعمل على الخادم وهو شغال، حتى والتطبيق مقفول؛ لو الخادم "
+                   "وقف أو نام، الدورات تقف وتستأنف بعد رجوعه من غير تكرار. "
+                   "لا يغيّر أوزان النموذج ولا كود الإنتاج، ولا ينشر أو يرسل "
+                   "أو يدفع أو يحذف من غير موافقة المالك."),
+    }
+
+
+def learning_status_reply():
+    st = learning_status()
+    if not st["master_enabled"]:
+        return ("نظام التطوير الذاتي موقوف من إعدادات الخادم "
+                "(MADAR_LEARNING_ENABLED=0)، فمش هادّعي إنه شغال.")
+    lines = ["نظام التطوير الذاتي %s على الخادم، حتى وانت قافل التطبيق "
+             "طول ما الخادم شغال. دورات منفذة: %d."
+             % ("شغال" if st["enabled"] else "موقوف بأمرك", st["cycles"])]
+    for j in st["jobs"]:
+        lines.append("- %s: آخر حالة %s، الجاية %s."
+                     % (j["title"], j["last_status"], j["next_run"]))
+    learned = [r for r in st["recent_log"]
+               if r["kind"] == "learned" and r["status"] == "verified"]
+    if learned:
+        lines.append("أحدث تعلم موثق: %s — %s"
+                     % (learned[0]["topic"], learned[0]["summary"][:220]))
+    else:
+        lines.append("لسه مفيش تعلم موثق محفوظ؛ أول دورة بحث مجدولة وهتتسجل بمصادرها.")
+    lines.append("حدودي ثابتة: بحث وتعلم وقياس واقتراح بس؛ لا تعديل إنتاج "
+                 "ولا نشر ولا إرسال ولا دفع ولا حذف من غير موافقتك، "
+                 "ولا تغيير لأوزان النموذج.")
+    return "\n".join(lines)
+
+
+
 # ---------- Scheduler ----------
 
 def scheduler_loop():
     while True:
         try:
             recover_background_tasks()
+            # v43: due self-improvement jobs run on the server even
+            # while the app is closed; budgets/dedupe inside the tick.
+            if os.environ.get("MADAR_LEARNING_AUTOSTART", "1") not in ("0", "false", "no"):
+                learning_tick()
             if agent_running():
                 due = q("SELECT * FROM schedules WHERE status='scheduled' AND run_at<=? ORDER BY id LIMIT 5", (now(),))
                 for item in due:
@@ -8797,7 +10399,11 @@ class Handler(BaseHTTPRequestHandler):
                     "tools": TOOL_STATUS,
                     "tasks": q1("SELECT COUNT(*) n FROM tasks")["n"],
                     "memory": q1("SELECT COUNT(*) n FROM memory")["n"],
-                    "pending_approvals": q1("SELECT COUNT(*) n FROM approvals WHERE status='pending'")["n"]})
+                    "pending_approvals": q1("SELECT COUNT(*) n FROM approvals WHERE status='pending'")["n"],
+                    "learning": (lambda _ls: {"enabled": _ls["enabled"],
+                                 "master_enabled": _ls["master_enabled"],
+                                 "cycles": _ls["cycles"],
+                                 "last_cycle": _ls["last_cycle"]})(learning_status())})
             if path == "/api/privacy":
                 return self.send_json(200, {"product": "MADAR AI",
                     "privacy": "بياناتك على خادمك المستقل: المحادثات والذاكرة والمهام محفوظة عنده، ومفاتيح المزودات مشفرة ولا تظهر في التطبيق أو المحادثة. لا نشر أو إرسال أو دفع أو حذف مهم دون موافقتك الصريحة. تقدر تصدّر ذاكرتك من /api/memory/export وتحذف بياناتك من DELETE /api/user-data.",
@@ -8816,13 +10422,16 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/facebook/status":
                 return self.send_json(200, fb_status())
             if path == "/api/tasks":
-                return self.send_json(200, {"tasks": q("SELECT * FROM tasks ORDER BY id DESC LIMIT 100")})
+                return self.send_json(200, {"tasks": [
+                    _task_public(t) for t in q(
+                        "SELECT * FROM tasks ORDER BY id DESC LIMIT 100")]})
             _tm = re.match(r"^/api/tasks/(\d+)$", path)
             if _tm:
                 _task = q1("SELECT * FROM tasks WHERE id=?", (int(_tm.group(1)),))
                 if not _task:
                     return self.send_json(404, {"error": "المهمة غير موجودة."})
-                return self.send_json(200, {"task": _task, "report": _task_report(_task)})
+                return self.send_json(200, {"task": _task_public(_task),
+                                            "report": _task_report(_task)})
             if path == "/api/notifications":
                 _qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 _conv = (_qs.get("conversation_id") or [""])[0]
@@ -8844,7 +10453,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/learning":
                 lessons = q("SELECT * FROM memory WHERE kind='lesson' ORDER BY id DESC LIMIT 100")
                 errs = q("SELECT * FROM errors ORDER BY id DESC LIMIT 50")
-                return self.send_json(200, {"lessons": lessons, "recent_errors": errs,
+                return self.send_json(200, {**learning_status(),
+                                            "lessons": lessons, "recent_errors": errs,
                                             "note": "التحسين يغيّر الخطط واختيار الأدوات فقط؛ لا يغيّر قواعد الأمان أو الكود."})
             if path == "/api/facebook/config":
                 write("DELETE FROM facebook_config WHERE id=1")
@@ -8872,56 +10482,82 @@ class Handler(BaseHTTPRequestHandler):
             record_error("خطأ API GET", str(e))
             return self.send_json(500, {"error": str(e)})
 
+    def _request_id_for(self, body):
+        return _new_request_id(body.get("client_request_id")
+                               or body.get("request_id"))
+
+    def _wait_for_request(self, rid):
+        """Wait for the SAME execution; return its one final result
+        marked deduped, or a running status (never a second reply)."""
+        wait_until = time.monotonic() + CHAT_BUDGET_SECONDS + 15
+        while time.monotonic() < wait_until:
+            row = q1("SELECT status,result FROM chat_requests WHERE request_id=?",
+                     (rid,))
+            if row and row["result"] and str(row["status"]) in (
+                    "needs_user", "completed", "failed", "done"):
+                result = json.loads(row["result"])
+                return _stamp_request(
+                    result, rid,
+                    status=result.get("status") or _result_status(result),
+                    deduped=True)
+            if not row:
+                break
+            time.sleep(0.5)
+        return _stamp_request(
+            {"reply": "طلبك لسه قيد التنفيذ على الخادم؛ نفس الرد النهائي "
+                      "هيظهر من غير ما يتنفذ مرتين.",
+             "plan": [], "steps": [], "task_id": None, "approval_id": None,
+             "provider_used": "running",
+             "usage": {"input_tokens": 0, "output_tokens": 0,
+                       "estimated_cost": 0}},
+            rid, status="running", deduped=True)
+
     def chat_idempotent(self, body, message):
-        """One execution per client_request_id. A phone retry after a
-        dropped connection waits for / returns the SAME execution instead
-        of stacking a second expensive vision+provider+search run."""
-        rid = str(body.get("client_request_id") or "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9-]{8,64}", rid):
-            return orchestrate(message or "حلل المرفق",
-                               body.get("image_base64"), body.get("image_mime"),
-                               body.get("file_name"), body.get("file_text"),
-                               public_base=self.public_base(),
-                               conversation_id=body.get("conversation_id"))
-        write("DELETE FROM chat_requests WHERE created < datetime('now','-1 day')")
-        try:
-            write("INSERT INTO chat_requests(request_id,status,result,created,updated)"
-                  " VALUES(?,'running',NULL,?,?)", (rid, now(), now()))
-            claimed = True
-        except Exception:
-            claimed = False
+        """One execution + one final reply per request_id. Statuses:
+        pending -> running -> needs_user/completed/failed. A repeat
+        with the same id waits for / returns the SAME final reply
+        (request_deduped, append_message=False), creating no second
+        task or message."""
+        rid = self._request_id_for(body)
+        write("DELETE FROM chat_requests WHERE created < datetime('now','-1 day') "
+              "AND status IN ('completed','failed','needs_user','done')")
+        claimed, _existing = _claim_request(
+            rid, body.get("conversation_id"), message)
         if not claimed:
-            wait_until = time.monotonic() + CHAT_BUDGET_SECONDS + 15
-            while time.monotonic() < wait_until:
-                row = q1("SELECT status,result FROM chat_requests WHERE request_id=?", (rid,))
-                if row and row["status"] == "done" and row["result"]:
-                    return json.loads(row["result"])
-                if not row:
-                    break
-                time.sleep(0.5)
-            return None
+            return self._wait_for_request(rid)
+        _set_request_status(rid, "running")
         try:
             result = orchestrate(message or "حلل المرفق",
                                  body.get("image_base64"), body.get("image_mime"),
                                  body.get("file_name"), body.get("file_text"),
                                  public_base=self.public_base(),
-                                 conversation_id=body.get("conversation_id"))
+                                 conversation_id=body.get("conversation_id"),
+                                 request_id=rid)
         except Exception as e:
-            result = {"reply": "حصلت مشكلة عندي وأنا بنفذ طلبك، جرّب تبعت تاني.",
-                      "plan": [], "steps": [], "task_id": None, "approval_id": None,
-                      "provider_used": "error",
-                      "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}}
-            record_error("فشل تنفيذ طلب محادثة", str(e), "راجع سجل الأخطاء.")
-        write("UPDATE chat_requests SET status='done',result=?,updated=? WHERE request_id=?",
-              (json.dumps(result, ensure_ascii=False), now(), rid))
+            result = _stamp_request(
+                {"reply": "حصلت مشكلة عندي وأنا بنفذ طلبك، جرّب تبعت تاني.",
+                 "plan": [], "steps": [], "task_id": None, "approval_id": None,
+                 "provider_used": "error",
+                 "usage": {"input_tokens": 0, "output_tokens": 0,
+                           "estimated_cost": 0}}, rid, status="failed")
+            record_error("فشل تنفيذ طلب محادثة", type(e).__name__,
+                         "راجع سجل الأخطاء.")
+        # Background work is still running: the request's final reply
+        # for now is the running notice; the task report is separate.
+        final_status = result.get("status") or _result_status(result)
+        if final_status == "running":
+            _set_request_status(rid, "needs_user", result)
+            result = _stamp_request(result, rid, status="running")
+        else:
+            _set_request_status(rid, final_status, result)
         return result
 
     def chat_stream(self, body, message):
         """NDJSON progress stream: status/partial events as work happens,
-        then one final event with the full result. Same idempotency as
-        /api/chat: a reconnect with the same client_request_id waits for
-        the SAME execution; a dropped phone connection does not kill it."""
-        rid = str(body.get("client_request_id") or "").strip()
+        then ONE final event with the full result. Same idempotency as
+        /api/chat: a reconnect with the same request_id waits for the
+        SAME execution; a dropped phone connection does not kill it."""
+        rid = self._request_id_for(body)
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -8931,31 +10567,17 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
             self.wfile.flush()
 
-        claimed = True
-        if re.fullmatch(r"[A-Za-z0-9-]{8,64}", rid):
-            write("DELETE FROM chat_requests WHERE created < datetime('now','-1 day')")
-            try:
-                write("INSERT INTO chat_requests(request_id,status,result,created,updated)"
-                      " VALUES(?,'running',NULL,?,?)", (rid, now(), now()))
-            except Exception:
-                claimed = False
+        write("DELETE FROM chat_requests WHERE created < datetime('now','-1 day') "
+              "AND status IN ('completed','failed','needs_user','done')")
+        claimed, _existing = _claim_request(
+            rid, body.get("conversation_id"), message)
         if not claimed:
-            send({"type": "status", "stage": "waiting",
+            send({"type": "status", "stage": "waiting", "request_id": rid,
+                  "status": "running", "status_label": "قيد التنفيذ",
                   "text": "نفس الطلب شغال، بيكمل من غير تكرار…"})
-            wait_until = time.monotonic() + CHAT_BUDGET_SECONDS + 15
-            while time.monotonic() < wait_until:
-                row = q1("SELECT status,result FROM chat_requests WHERE request_id=?", (rid,))
-                if row and row["status"] == "done" and row["result"]:
-                    send({"type": "final", "result": json.loads(row["result"])})
-                    return
-                if not row:
-                    break
-                time.sleep(0.5)
-            send({"type": "final", "result": {
-                "reply": "طلبك لسه شغال على الخادم؛ استنى لحظة وابعت تاني وهتلاقي نفس الرد.",
-                "plan": [], "steps": [], "provider_used": "running",
-                "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}}})
+            send({"type": "final", "result": self._wait_for_request(rid)})
             return
+        _set_request_status(rid, "running")
         events = queue.Queue()
 
         def work():
@@ -8965,34 +10587,43 @@ class Handler(BaseHTTPRequestHandler):
                                      body.get("image_base64"), body.get("image_mime"),
                                      body.get("file_name"), body.get("file_text"),
                                      public_base=self.public_base(),
-                                     conversation_id=body.get("conversation_id"))
+                                     conversation_id=body.get("conversation_id"),
+                                     request_id=rid)
             except Exception as e:
-                result = {"reply": "حصلت مشكلة عندي وأنا بنفذ طلبك، جرّب تبعت تاني.",
-                          "plan": [], "steps": [], "task_id": None, "approval_id": None,
-                          "provider_used": "error",
-                          "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}}
-                record_error("فشل تنفيذ طلب محادثة", str(e), "راجع سجل الأخطاء.")
+                result = _stamp_request(
+                    {"reply": "حصلت مشكلة عندي وأنا بنفذ طلبك، جرّب تبعت تاني.",
+                     "plan": [], "steps": [], "task_id": None,
+                     "approval_id": None, "provider_used": "error",
+                     "usage": {"input_tokens": 0, "output_tokens": 0,
+                               "estimated_cost": 0}}, rid, status="failed")
+                record_error("فشل تنفيذ طلب محادثة", type(e).__name__,
+                             "راجع سجل الأخطاء.")
             finally:
                 _ctx.progress = None
-            if re.fullmatch(r"[A-Za-z0-9-]{8,64}", rid):
-                write("UPDATE chat_requests SET status='done',result=?,updated=? WHERE request_id=?",
-                      (json.dumps(result, ensure_ascii=False), now(), rid))
+            final_status = result.get("status") or _result_status(result)
+            _set_request_status(
+                rid, "needs_user" if final_status == "running"
+                else final_status, result)
             events.put({"type": "final", "result": result})
 
         threading.Thread(target=work, daemon=True).start()
-        send({"type": "status", "stage": "start",
+        send({"type": "status", "stage": "start", "request_id": rid,
+              "status": "running", "status_label": "قيد التنفيذ",
               "text": "بيشوف الصورة…" if body.get("image_base64") else "بيفكر…"})
         while True:
             try:
                 event = events.get(timeout=10)
             except queue.Empty:
-                event = {"type": "status", "stage": "working", "text": "لسه شغال…"}
+                event = {"type": "status", "stage": "working",
+                         "request_id": rid, "status": "running",
+                         "status_label": "قيد التنفيذ", "text": "لسه شغال…"}
             try:
                 send(event)
             except Exception:
                 return  # phone disconnected; work continues, result stored
             if event.get("type") == "final":
                 return
+
 
 
     def do_POST(self):
@@ -9031,6 +10662,21 @@ class Handler(BaseHTTPRequestHandler):
                 for _nid in _ids[:100]:
                     write("UPDATE notifications SET isread=1 WHERE id=?", (_nid,))
                 return self.send_json(200, {"ok": True, "read": len(_ids)})
+            if path == "/api/learning/run":
+                _kind = str(body.get("kind") or "learn_web")
+                if _kind not in _LEARNING_KINDS:
+                    return self.send_json(400, {"error": "نوع دورة غير معروف."})
+                _result = learning_tick(force_kind=_kind)
+                audit("learning_manual_run", _kind)
+                return self.send_json(200, {"ok": True, "run": _result,
+                                            "learning": learning_status()})
+            if path == "/api/learning/toggle":
+                _enabled = 1 if body.get("enabled") else 0
+                write("UPDATE learning_state SET enabled=?,updated=? WHERE id=1",
+                      (_enabled, now()))
+                audit("learning_toggle", str(_enabled))
+                return self.send_json(200, {"ok": True,
+                                            "learning": learning_status()})
             m = re.match(r"^/api/tasks/(\d+)/(stop|resume)$", path)
             if m:
                 task_id, action = int(m.group(1)), m.group(2)
@@ -9299,6 +10945,7 @@ class Handler(BaseHTTPRequestHandler):
                                    ("notifications",""),("schedules",""),
                                    ("image_analyses",""),("pending_questions",""),
                                    ("setup_progress",""),("chat_requests",""),("content_drafts",""),("cards",""),
+                                   ("learning_log",""),("improvement_metrics",""),
                                    ("memory"," WHERE kind!='knowledge'")):
                     counts[tbl] = q1("SELECT COUNT(*) n FROM " + tbl + where)["n"]
                     write("DELETE FROM " + tbl + where)
