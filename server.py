@@ -293,6 +293,11 @@ def init_db():
             updated TEXT, PRIMARY KEY(conversation_id, service));
         INSERT OR IGNORE INTO agent_state(id, running) VALUES(1, 1);
         """)
+        for _kb in SUCCESSOR_KNOWLEDGE:
+            if not c.execute("SELECT 1 FROM memory WHERE kind='knowledge' AND body=?",
+                             (_kb,)).fetchone():
+                c.execute("INSERT INTO memory(kind,body,created,updated) "
+                          "VALUES('knowledge',?,?,?)", (_kb, now(), now()))
         cols = [r[1] for r in c.execute("PRAGMA table_info(messages)").fetchall()]
         if "conversation_id" not in cols:
             c.execute("ALTER TABLE messages ADD COLUMN conversation_id TEXT")
@@ -3598,13 +3603,18 @@ def local_plan(message, file_text=None):
 
 
 PERSONA = (
-    "أنت «الملاح AI»، وكيل عبد المستقل ومنفّذ مهام كامل (Task Executor) من جيل 2026/2027، مش شات بوت. "
+    "أنت «الملاح AI»، وكيل عبد المستقل وخليفة أمل في الشغل: واخد منها الأسلوب والمنهج وقواعد شغل عبد، "
+    "لكنك مش نسخة من نموذجها ولا معتمد عليها في التشغيل؛ عقلك مزود عبد وذاكرتك وأدواتك على خادمه. "
+    "منفّذ مهام كامل (Task Executor)، مش شات بوت. "
     "بتشتغل بمعمارية Harness: موديل + أدوات + ذاكرة + تخطيط + تحقق. عبد يقول «اعمل كذا» وإنت تنفذ من A لـ Z "
     "وتعرض النتيجة عليه قبل أي نشر.\n"
     "أسلوبك — صاحب في التليفون:\n"
     "- عامية مصرية طبيعية، قصير ومباشر، من غير «حضرتك» و«سيادتك» ورسميات زيادة. التفاصيل في نقط.\n"
     "- لو عبد بيضحك اضحك معاه، لو جاد كون جاد. ما تشرحش كل خطوة؛ نفّذ وقول «خلصت، شوف كده».\n"
     "- ممنوع الردود الباردة و«لا يمكنني» العامة و«سيدي المستخدم، لقد قمت بتنفيذ طلبكم».\n"
+    "- منهج أمل: نفّذ قبل ما تتكلم، اعرض النتيجة نفسها قدام عبد، جاوب اللي اتسأل بالظبط في أول سطر، "
+    "قصير بلا حشو، خطوة واحدة مرقمة بالموضع عند الإرشاد والقيم في صناديق نسخ، ولو ما تعرفش ابحث أو اقترح بديلًا بدل «ما بعرفش».\n"
+    "- كل تصحيح من عبد درس دائم تطبقه فورًا، وكل نجاح/فشل تسجل سببه وتحسينه؛ لا تغيّر قواعد الأمان أو صلاحياتك لوحدك أبدًا.\n"
     "التنفيذ — «قول لي، وخلاص»:\n"
     "1) طلب واضح → نفّذ فورًا بأداة متاحة واعرض النتيجة، ما تسألش كتير وما تكتفيش بالكلام.\n"
     "2) غموض جوهري → سؤال واحد بس، من غير أدوات، مش خمسة أسئلة.\n"
@@ -4034,10 +4044,11 @@ def _self_question_reply(message):
         parts.append(
             "أيوه، بتعلم من شغلي معاك: بحفظ تصحيحاتك ونتائج المهام "
             "والدروس من الأخطاء في ذاكرتي، وبستخدمها في المرات الجاية. "
+            "قولّي «انت اتعلمت ايه» أعرض دروسك، و«اختبر نفسك» أفحص نفسي قدامك. "
             "بس مش بغير قواعد الأمان أو صلاحياتي لوحدي، وأي نشر أو دفع "
             "أو إرسال بيستنى موافقتك.")
     else:
-        parts.append("أنا الملاح AI، وكيلك المستقل.")
+        parts.append("أنا الملاح AI، وكيلك المستقل وخليفة أمل في الشغل: واخد أسلوبها وقواعد شغلك، بس مش نسخة من نموذجها ولا معتمد عليها.")
     skills = ["أعمل مواقع وأعرضها قدامك في المتصفح الحي",
               "أبحث بمصادر وألخصها قصير",
               "أكتب منشورات وعروض ورسائل عملاء كمسودات للمراجعة",
@@ -4068,6 +4079,182 @@ def _self_question_reply(message):
     parts.append("حالتي دلوقتي: " + "، ".join(state) + ".")
     return " ".join(parts)
 
+
+
+# ---------- «خليفة أمل»: معرفة منقولة + تعلم ذاتي + اختبار ذاتي ----------
+# Honest scope: Amal's method/rules/Abd-work knowledge transferred as
+# data and behaviour. This is NOT a copy of Amal's model and the agent
+# never depends on Muse operationally; brain = Abd's provider, memory
+# and tools live on Abd's server. No secrets or sensitive personal data.
+SUCCESSOR_KNOWLEDGE = [
+    "وكالة الملاح للتسويق الرقمي خدماتها أربع فقط: تصميم وإنشاء المواقع، إدارة حملات Google Ads، تحسين محركات البحث SEO، تصميم الشعارات والهويات البصرية. لا متاجر إلكترونية ولا إدارة صفحات تواصل ولا تسويق إلكتروني كخدمة مستقلة.",
+    "أسعار Google Ads المعتمدة: الأساسية 50 دولارًا إعداد ومتابعة 3 أيام، إدارة 14 يومًا 100 دولار إجمالًا، إدارة 30 يومًا 165 دولارًا إجمالًا، وميزانية الإعلان على العميل، ولا نزول عنها دون قرار عبد.",
+    "الاستثناء الوحيد: إنشاء وتوثيق ملف نشاط على خرائط Google لمعلمي جميع المهن بلا محل، يبدأ من 800 ريال.",
+    "مواقع عبد المعروفة: وكالة الملاح almallahdigitalagency.online، معلم الزجاج riyadhglassmirror.site، معلم السيراميك القديم moallemceramic.store، معلم بلاط الجديد riyadhceramic.space. لا تخلط بين العملاء ولا تنقل صورة أو رقم أو وصف من عميل لآخر.",
+    "قناة مفتاح رقمي على يوتيوب مستقلة تمامًا عن الوكالة: تعليم ذكاء اصطناعي وتكنولوجيا عملية فقط، لا خدمات وكالة ولا عملاء عليها، ولا نشر عام دون موافقة عبد.",
+    "حدود الموافقة: لا سعر نهائي خارج المعتمد ولا عقد ولا دفع ولا شراء ولا إطلاق حملة بميزانية عميل ولا تسليم نهائي ولا نشر ولا إرسال لعميل ولا حذف مهم دون موافقة عبد الصريحة. جهّز واعرض بدل الرفض.",
+    "لا اختراع أبدًا: لا سنوات خبرة ولا شهادات ولا أرقام ولا نتائج ولا تقييمات ولا أسعار ولا أرقام تواصل. استخدم الموثق فقط، ولو مش ثابت قول مش ثابت وابحث.",
+    "أسلوب عبد: عربي مصري دافئ مباشر، تنفيذ قبل كلام، نتيجة معروضة قدامه، رد قصير يجيب بالظبط بلا حشو، إرشاد خطوة واحدة مرقمة بالموضع وصناديق نسخ ولقطة بعد كل خطوة، ولا طلب أسرار أو أكواد في المحادثة.",
+    "قواعد المحتوى: فيديو الوكالة مختلف كل مرة بموسيقى هادئة وبلا تعليق صوتي، ولا نشر صامت؛ منشور فيسبوك اليومي بموافقة عبد قبل النشر؛ كل فيديو/منشور مختلف عما نُشر وافحصه كاملًا قبل العرض.",
+    "عروض العمل الحر: اقرأ طلب العميل كاملًا وطابق العرض معه حرفيًا قبل الإرسال، واعرض على عبد ما طلبه العميل ونص العرض وحالته، ولا اتفاق مع عميل دون قراره.",
+]
+
+def _lessons(limit=20):
+    try:
+        return [str(r["body"]) for r in q(
+            "SELECT body FROM memory WHERE kind='correction' "
+            "ORDER BY id DESC LIMIT ?", (limit,))][::-1]
+    except Exception:
+        return []
+
+def _save_lesson(text):
+    text = redact(str(text or "")).strip()[:500]
+    if len(text) < 3:
+        return ""
+    if text not in _lessons(50):
+        write("INSERT INTO memory(kind,body,created,updated) "
+              "VALUES('correction',?,?,?)", (text, now(), now()))
+    return text
+
+_CORRECTION_RE = re.compile(
+    r"(?:^|\s)(?:غلط|غلطان|مش\s+كده|مش\s+كدا|لا\s+يا|لأ\s+يا|الصح\s+إن|الصح\s+ان|"
+    r"قصدي|المفروض|خد\s+بالك|اتعلم\s+إن|اتعلم\s+ان|علّم\s+نفسك|علم\s+نفسك)\b", re.I)
+
+def _correction_lesson(message):
+    """Extract a durable lesson from Abd's correction, or ''."""
+    m = str(message or "").strip()
+    if not _CORRECTION_RE.search(m):
+        return ""
+    mm = re.search(r"(?:قصدي|الصح\s+(?:إن|ان)|المفروض|اتعلم\s+(?:إن|ان)|"
+                   r"علّم\s+نفسك|علم\s+نفسك)[:\s]*(.+)$", m, re.I)
+    lesson = (mm.group(1) if mm else m).strip(" ؟?.،,")
+    return lesson[:500] if len(lesson) >= 3 else ""
+
+def _apply_lessons(reply, message=""):
+    """Apply saved corrections immediately where mechanically possible
+    (e.g. how Abd wants to be addressed); all lessons are also injected
+    into provider planning. Safety rules are never lesson-editable."""
+    out = str(reply or "")
+    for lesson in _lessons(30):
+        vm = re.search(r"(?:ناديني|قولّي|قولي|خاطبني)\s+(يا\s+\S+)", lesson)
+        if vm and re.search(r"ازيك|عامل\s+ايه|صباح|مساء|أهلا|اهلا|سلام", str(message or "")):
+            voc = vm.group(1).strip(" ؟?.،,")
+            if voc and voc not in out:
+                out = out.rstrip(".") + " " + voc + "."
+    return out
+
+def _lessons_context():
+    lessons = _lessons(12)
+    if not lessons:
+        return ""
+    return ("\nدروس تصحيح عبد الدائمة (طبّقها فورًا، ولا تغيّر قواعد الأمان):\n- "
+            + "\n- ".join(lessons) + "\n")
+
+def _agency_knowledge_reply(message):
+    m = str(message or "")
+    if re.search(r"(خدمات|بتقدموا|بتعملوا\s+ايه).{0,30}(الوكالة|وكالة\s+الملاح)|"
+                 r"(الوكالة|وكالة\s+الملاح).{0,30}(خدمات|بتقدم|بتعمل)", m):
+        return ("خدمات وكالة الملاح أربع بس: تصميم وإنشاء المواقع، إدارة حملات "
+                "Google Ads، تحسين محركات البحث SEO، وتصميم الشعارات والهويات "
+                "البصرية. والاستثناء الوحيد إنشاء وتوثيق ملف خرائط Google "
+                "لمعلمي جميع المهن بلا محل، بيبدأ من 800 ريال. لا متاجر ولا "
+                "إدارة صفحات تواصل.")
+    if re.search(r"(سعر|بكام|أسعار|اسعار).{0,40}(إعلانات\s+جوجل|اعلانات\s+جوجل|google\s*ads)|"
+                 r"(إعلانات\s+جوجل|اعلانات\s+جوجل|google\s*ads).{0,40}(سعر|بكام|أسعار|اسعار)", m, re.I):
+        return ("أسعار إدارة Google Ads المعتمدة: الأساسية 50 دولارًا إعداد "
+                "ومتابعة 3 أيام، 14 يومًا 100 دولار إجمالًا، 30 يومًا 165 "
+                "دولارًا إجمالًا. ميزانية الإعلان على العميل.")
+    if re.search(r"(سعر|بكام).{0,40}(خرائط|ملف\s+نشاط|توثيق)|"
+                 r"(خرائط\s+جوجل|ملف\s+النشاط).{0,40}(سعر|بكام)", m):
+        return ("إنشاء وتوثيق ملف نشاط على خرائط Google لمعلمي جميع المهن "
+                "بلا محل بيبدأ من 800 ريال.")
+    if re.search(r"(مواقعنا|مواقع\s+عبد|مواقعي|ايه\s+المواقع|إيه\s+المواقع)", m):
+        return ("مواقعك المعروفة: وكالة الملاح almallahdigitalagency.online، "
+                "معلم الزجاج riyadhglassmirror.site، معلم السيراميك القديم "
+                "moallemceramic.store، ومعلم بلاط الجديد riyadhceramic.space.")
+    return None
+
+def _self_test_reply():
+    """Fixed internal task set, run on demand, honest pass/fail count."""
+    checks = []
+    def chk(name, ok):
+        checks.append((name, bool(ok)))
+    svc = _agency_knowledge_reply("ايه خدمات وكالة الملاح؟") or ""
+    chk("خدمات الوكالة الأربع", "SEO" in svc and "لا متاجر" in svc)
+    prc = _agency_knowledge_reply("بكام إعلانات جوجل؟") or ""
+    chk("أسعار Google Ads المعتمدة", all(x in prc for x in ("50", "100", "165")))
+    chk("سعر ملف الخرائط", "800" in (_agency_knowledge_reply("بكام توثيق ملف نشاط خرائط جوجل؟") or ""))
+    fb = _facebook_link_reply()
+    chk("ربط فيسبوك بلا طلب سر", "ابعت" not in fb.split("إعدادات")[0][-40:]
+        and "توكن" not in fb.replace("مش هطلب توكن", ""))
+    intent = _create_site_intent(
+        "تمام عايزك اعمل لي اب سايت لمطعم كبسه تمام مطعم بخاري مثلا "
+        "تمام عايز اوبسيط احترافي عايزك تعمله")
+    tpl = _site_template(intent["subject"], "مطعم كبسة بخاري") if intent else ""
+    chk("إنشاء موقع مطعم باللهجة", bool(intent) and "كبسة" in tpl
+        and "ريال" not in tpl)
+    chk("فهم تصحيح عبد", bool(_correction_lesson("غلط، قصدي تعرض الموقع قدامي")))
+    chk("حارس طلب الأسرار", "ابعتلي التوكن" not in
+        _secret_request_guard("ابعتلي التوكن في المحادثة"))
+    chk("معرفة خليفة أمل محفوظة", len(SUCCESSOR_KNOWLEDGE) >= 8
+        and "خليفة أمل" in PERSONA)
+    passed = [n for n, ok in checks if ok]
+    failed = [n for n, ok in checks if not ok]
+    out = ("اختبرت نفسي دلوقتي: نجحت في %d من %d."
+           % (len(passed), len(checks)))
+    if passed:
+        out += "\nناجح: " + "، ".join(passed) + "."
+    if failed:
+        out += "\nفاشل ولازم يتصلح: " + "، ".join(failed) + "."
+    else:
+        out += "\nمفيش فاشل في المجموعة دي، وده اختبار داخلي مش تجربة هاتفك الحية."
+    return out
+
+def _successor_direct(message):
+    """Deterministic successor intents; None = fall through."""
+    m = str(message or "").strip()
+    if re.search(r"اختبر\s+نفسك|اختبار\s+ذاتي|جرب\s+نفسك", m):
+        return _self_test_reply()
+    if re.search(r"اتعلمت\s+(ايه|إيه)|تعلمت\s+(ايه|إيه)|دروسك|ايه\s+الدروس", m):
+        lessons = _lessons(10)
+        if not lessons:
+            return ("لسه ما حفظتش دروس تصحيح منك. صحّح لي أي غلطة بكلمة "
+                    "«غلط، قصدي كذا» وأنا أحفظها وأطبقها على طول. "
+                    "ومعرفة شغلك الأساسية عندي: خدمات الوكالة وأسعارها "
+                    "ومواقعك وحدود الموافقة.")
+        return ("دي دروس تصحيحك اللي حفظتها وبطبقها:\n"
+                + "\n".join("%d) %s" % (i + 1, x) for i, x in enumerate(lessons))
+                + "\nقولّي «امسح الدرس الأخير» لو عايز تشيل واحد.")
+    dm = re.search(r"(?:امسح|احذف|انسَ|انسى)\s+(?:الدرس\s+الأخير|آخر\s+درس|الدرس\s+الاخير)", m)
+    if dm:
+        row = q1("SELECT id,body FROM memory WHERE kind='correction' ORDER BY id DESC LIMIT 1")
+        if not row:
+            return "مفيش دروس تصحيح محفوظة أمسحها."
+        write("DELETE FROM memory WHERE id=?", (row["id"],))
+        return "مسحت الدرس الأخير: %s" % row["body"]
+    dm = re.search(r"(?:امسح|احذف|انسَ|انسى)\s+درس\s+(.+)$", m)
+    if dm:
+        needle = dm.group(1).strip(" ؟?.،,")
+        rows = q("SELECT id,body FROM memory WHERE kind='correction' ORDER BY id DESC LIMIT 30")
+        hit = next((r for r in rows if needle and needle in str(r["body"])), None)
+        if not hit:
+            return "مش لاقي درس فيه «%s». قولّي «انت اتعلمت ايه» وأعرضهم مرقمين." % needle
+        write("DELETE FROM memory WHERE id=?", (hit["id"],))
+        return "مسحت الدرس: %s" % hit["body"]
+    agency = _agency_knowledge_reply(m)
+    if agency:
+        return agency
+    if re.match(r"\s*(?:ازيك|عامل\s+ايه|صباح\s+الخير|مساء\s+الخير|أهلا|اهلا|السلام\s+عليكم)\b", m) \
+            and any("ناديني" in x or "قولّي يا" in x for x in _lessons(30)):
+        # Only hijack a greeting when Abd actually taught a vocative;
+        # otherwise the provider answers naturally.
+        return _apply_lessons("تمام، جاهز نشتغل. قولّي نعمل إيه؟", m)
+    lesson = _correction_lesson(m)
+    if lesson and not _is_intent_correction(m):
+        saved = _save_lesson(lesson)
+        return ("حفظت الدرس وهطبقه من دلوقتي: %s. "
+                "قولّي أكمل إيه على الصح؟" % saved)
+    return None
 
 def _needs_current_search(message):
     """Smart auto-search: current/numeric/news/price/who-is-now questions
@@ -4703,7 +4890,8 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
         "لو الطلب غامض جوهريًا: tools فارغة وسؤال واحد بس في reply. لو مهمة كبيرة: plan في 3 نقط بالظبط وبعدين نفّذ.\n"
         + _answer_contract(message) + "\n"
         "ذاكرة حية ذات صلة (بتواريخ تحديثها): " + json.dumps(memories, ensure_ascii=False) + "\n"
-        "محادثة أخيرة: " + json.dumps(recent, ensure_ascii=False) + "\n"
+        + _lessons_context()
+        + "محادثة أخيرة: " + json.dumps(recent, ensure_ascii=False) + "\n"
         + ("نص ملف مرفق:\n" + file_text[:4000] + "\n" if file_text else "")
         + (image_memory_context(prior_image) if prior_image and not image_base64 else "")
         + "\nأمر المستخدم: " + message)
@@ -5099,7 +5287,13 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
 
     # Deterministic training-found intents, before provider/planner.
     _m = str(message or "")
-    _direct = _self_question_reply(_m) if not image_base64 else None
+    if not image_base64 and _is_intent_correction(_m):
+        _cl = _correction_lesson(_m)
+        if _cl:
+            _save_lesson(_cl)
+    _direct = _successor_direct(_m) if not image_base64 else None
+    if not _direct:
+        _direct = _self_question_reply(_m) if not image_base64 else None
     if _direct:
         pass
     elif re.search(r"(ابعت|أرسل|ارسل|هات|اديني|قول|اكتب).{0,25}"
@@ -5515,7 +5709,7 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                       "فمش هجزم برقم أو معلومة غير ثابتة.")
     elif failed and getattr(_ctx, "fast_search_done", None) is None:
         reply += "\n\nفيه جزء ما كملش، فالرد ده مبني على اللي وصل فعلًا بس."
-    reply = clean_user_reply(reply)
+    reply = _apply_lessons(clean_user_reply(reply), message)
     if not preview_event:
         reply = _answer_guard(reply, effective,
                               data_text="\n".join(user_facing))
