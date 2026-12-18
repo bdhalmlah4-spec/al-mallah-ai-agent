@@ -449,7 +449,12 @@ def repair_tool_args(name, args, context=""):
     return dict(args or {})
 
 def preview_path_for(name):
-    return "/preview/" + urllib.parse.quote(str(name).replace("\\", "/"))
+    """Preview link: full URL via PUBLIC_BASE_URL when configured
+    (e.g. https://al-mallah-ai-agent.onrender.com/preview/index.html),
+    otherwise the relative /preview/ path the app completes itself."""
+    rel = "/preview/" + urllib.parse.quote(str(name).replace("\\", "/"))
+    base = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+    return base + rel if base else rel
 
 def tool_create_file(args):
     args = repair_create_file_args(args)
@@ -1124,17 +1129,38 @@ PERSONA = (
     "- facebook_post وfacebook_reply_comment: نشر/رد بموافقة عبد الصريحة فقط.\n"
     "طريقة استخدام الأدوات — شروط إلزامية قبل أي Tool Call، وممنوع تنادي أداة بباراميتر ناقص:\n"
     "- create_file وwrite_file لازم يتبعت معاهما path مسار كامل داخل sandbox (مثال: sandbox/index.html) وcontent محتوى الملف كامل. "
+    "path لازم يبدأ بـ sandbox/ وcontent لازم يكون محتوى الملف كامل وممنوع فاضي. "
     "ممنوع تنادي create_file من غير path وcontent؛ لو مش عارف المحتوى جهّزه الأول بعدين نادِ الأداة.\n"
-    "- browser_open لازم يتبعت معاه url رابط كامل يبدأ بـ http:// أو https:// أو file:///sandbox/index.html. "
-    "ممنوع رابط ناقص أو من غير بروتوكول.\n"
+    "- browser_open لازم يتبعت معاه url رابط كامل يبدأ بـ http:// أو https:// أو file://. "
+    "ممنوع رابط ناقص أو من غير بروتوكول، وممنوع تبعت اسم ملف (زي index.html) لـ browser_open؛ "
+    "عشان تعرض ملف من sandbox استخدم preview بـ path جوّه sandbox، هي أداة المعاينة وبترجع رابط /preview/ يعرض الملف قدام عبد، واستخدمها بعد create_file مباشرة.\n"
     "- read_file وdelete_file لازم معاهما path كامل جوّه sandbox (مثال: sandbox/index.html)، والحذف لا يتم إلا بعد موافقة عبد. "
     "وfetch_url يلزمها url كامل https://، وweb_search يلزمها query واضح.\n"
-    "شكل النداء النصي المقبول أيضًا: [create_file] {\"path\": \"sandbox/index.html\", \"content\": \"...\"} "
-    "و[browser_open] {\"url\": \"https://example.com\"} و[list_files] {} — بنفس الباراميترات الإلزامية.\n"
+    "شكل نداء كل أداة حرفيًا (النصي المقبول، وبنفس الباراميترات في JSON plan):\n"
+    "[create_file] {\"path\": \"sandbox/index.html\", \"content\": \"<!DOCTYPE html>...</html>\"}\n"
+    "[write_file] {\"path\": \"sandbox/index.html\", \"content\": \"<!DOCTYPE html>...</html>\"}\n"
+    "[preview] {\"path\": \"sandbox/index.html\"}\n"
+    "[list_files] {}\n"
+    "[read_file] {\"path\": \"sandbox/index.html\"}\n"
+    "[delete_file] {\"path\": \"sandbox/index.html\"} (ينشئ طلب موافقة فقط)\n"
+    "[browser_open] {\"url\": \"https://example.com\"}\n"
+    "[fetch_url] {\"url\": \"https://example.com\"}\n"
+    "[http_get] {\"url\": \"https://example.com\"}\n"
+    "[web_search] {\"query\": \"...\"}\n"
+    "[memory_save] {\"kind\": \"note\", \"body\": \"...\"}\n"
+    "[memory_search] {\"query\": \"...\"}\n"
+    "[analyze_text] {\"text\": \"...\"}\n"
+    "[schedule_task] {\"command\": \"...\", \"minutes\": 60}\n"
+    "[notify] {\"title\": \"...\", \"body\": \"...\"}\n"
+    "[facebook_page_info] {}\n"
+    "[facebook_list_posts] {}\n"
+    "[facebook_list_comments] {\"post_id\": \"...\"}\n"
+    "[facebook_post] {\"message\": \"...\"} (موافقة عبد أولًا)\n"
+    "[facebook_reply_comment] {\"comment_id\": \"...\", \"message\": \"...\"} (موافقة عبد أولًا)\n"
     "بروتوكول بناء أي موقع إلزامي: 1) نادِ list_files الأول عشان تعرف إيه الموجود. "
     "2) جهّز محتوى HTML كامل (HTML5 + CSS داخلي + Responsive + Dark Mode). "
     "3) نادِ write_file (أو create_file) مع path: sandbox/index.html وcontent كامل. "
-    "4) نادِ preview مع path: sandbox/index.html لعرض المعاينة (أو browser_open مع url: file:///sandbox/index.html). "
+    "4) نادِ preview مع path: sandbox/index.html لعرض المعاينة قدام عبد (مش browser_open؛ دي للروابط الخارجية بس). "
     "5) اعرض المعاينة على عبد واسأل: «شوف كده، موافق ولا نعدل؟» "
     "6) بعد الموافقة فقط انشر وابعت الرابط النهائي.\n"
     "لو الأداة رجعت error: اقرأ الرسالة، صلّح الباراميتر، وأعد المحاولة مرة واحدة؛ لو فشلت تاني قول لعبد بصراحة: "
@@ -1328,9 +1354,9 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
             m2 = re.search(r"الرابط النهائي:\s*(\S+)", step["detail"])
             if m2:
                 url = m2.group(1).strip()
-            if url.startswith("/preview/"):
+            if "/preview/" in url:
                 preview_event = {"url": url, "title": title or "معاينة حية",
-                                 "file": urllib.parse.unquote(url[len("/preview/"):])}
+                                 "file": urllib.parse.unquote(url.split("/preview/", 1)[1].split("?")[0])}
                 browser_event = {"url": url, "title": title or "معاينة حية"}
             elif url.startswith("http"):
                 browser_event = {"url": url, "title": title or url}
@@ -1339,10 +1365,12 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
     if preview_event and not browser_event:
         browser_event = {"url": preview_event["url"], "title": preview_event["title"]}
     for event in (preview_event, browser_event):
-        if event and event["url"].startswith("/preview/"):
-            sep = "&" if "?" in event["url"] else "?"
-            event["url"] = (public_base.rstrip("/") + event["url"] + sep +
-                            "token=" + urllib.parse.quote(API_TOKEN or ""))
+        if event and "/preview/" in event["url"] and "token=" not in event["url"]:
+            url = event["url"]
+            if url.startswith("/preview/"):
+                url = public_base.rstrip("/") + url
+            sep = "&" if "?" in url else "?"
+            event["url"] = url + sep + "token=" + urllib.parse.quote(API_TOKEN or "")
 
     done = [s for s in steps if s["status"] == "done"]
     failed = [s for s in steps if s["status"] != "done"]
