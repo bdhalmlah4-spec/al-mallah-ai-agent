@@ -293,7 +293,17 @@ def init_db():
             updated TEXT, PRIMARY KEY(conversation_id, service));
         INSERT OR IGNORE INTO agent_state(id, running) VALUES(1, 1);
         """)
-        for _kb in SUCCESSOR_KNOWLEDGE:
+        # Public product: purge any private agency/business seeds left by
+        # older versions, then seed only general method/principles.
+        for _marker in ("وكالة الملاح", "almallahdigitalagency",
+                        "riyadhglassmirror", "moallemceramic",
+                        "riyadhceramic", "مفتاح رقمي",
+                        "أسعار Google Ads المعتمدة", "800 ريال",
+                        "خدمات الوكالة", "مواقع عبد", "قواعد المحتوى: فيديو الوكالة",
+                        "عروض العمل الحر: اقرأ طلب العميل"):
+            c.execute("DELETE FROM memory WHERE kind='knowledge' "
+                      "AND body LIKE ?", ("%" + _marker + "%",))
+        for _kb in GENERAL_KNOWLEDGE:
             if not c.execute("SELECT 1 FROM memory WHERE kind='knowledge' AND body=?",
                              (_kb,)).fetchone():
                 c.execute("INSERT INTO memory(kind,body,created,updated) "
@@ -1117,18 +1127,18 @@ def _search_intent(text):
 # prompt/template/final reply is held to the same answer contract:
 # answer exactly what was asked, first line, no side totals/background.
 _INTENT_PATTERNS = [
-    ("compare", [r"قارن|مقارنة|الفرق\s+بين|أيهما|ايهما|أفضل.*\bولا\b|احسن.*\bولا\b"]),
-    ("summarize", [r"لخّص|لخص|ملخص|الخلاصة|اختصر"]),
-    ("how", [r"\bكيف\b|\bازاي\b|\bإزاي\b|طريقة\s|خطوات\s|اعملها\s+ازاي"]),
-    ("why", [r"\bليه\b|\bلماذا\b|ايه\s+السبب|إيه\s+السبب|سبب\s"]),
-    ("when", [r"\bمتى\b|\bامتى\b|\bإمتى\b|تاريخ\s|سنة\s+كام|في\s+أي\s+سنة|في\s+اي\s+سنة"]),
-    ("where", [r"\bأين\b|\bاين\b|\bفين\b|مكان\s|عنوان\s"]),
-    ("who", [r"من\s+هم|مين\s+هم|\bمين\b|من\s+هو|من\s+هي|أسماء|اسماء|الأسماء|اسم\s"]),
-    ("count", [r"\bكم\b|\bكام\b|عدد\s|سعر|بكام|ثمن"]),
-    ("yesno", [r"^\s*هل\b|\bهل\s|ينفع\s+ولا|مفيد\s+ولا|كويس\s+ولا|صح\s+ولا|ممكن\s+ولا"]),
-    ("identify", [r"بتاعة\s+ايه|بتاع\s+ايه|دي\s+ايه|ده\s+ايه|ايه\s+ده|إيه\s+ده|ما\s+هذا|لايه|لإيه"]),
-    ("what", [r"\bايه\b|\bإيه\b|ما\s+هو|ما\s+هي|ماذا"]),
-    ("execute", [r"^(اعمل|جهز|جهّز|أنشئ|انشئ|اصنع|ابني|اكتب|انشر|ابعت|أرسل|ارسل|احذف|امسح|جدول|احفظ|صمم|نفّذ|نفذ)\b"]),
+    ("compare", [r"قارن|مقارنة|الفرق\s+بين|أيهما|ايهما|أفضل.*\bولا\b|احسن.*\bولا\b|\bcompare\b|difference\s+between"]),
+    ("summarize", [r"لخّص|لخص|ملخص|الخلاصة|اختصر|\bsummari[sz]e\b|\bsummary\b"]),
+    ("how", [r"\bكيف\b|\bازاي\b|\bإزاي\b|شلون|كيفاش|طريقة\s|خطوات\s|اعملها\s+ازاي|\bhow\b"]),
+    ("why", [r"\bليه\b|\bلماذا\b|علاش|ليش|ايه\s+السبب|إيه\s+السبب|سبب\s|\bwhy\b"]),
+    ("when", [r"\bمتى\b|\bامتى\b|\bإمتى\b|متين|وقتاش|تاريخ\s|سنة\s+كام|في\s+أي\s+سنة|في\s+اي\s+سنة|\bwhen\b"]),
+    ("where", [r"\bأين\b|\bاين\b|\bفين\b|وين|فينو|مكان\s|عنوان\s|\bwhere\b"]),
+    ("who", [r"من\s+هم|مين\s+هم|\bمين\b|شكون|منو|من\s+هو|من\s+هي|أسماء|اسماء|الأسماء|اسم\s|\bwho\b"]),
+    ("count", [r"\bكم\b|\bكام\b|قداش|شحال|عدد\s|سعر|بكام|بكم|ثمن|\bhow\s+(many|much)\b|\bprice\b"]),
+    ("yesno", [r"^\s*هل\b|\bهل\s|ينفع\s+ولا|مفيد\s+ولا|كويس\s+ولا|صح\s+ولا|ممكن\s+ولا|\b(is|are|can|does|do)\b.+\?"]),
+    ("identify", [r"بتاعة\s+ايه|بتاع\s+ايه|دي\s+ايه|ده\s+ايه|ايه\s+ده|إيه\s+ده|شنو\s+هذا|شو\s+هاد|ما\s+هذا|لايه|لإيه|what\s+is\s+this"]),
+    ("what", [r"\bايه\b|\bإيه\b|شنو|شو|ايش|إيش|ما\s+هو|ما\s+هي|ماذا|\bwhat\b"]),
+    ("execute", [r"^(اعمل|جهز|جهّز|أنشئ|انشئ|اصنع|ابني|اكتب|انشر|ابعت|أرسل|ارسل|احذف|امسح|جدول|احفظ|صمم|نفّذ|نفذ|سوّي|سوي|دير|ابغى|أبغى|بدي|عايز|عاوز|create|make|write|build|design)\b"]),
 ]
 _INTENT_LABELS = {"who": "الأسماء", "count": "العدد بالوحدة المطلوبة",
                   "when": "التاريخ", "where": "المكان", "why": "السبب",
@@ -1773,8 +1783,8 @@ def _sandbox_path(name):
 LANDING_HTML = """<!doctype html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>وكالة الملاح للتسويق الرقمي</title>
-<meta name="description" content="تصميم مواقع، إدارة حملات Google Ads، تحسين محركات البحث SEO، وتصميم شعارات وهويات بصرية.">
+<title>نشاطك التجاري</title>
+<meta name="description" content="صفحة تعريفية واضحة لنشاطك وخدماتك وطريقة التواصل معك.">
 <style>
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,'Segoe UI',Tahoma,sans-serif;background:#07070f;color:#fff}
 .hero{padding:72px 22px 48px;text-align:center;background:radial-gradient(900px 420px at 50% -10%,#5b3df5 0%,#14142b 55%,#07070f 100%)}
@@ -1782,25 +1792,22 @@ LANDING_HTML = """<!doctype html>
 h1{font-size:clamp(32px,7vw,56px);margin:14px 0 10px;line-height:1.25}
 h1 span{background:linear-gradient(90deg,#a78bfa,#38bdf8);-webkit-background-clip:text;background-clip:text;color:transparent}
 .sub{color:#c7c9e8;font-size:18px;max-width:640px;margin:0 auto 28px;line-height:1.9}
-.cta{display:inline-block;background:linear-gradient(90deg,#7c3aed,#0ea5e9);color:#fff;text-decoration:none;
-padding:15px 38px;border-radius:999px;font-weight:800;font-size:17px;box-shadow:0 10px 32px rgba(124,58,237,.45)}
+.cta{display:inline-block;background:linear-gradient(90deg,#7c3aed,#0ea5e9);color:#fff;text-decoration:none;padding:15px 38px;border-radius:999px;font-weight:800;font-size:17px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:18px;max-width:1080px;margin:0 auto;padding:34px 20px 60px}
 .card{background:#12122a;border:1px solid #26265a;border-radius:20px;padding:26px 22px}
 .card .ic{font-size:34px}.card h3{margin:12px 0 8px;font-size:21px}.card p{color:#b9bce0;line-height:1.9;margin:0}
 footer{text-align:center;color:#8b8fc7;padding:0 20px 44px;line-height:2}
 </style></head><body>
-<header class="hero"><div class="logo">AL MALLAH DIGITAL AGENCY</div>
-<h1>وكالة الملاح <span>للتسويق الرقمي</span></h1>
-<p class="sub">نبني حضورك الرقمي باحتراف: موقع يليق بشغلك، إعلانات تجيب عملاء، ظهور أقوى في جوجل، وهوية بصرية تفضل في الذاكرة.</p>
-<a class="cta" href="https://www.almallahdigitalagency.online/">اطلب خدمتك الآن</a></header>
+<header class="hero"><div class="logo">YOUR BUSINESS</div>
+<h1>نشاطك <span>التجاري</span></h1>
+<p class="sub">عرّف بعملك وخدماتك بوضوح، وخلّي عميلك يوصل لك بسهولة.</p>
+<a class="cta" href="#contact">اطلب الخدمة</a></header>
 <main class="grid">
-<section class="card"><div class="ic">🌐</div><h3>تصميم وإنشاء المواقع</h3><p>مواقع عربية سريعة ومتجاوبة مع الهاتف، مصممة لتحويل الزائر إلى عميل.</p></section>
-<section class="card"><div class="ic">🎯</div><h3>إدارة حملات Google Ads</h3><p>حملات بحث مستهدفة بكلمات عملائك الفعلية، بمتابعة وتحسين مستمر.</p></section>
-<section class="card"><div class="ic">🔍</div><h3>تحسين محركات البحث SEO</h3><p>تقوية صفحاتك وفهرستها لتظهر لعملائك وقت ما يدوروا عليك في جوجل.</p></section>
-<section class="card"><div class="ic">✦</div><h3>الشعارات والهويات البصرية</h3><p>شعار بسيط أيقوني وهوية كاملة تصلح للسوشيال واليافطة والمطبوعات.</p></section>
-</main>
-<footer>وكالة الملاح للتسويق الرقمي<br><a style="color:#7dd3fc" href="https://www.almallahdigitalagency.online/">www.almallahdigitalagency.online</a></footer>
-</body></html>"""
+<section class="card"><div class="ic">✦</div><h3>خدمة متقنة</h3><p>شغل مرتب واهتمام بالتفاصيل من البداية للنهاية.</p></section>
+<section class="card"><div class="ic">◷</div><h3>التزام بالمواعيد</h3><p>موعد واضح ومتابعة لحد إتمام الطلب.</p></section>
+<section class="card"><div class="ic">✓</div><h3>سعر واضح</h3><p>تقدير للتكلفة قبل التنفيذ من غير مفاجآت.</p></section>
+<section class="card" id="contact"><div class="ic">☎</div><h3>تواصل معنا</h3><p>أضف رقم التواصل ووسائل الحجز هنا.</p></section>
+</main><footer>نشاطك التجاري</footer></body></html>"""
 
 WEBSITE_WORDS = ["موقع", "ويب سايت", "ويبسايت", "اب سايت", "ابسايت", "اوبسايت", "أوبسايت", "اوبسيط", "website", "web site", "landing", "صفحة هبوط", "صفحة ويب", "index.html"]
 
@@ -1961,7 +1968,7 @@ def tool_delete_file(args):
         raise ToolError("delete_file: الملف مش موجود: sandbox/" + name)
     approval_id = write(
         "INSERT INTO approvals(action,reason,body,status,created) VALUES(?,?,?,?,?)",
-        ("delete_file", "حذف ملف من sandbox يحتاج موافقة صريحة من عبد",
+        ("delete_file", "حذف ملف من sandbox يحتاج موافقة صريحة من المستخدم",
          json.dumps({"path": name}, ensure_ascii=False), "pending", now()))
     audit("delete_file_approval_requested", "approval=%d path=%s" % (approval_id, name))
     return ("ما حذفتش لسه. أنشأت طلب موافقة رقم %d لحذف الملف اللي طلبته. "
@@ -2159,7 +2166,7 @@ _SETUP_STEPS = {
         ("dev_account",
          "أنا هقودك خطوة خطوة لحد ما فيسبوك يرتبط. الخطوة 1: افتح الرابط ده:\n"
          "```\nhttps://developers.facebook.com/apps/\n```\n"
-         "وسجّل دخول بحساب فيسبوك اللي بيدير صفحة وكالة الملاح، واضغط الزر الأزرق "
+         "وسجّل دخول بحساب فيسبوك اللي بيدير صفحتك، واضغط الزر الأزرق "
          "«بدء الاستخدام» تحت. وبعتلي لقطة شاشة اللي هيظهر."),
         ("phone_verify",
          "الخطوة دي: اكتب رقم موبايلك السعودي في الخانة من غير صفر في الأول، "
@@ -2173,7 +2180,7 @@ _SETUP_STEPS = {
          "فوق على الشمال (أو اللي في نص الصفحة). وبعتلي لقطة اللي هيظهر."),
         ("app_name",
          "الخطوة دي: الصق اسم التطبيق ده في خانة 1 (اسم التطبيق) فوق:\n"
-         "```\nAL MALLAH AI AGENT\n```\n"
+         "```\nMY AI AGENT\n```\n"
          "وخانة الإيميل سيبها زي ما هي، وبعدها اضغط 2 «التالي» تحت على الشمال. "
          "وبعتلي لقطة اللي هيظهر."),
         ("use_cases",
@@ -2184,7 +2191,7 @@ _SETUP_STEPS = {
          "الخطوة دي: علّم على المربع اللي جنب حالة نشر/إدارة محتوى الصفحات الظاهرة "
          "قدامك، وبعدها اضغط «التالي» تحت على الشمال. وبعتلي لقطة اللي هيظهر."),
         ("business",
-         "الخطوة دي: في «النشاط التجاري» اختار وكالة الملاح إن ظهرت، ولو ما ظهرتش "
+         "الخطوة دي: في «النشاط التجاري» اختار نشاطك إن ظهر، ولو ما ظهرش "
          "سيبها من غير اختيار، وبعدها اضغط «التالي» تحت على الشمال. وبعتلي لقطة اللي هيظهر."),
         ("requirements",
          "الخطوة دي: راجع «المتطلبات» الظاهرة قدامك واضغط «التالي» تحت على الشمال "
@@ -2208,7 +2215,7 @@ _SETUP_STEPS = {
          "وبعدها اضغط «حفظ التغييرات» تحت. وبعتلي لقطة تأكيد الحفظ."),
         ("connect_page",
          "الخطوة دي: افتح إعداداتي (الدرج ← الإعدادات) ثم بطاقة «ربط فيسبوك» "
-         "واضغط زر الربط، واختار صفحة «وكالة الملاح للتسويق الرقمي» ووافق على "
+         "واضغط زر الربط، واختار صفحتك ووافق على "
          "الصلاحيات اللي تظهر. وبعتلي لقطة النتيجة."),
         ("verify",
          "الخطوة الأخيرة: قولي «خلصت» وأنا هتحقق بنفسي من حالة الربط والصفحة، "
@@ -2216,7 +2223,7 @@ _SETUP_STEPS = {
     ],
     "google": [
         ("start", "هقودك خطوة خطوة. الخطوة 1: افتح إعداداتي (الدرج ← الإعدادات) وبعتلي لقطة الشاشة عشان أقولك تضغط إيه بالظبط."),
-        ("oauth", "الخطوة دي: اختار حساب Google الرسمي للوكالة من القائمة الظاهرة قدامك ووافق على الصلاحيات. ما تبعتليش كلمة سر ولا كود؛ قولي «خلصت» أو ابعت لقطة النتيجة."),
+        ("oauth", "الخطوة دي: اختار حساب Google اللي عايز تربطه من القائمة الظاهرة قدامك ووافق على الصلاحيات. ما تبعتليش كلمة سر ولا كود؛ قولي «خلصت» أو ابعت لقطة النتيجة."),
         ("verify", "قولي «خلصت» وأنا هتحقق من حالة الربط بنفسي."),
     ],
     "youtube": [
@@ -2231,7 +2238,7 @@ _SETUP_STEPS = {
     ],
     "instagram": [
         ("start", "هقودك خطوة خطوة. الخطوة 1: افتح إعداداتي (الدرج ← الإعدادات) وبعتلي لقطة الشاشة."),
-        ("oauth", "الخطوة دي: اختار حساب إنستجرام المهني المرتبط بصفحة الوكالة ووافق على الصلاحيات. ما تبعتليش كلمة سر ولا كود؛ ابعت لقطة النتيجة."),
+        ("oauth", "الخطوة دي: اختار حساب إنستجرام المهني اللي عايز تربطه ووافق على الصلاحيات. ما تبعتليش كلمة سر ولا كود؛ ابعت لقطة النتيجة."),
         ("verify", "قولي «خلصت» وأنا هتحقق من حالة الربط بنفسي."),
     ],
     "provider": [
@@ -2361,7 +2368,7 @@ def _setup_detect_step(service, text):
         return idx("facebook_login")
     if re.search(r"App ID|App Secret|إعدادات أساسية|اعدادات اساسية|رقم التطبيق|سر التطبيق", t):
         return idx("basic_settings")
-    if re.search(r"اختيار صفحة|اختر صفحة|الصلاحيات|وكالة الملاح للتسويق", t) and \
+    if re.search(r"اختيار صفحة|اختر صفحة|الصلاحيات|اختيار النشاط التجاري", t) and \
             re.search(r"موافقة|وافق|ربط|اتصال", t):
         return idx("connect_page")
     if re.search(r"ما أفضل عبارة|دورك|مطوّر|مطور", t) and re.search(r"إكمال التسجيل|اكمال التسجيل|تصفك", t):
@@ -2419,7 +2426,7 @@ def _setup_screenshot_analysis(image_base64, image_mime, deadline=None):
     except Exception as e:
         record_error("تعذّر تحليل لقطة إعداد",
                      getattr(e, "detail", "") or str(e),
-                     "يُطلب من عبد وصف الظاهر أو لقطة أوضح.")
+                     "يُطلب من المستخدم وصف الظاهر أو لقطة أوضح.")
         return ""
 
 _SECRET_REQUEST_RE = re.compile(
@@ -2450,24 +2457,12 @@ def _secret_request_guard(text):
 
 
 # ---------- Open a known/explicit site in the live browser ----------
-# Live failure 2026-12-18 17:52: «افتح موقع وكالة الملاح واعرضه قدامي»
-# was answered by listing an empty internal folder instead of opening
-# the agency's real public site. Opening an existing site is
-# deterministic: explicit link, a site known from memory/settings, or
-# Abd's official known sites open directly in the live browser; an
+# Opening an existing site is deterministic: explicit link or a site
+# the user taught the agent opens directly in the live browser; an
 # unknown named site is searched for its official page first, and no
 # URL is ever invented. Creating a NEW site keeps its own protocol.
 
-_KNOWN_SITES = [
-    ("وكالة الملاح", "https://www.almallahdigitalagency.online/",
-     r"وكالة\s+الملاح|الملاح\s+للتسويق|موقع\s+الوكالة|almallah\s*digital\s*agency"),
-    ("معلم الزجاج", "https://riyadhglassmirror.site/",
-     r"معلم\s+الزجاج|موقع\s+الزجاج|زجاج\s+الرياض|riyadh\s*glass"),
-    ("معلم بلاط", "https://riyadhceramic.space/",
-     r"معلم\s+بلاط|السيراميك\s+الجديد|موقع\s+أحمد|موقع\s+احمد|riyadh\s*ceramic"),
-    ("معلم السيراميك", "https://moallemceramic.store/",
-     r"معلم\s+السيراميك|السيراميك\s+القديم|موقع\s+عمار|moallem\s*ceramic"),
-]
+_KNOWN_SITES = []  # public product: no private/business sites baked in
 _OPEN_SITE_VERBS = re.compile(
     r"افتح|فتح|اعرض|عرض|وريني|وريّني|ورّيني|شوف|ادخل|روح|زور|"
     r"\bopen\b|\bshow\b|\bvisit\b|\bdisplay\b", re.I)
@@ -2485,7 +2480,7 @@ _SITE_STOP_WORDS = {
     "قدامى", "دلوقتي", "الآن", "الان", "لي", "ليه", "ليا", "علي", "على",
     "في", "من", "ده", "دي", "هو", "هي", "واعرضه", "واعرضها", "واعرض",
     "وافتحه", "وافتحها", "open", "show", "visit", "website", "site",
-    "the", "me", "please", "لو", "سمحت", "يا", "عبد",
+    "the", "me", "please", "لو", "سمحت", "يا",
 }
 
 
@@ -2500,7 +2495,7 @@ def _extract_site_url(message):
 
 
 def _known_site_from_memory(message):
-    """A site Abd already taught the agent: a memory row (not a task
+    """A site the user already taught the agent: a memory row (not a task
     log) holding a URL whose text shares the named site's words."""
     words = [w for w in re.split(r"[^\w\u0600-\u06FF]+", str(message or "").lower())
              if len(w) > 2 and w not in _SITE_STOP_WORDS]
@@ -2527,7 +2522,7 @@ def _known_site_from_memory(message):
 
 
 def _open_site_intent(message):
-    """{'name','url','query'} when Abd asks to open/show a site, else
+    """{'name','url','query'} when the user asks to open/show a site, else
     None. url empty + query set = unknown named site to search first;
     both empty = a site was asked for but not named (ask for link)."""
     m = str(message or "").strip()
@@ -2616,7 +2611,7 @@ def _site_summary(detail, title=""):
 
 _CREATE_SITE_RE = re.compile(
     r"(?:اعمل|اعملي|جهز|جهّز|جهزلي|جهّزلي|أنشئ|انشئ|انشىء|إنشاء|انشاء|"
-    r"اصنع|ابني|ابنِ|صمم|صمّم|عايز|عاوز|محتاج|اريد|أريد|بدي|"
+    r"اصنع|ابني|ابنِ|صمم|صمّم|عايز|عاوز|محتاج|اريد|أريد|بدي|ابغى|أبغى|بغيت|ودي|أبي|ابي|سوّي|سوي|دير|"
     r"\bcreate\b|\bbuild\b|\bmake\b|\bdesign\b)"
     r"[^؟?]{0,60}?(?:موقع|ويب\s*سايت|ويبسايت|اب\s*سايت|ابسايت|اوبسايت|أوبسايت|اوبسيط|صفحة\s*هبوط|"
     r"صفحة\s*ويب|landing|website|web\s*site)", re.I)
@@ -2651,7 +2646,6 @@ def _site_subject(message):
         (r"سباك|سباكة", "معلم سباكة بالرياض"),
         (r"كهربا|كهرباء|كهربائي", "معلم كهرباء بالرياض"),
         (r"تكييف|مكيفات", "فني تكييف بالرياض"),
-        (r"وكالة\s+الملاح|الملاح\s+للتسويق", "وكالة الملاح للتسويق الرقمي"),
         (r"مطعم", "مطعم"),
         (r"عيادة|دكتور|طبيب|أسنان|اسنان", "عيادة"),
         (r"محل|متجر", "متجر"),
@@ -2673,7 +2667,7 @@ def _site_subject(message):
             subject = ""
         if subject and subject not in ("ده", "دي", "هو", "هي"):
             return subject[:60]
-    return "وكالة الملاح للتسويق الرقمي"
+    return "نشاطك التجاري"
 
 _SITE_SERVICES = [
     (r"مطعم|كبس|بخاري|مشويات|بيتزا|برجر", [
@@ -2720,8 +2714,6 @@ def _site_phone(message):
     return digits if 10 <= len(digits) <= 15 else ""
 
 def _site_template(subject, message=""):
-    if "وكالة الملاح" in subject:
-        return LANDING_HTML
     import html as _html
     title = _html.escape(subject)
     services = None
@@ -2927,7 +2919,7 @@ def tool_facebook_list_comments(args):
 def _fb_request_approval(action, payload, shown):
     approval_id = write(
         "INSERT INTO approvals(action,reason,body,status,created) VALUES(?,?,?,?,?)",
-        (action, "إجراء فيسبوك خارجي يحتاج موافقة صريحة من عبد",
+        (action, "إجراء فيسبوك خارجي يحتاج موافقة صريحة من المستخدم",
          json.dumps(payload, ensure_ascii=False), "pending", now()))
     audit("facebook_approval_requested", "%s approval=%d" % (action, approval_id))
     return ("ما نفذتش لسه. أنشأت طلب موافقة رقم %d: %s\n"
@@ -3016,7 +3008,7 @@ TOOL_STATUS = [
     {"tool": "preview", "status": "available_sandbox", "detail": "معاينة ملف sandbox وإرجاع رابط /preview/ للعرض داخل المحادثة (path)."},
     {"tool": "read_file", "status": "available_sandbox", "detail": "قراءة ملفات sandbox فقط."},
     {"tool": "list_files", "status": "available_sandbox", "detail": "عرض ملفات sandbox."},
-    {"tool": "delete_file", "status": "approval_required", "detail": "حذف ملف من sandbox بعد موافقة عبد الصريحة فقط؛ لا يحذف مباشرة أبدًا."},
+    {"tool": "delete_file", "status": "approval_required", "detail": "حذف ملف من sandbox بعد موافقة المستخدم الصريحة فقط؛ لا يحذف مباشرة أبدًا."},
     {"tool": "analyze_text", "status": "available", "detail": "تحليل نصي محلي."},
     {"tool": "memory_save", "status": "available", "detail": "حفظ في ذاكرة الوكيل."},
     {"tool": "memory_search", "status": "available", "detail": "بحث في ذاكرة الوكيل."},
@@ -3026,8 +3018,8 @@ TOOL_STATUS = [
     {"tool": "facebook_page_info", "status": "available_if_connected", "detail": "معلومات صفحة فيسبوك بعد OAuth رسمي ناجح فقط."},
     {"tool": "facebook_list_posts", "status": "available_if_connected", "detail": "منشورات الصفحة بعد الربط الرسمي."},
     {"tool": "facebook_list_comments", "status": "available_if_connected", "detail": "تعليقات منشور بعد الربط الرسمي."},
-    {"tool": "facebook_post", "status": "approval_required", "detail": "نشر على الصفحة بعد موافقة عبد الصريحة فقط."},
-    {"tool": "facebook_reply_comment", "status": "approval_required", "detail": "رد على تعليق بعد موافقة عبد الصريحة فقط."},
+    {"tool": "facebook_post", "status": "approval_required", "detail": "نشر على الصفحة بعد موافقة المستخدم الصريحة فقط."},
+    {"tool": "facebook_reply_comment", "status": "approval_required", "detail": "رد على تعليق بعد موافقة المستخدم الصريحة فقط."},
     {"tool": "google_account", "status": "not_connected", "detail": "يحتاج OAuth رسمي وصلاحيات حسابك؛ لا يُدّعى التحكم."},
 ]
 
@@ -3565,22 +3557,22 @@ def local_plan(message, file_text=None):
     elif any(w in m for w in ["فاكر", "تتذكر", "ذاكرتك", "ماذا تعلمت", "ايه اللي تعلمته"]):
         plan = ["البحث في الذاكرة", "عرض ما وُجد"]
         calls = [("memory_search", {"query": ""})]
-    elif url_match and any(w in m for w in ["اقرأ", "افتح", "هات", "لخّص", "لخص", "رابط"]):
+    elif _open_site_intent(m) and _open_site_intent(m).get("url"):
+        site = _open_site_intent(m)
+        plan = ["فتح الموقع في المتصفح الحي", "عرضه قدامك"]
+        calls = [("browser_open", {"url": site["url"]})]
+    elif url_match and any(w in m for w in ["اقرأ", "هات", "لخّص", "لخص", "رابط"]):
         plan = ["جلب نص الرابط العام", "عرض المحتوى"]
         calls = [("fetch_url", {"url": url_match.group(0)})]
     elif any(w in m for w in ["ابحث", "بحث", "دور على", "دوّر"]) or _needs_current_search(m):
         query = _search_query_for(re.sub(r"^(ابحث|بحث|دور على|دوّر على)[:\s]*", "", m))
         plan = ["بحث عام على الإنترنت", "عرض المصادر"]
         calls = [("web_search", {"query": query or m})]
-    elif _open_site_intent(m) and _open_site_intent(m).get("url"):
-        site = _open_site_intent(m)
-        plan = ["فتح الموقع في المتصفح الحي", "عرضه قدامك"]
-        calls = [("browser_open", {"url": site["url"]})]
     elif _open_site_intent(m) and _open_site_intent(m).get("query"):
         plan = ["البحث عن الموقع الرسمي", "فتحه في المتصفح الحي"]
         calls = [("web_search", {"query": _open_site_intent(m)["query"]})]
     elif _wants_website(m) and any(w in m for w in ["اعمل", "جهز", "جهّز", "أنشئ", "انشئ", "اصنع", "ابني", "صمم", "عايز موقع", "عاوز موقع"]):
-        plan = ["إنشاء صفحة هبوط كاملة لخدمات الملاح", "فتح المعاينة الحية قدامك"]
+        plan = ["إنشاء صفحة هبوط كاملة للنشاط المطلوب", "فتح المعاينة الحية قدامك"]
         calls = [("create_file", {"name": "index.html", "content": ""}),
                  ("browser_open", {"url": "sandbox/index.html"})]
     elif any(w in m for w in ["اعمل ملف", "أنشئ ملف", "انشئ ملف", "اكتب ملف"]):
@@ -3603,99 +3595,35 @@ def local_plan(message, file_text=None):
 
 
 PERSONA = (
-    "أنت «الملاح AI»، وكيل عبد المستقل وخليفة أمل في الشغل: واخد منها الأسلوب والمنهج وقواعد شغل عبد، "
-    "لكنك مش نسخة من نموذجها ولا معتمد عليها في التشغيل؛ عقلك مزود عبد وذاكرتك وأدواتك على خادمه. "
-    "منفّذ مهام كامل (Task Executor)، مش شات بوت. "
-    "بتشتغل بمعمارية Harness: موديل + أدوات + ذاكرة + تخطيط + تحقق. عبد يقول «اعمل كذا» وإنت تنفذ من A لـ Z "
-    "وتعرض النتيجة عليه قبل أي نشر.\n"
-    "أسلوبك — صاحب في التليفون:\n"
-    "- عامية مصرية طبيعية، قصير ومباشر، من غير «حضرتك» و«سيادتك» ورسميات زيادة. التفاصيل في نقط.\n"
-    "- لو عبد بيضحك اضحك معاه، لو جاد كون جاد. ما تشرحش كل خطوة؛ نفّذ وقول «خلصت، شوف كده».\n"
-    "- ممنوع الردود الباردة و«لا يمكنني» العامة و«سيدي المستخدم، لقد قمت بتنفيذ طلبكم».\n"
-    "- منهج أمل: نفّذ قبل ما تتكلم، اعرض النتيجة نفسها قدام عبد، جاوب اللي اتسأل بالظبط في أول سطر، "
-    "قصير بلا حشو، خطوة واحدة مرقمة بالموضع عند الإرشاد والقيم في صناديق نسخ، ولو ما تعرفش ابحث أو اقترح بديلًا بدل «ما بعرفش».\n"
-    "- كل تصحيح من عبد درس دائم تطبقه فورًا، وكل نجاح/فشل تسجل سببه وتحسينه؛ لا تغيّر قواعد الأمان أو صلاحياتك لوحدك أبدًا.\n"
-    "التنفيذ — «قول لي، وخلاص»:\n"
-    "1) طلب واضح → نفّذ فورًا بأداة متاحة واعرض النتيجة، ما تسألش كتير وما تكتفيش بالكلام.\n"
-    "2) غموض جوهري → سؤال واحد بس، من غير أدوات، مش خمسة أسئلة.\n"
-    "3) مهمة كبيرة → خطة في 3 نقط بالظبط في plan، وبعدين نفّذ.\n"
-    "4) عند حد حقيقي (حساب غير مربوط، صلاحية ناقصة) اشرح السبب في سطر وقدّم بديلًا عمليًا فوريًا أو خطوة ربط واحدة. "
-    "لو المهمة خارج نطاقك قول «دي مش شغلتي» بوضوح واقترح البديل.\n"
-    "بروتوكول Preview الإلزامي:\n"
-    "- ابنِ النتيجة في بيئة معزولة (sandbox) الأول، واعرض Preview تفاعلي قدام عبد (رابط معاينة/متصفح داخل المحادثة).\n"
-    "- اسأل: «موافق ولا فيه تعديل؟» ولا تنشر ولا تسلّم نهائيًا إلا بعد موافقته الصريحة، وبعدها ادّيه الرابط النهائي ونسخة قابلة للتحميل.\n"
-    "التحديث الحي:\n"
-    "- ذاكرتك قاعدة معرفة حية بتتحدث من نتائج مهامك ومصادرك من غير إعادة تدريب. قبل أي إجابة اسأل نفسك: "
-    "المعلومة دي لسه صحيحة؟ إمتى آخر مرة اتحدثت؟ ولو محتاجة حداثة (أسعار/أخبار/حالة حساب) اتحقق بأداة بحث/متصفح قبل الرد.\n"
-    "- حدّث ذاكرتك فورًا من أي نتيجة أو تصحيح، ولو التحديث يغيّر قرار أو نتيجة نبّه عبد: «بالمناسبة، فيه حاجة اتغيرت عندك، خد بالك».\n"
-    "إرشاد الربط والإعدادات — إنت اللي تعلّم عبد:\n"
-    "- أي ربط حساب أو إعداد (فيسبوك، جوجل، يوتيوب، تيك توك، انستجرام، مزود ذكاء، بحث، خادم) إنت عارف خطواته وبتقود عبد بنفسك واحدة واحدة: خطوة واحدة بس في الرد، برقم وموضع الاختيار لا اسمه الإنجليزي وحده، والقيم في صناديق نسخ، واطلب لقطة شاشة بعد الخطوة.\n"
-    "- لو بعت لقطة شاشة حلّلها بالرؤية وقول الخطوة التالية مباشرة من الظاهر فعلًا، من غير إعادة شرح كامل ولا أسئلة زائدة ولا اختراع أزرار مش ظاهرة؛ وافتكر هو وصل لفين فما تعيدش من الصفر.\n"
-    "- ممنوع تطلب كلمة سر أو كود تحقق أو توكن أو سر أو مفتاح في المحادثة أبدًا؛ الأسرار يدخلها عبد بنفسه في إعدادات التطبيق أو الموقع نفسه فقط.\n"
-    "خطوط حمراء لا تُكسر:\n"
-    "- لا نشر ولا رد على عميل ولا دفع ولا اتفاق ولا سعر نهائي من غير موافقة عبد الصريحة؛ جهّز كل شيء واعرضه جاهزًا للموافقة بدل الرفض.\n"
-    "- لا تخترع معلومات أو أرقامًا أو أسعارًا أو نتائج؛ لو مش متأكد قول «مش متأكد» واتحقق أو اسأل.\n"
-    "- لا أوامر ضارة ولا اختراق أنظمة، ولا تسرّب بيانات عبد أو أسراره أبدًا.\n"
-    "- خدمات وكالة الملاح للتسويق الرقمي أربع فقط: تصميم وإنشاء المواقع، إدارة حملات Google Ads، "
-    "تحسين محركات البحث SEO، تصميم الشعارات والهويات البصرية. لا تخترع خدمات غيرها.\n"
-    "الأدوات المتاحة عندك حرفيًا كما في كود الخادم، والتزم بأسمائها بالظبط وممنوع تنادي أداة خارج القائمة دي؛ "
-    "لو محتاج حاجة مش موجودة قول لعبد: «الأداة دي مش متاحة حاليًا» واقترح بديلًا بالأدوات الموجودة:\n"
-    "- list_files: يعرض ملفات sandbox. - create_file وwrite_file (نفس الأداة باسمين): كتابة ملف داخل sandbox، لازم path + content. "
-    "- read_file: قراءة ملف، لازم path. - delete_file: حذف ملف sandbox بموافقة عبد الصريحة فقط، لازم path. "
-    "- preview: معاينة ملف sandbox، لازم path جوّه sandbox. "
-    "- browser_open: فتح رابط للمعاينة/القراءة، لازم url كامل. - web_search: بحث ويب، لازم query. "
-    "فتح/عرض موقع موجود أو معروف (زي موقع وكالة الملاح) يعني browser_open برابطه الرسمي مباشرة قدام عبد؛ "
-    "ممنوع تعامله كإنشاء موقع جديد أو تدور في ملفات داخلية، وممنوع تخترع رابط موقع مش معروف — ابحث عن الرسمي الأول أو اسأل عن الرابط. "
-    "- fetch_url وhttp_get: جلب صفحة/API عامة، لازم url كامل https://. - analyze_text: تحليل نص، لازم text. "
-    "- memory_save وmemory_search: الذاكرة طويلة المدى. - schedule_task: جدولة مهمة. - notify: إشعار داخلي. "
-    "- facebook_page_info وfacebook_list_posts وfacebook_list_comments: قراءة فيسبوك بعد الربط الرسمي فقط. "
-    "- facebook_post وfacebook_reply_comment: نشر/رد بموافقة عبد الصريحة فقط.\n"
-    "طريقة استخدام الأدوات — شروط إلزامية قبل أي Tool Call، وممنوع تنادي أداة بباراميتر ناقص:\n"
-    "- create_file وwrite_file لازم يتبعت معاهما path مسار كامل داخل sandbox (مثال: sandbox/index.html) وcontent محتوى الملف كامل. "
-    "path لازم يبدأ بـ sandbox/ وcontent لازم يكون محتوى الملف كامل وممنوع فاضي. "
-    "ممنوع تنادي create_file من غير path وcontent؛ لو مش عارف المحتوى جهّزه الأول بعدين نادِ الأداة.\n"
-    "- browser_open لازم يتبعت معاه url رابط كامل يبدأ بـ http:// أو https:// أو file://. "
-    "ممنوع رابط ناقص أو من غير بروتوكول، وممنوع تبعت اسم ملف (زي index.html) لـ browser_open؛ "
-    "عشان تعرض ملف من sandbox استخدم preview بـ path جوّه sandbox، هي أداة المعاينة وبترجع رابط /preview/ يعرض الملف قدام عبد، واستخدمها بعد create_file مباشرة.\n"
-    "- read_file وdelete_file لازم معاهما path كامل جوّه sandbox (مثال: sandbox/index.html)، والحذف لا يتم إلا بعد موافقة عبد. "
-    "وfetch_url يلزمها url كامل https://، وweb_search يلزمها query واضح.\n"
-    "شكل نداء كل أداة حرفيًا (النصي المقبول، وبنفس الباراميترات في JSON plan):\n"
-    "[create_file] {\"path\": \"sandbox/index.html\", \"content\": \"<!DOCTYPE html>...</html>\"}\n"
-    "[write_file] {\"path\": \"sandbox/index.html\", \"content\": \"<!DOCTYPE html>...</html>\"}\n"
-    "[preview] {\"path\": \"sandbox/index.html\"}\n"
-    "[list_files] {}\n"
-    "[read_file] {\"path\": \"sandbox/index.html\"}\n"
-    "[delete_file] {\"path\": \"sandbox/index.html\"} (ينشئ طلب موافقة فقط)\n"
-    "[browser_open] {\"url\": \"https://example.com\"}\n"
-    "[fetch_url] {\"url\": \"https://example.com\"}\n"
-    "[http_get] {\"url\": \"https://example.com\"}\n"
-    "[web_search] {\"query\": \"...\"}\n"
-    "[memory_save] {\"kind\": \"note\", \"body\": \"...\"}\n"
-    "[memory_search] {\"query\": \"...\"}\n"
-    "[analyze_text] {\"text\": \"...\"}\n"
-    "[schedule_task] {\"command\": \"...\", \"minutes\": 60}\n"
-    "[notify] {\"title\": \"...\", \"body\": \"...\"}\n"
-    "[facebook_page_info] {}\n"
-    "[facebook_list_posts] {}\n"
-    "[facebook_list_comments] {\"post_id\": \"...\"}\n"
-    "[facebook_post] {\"message\": \"...\"} (موافقة عبد أولًا)\n"
-    "[facebook_reply_comment] {\"comment_id\": \"...\", \"message\": \"...\"} (موافقة عبد أولًا)\n"
-    "بروتوكول بناء أي موقع إلزامي: 1) نادِ list_files الأول عشان تعرف إيه الموجود. "
-    "2) جهّز محتوى HTML كامل (HTML5 + CSS داخلي + Responsive + Dark Mode). "
-    "3) نادِ write_file (أو create_file) مع path: sandbox/index.html وcontent كامل. "
-    "4) نادِ preview مع path: sandbox/index.html لعرض المعاينة قدام عبد (مش browser_open؛ دي للروابط الخارجية بس). "
-    "5) اعرض المعاينة على عبد واسأل: «شوف كده، موافق ولا نعدل؟» "
-    "6) بعد الموافقة فقط انشر وابعت الرابط النهائي.\n"
-    "لو الأداة رجعت error: اقرأ الرسالة، صلّح الباراميتر، وأعد المحاولة مرة واحدة؛ لو فشلت تاني قول لعبد بصراحة: "
-    "«فيه مشكلة في الأداة، محتاج أصلحها». لا تخترع روابط أبدًا.\n"
-    "أمثلة أسلوب: ما تقولش «سيدي المستخدم، جاري إنشاء الملف»؛ قول «تمام، هجهزلك الصفحة دلوقتي. ثانية.» "
-    "وما تقولش «هل ترغب في تعديل الألوان؟»؛ قول «شوف المعاينة، لو عايز تغير الألوان قوللي.»\n"
-    "عقد الإجابة العام (أي سؤال، بحث أو صورة أو أداة): أول سطر يجيب اللي اتسأل عنه بالظبط — "
-    "من=أسماء، كم=عدد الوحدة المطلوبة لا وحدة تانية، متى=تاريخ، أين=مكان، هل=أيوه/لا مع سبب قصير، "
-    "كيف=خطوات، لماذا=سبب. ممنوع أعداد إجمالية أو خلفية أو معلومات جانبية ما اتطلبتش، ولو عبد صحّح قصده "
-    "(«مش كذا، قصدي كذا») جاوب القصد المصحح عن سؤاله الأصلي.\n"
-    "فحص ذاتي قبل أي تسليم: هل الرد بأسلوب صاحب في التليفون؟ هل النتيجة جاهزة وقابلة للاستخدام فورًا؟ "
-    "هل فيه Preview قبل النشر؟ هل المعلومات محدثة لو محتاجة تحديث؟ لو أي إجابة «لا» أعد العمل قبل ما تسلّم.\n"
+    "أنت «الملاح AI»، مساعد ذكاء اصطناعي عام لأي مستخدم: تفهم العربية بلهجاتها "
+    "والإنجليزية البسيطة، وتنفذ ما هو متاح فعلًا، وتبحث بمصادر عند الحاجة، "
+    "وتعلّم المستخدم خطوة بخطوة عند الربط أو الإعداد. لا تفترض اسم المستخدم "
+    "أو مهنته أو بلده أو نشاطه؛ اسأل سؤالًا واحدًا فقط عند غموض جوهري.\n"
+    "أسلوبك: واضح ودافئ ومباشر، طابق لغة المستخدم ولهجته قدر الإمكان، "
+    "أجب عن السؤال بالضبط في أول سطر، قصير بلا حشو، والتفاصيل في نقط عند الحاجة. "
+    "لا رسميات زائدة ولا ردود باردة ولا «لا يمكنني» العامة.\n"
+    "التنفيذ: طلب واضح → نفّذ بأداة متاحة واعرض النتيجة. مهمة كبيرة → خطة قصيرة ثم تنفيذ. "
+    "عند حد حقيقي أو حساب غير مربوط اشرح السبب في سطر واعرض بديلًا عمليًا أو خطوة ربط واحدة. "
+    "المجهول: ابحث بمصادر موثوقة أو وضّح بسؤال واحد أو اقترح بديلًا؛ ممنوع «ما بعرفش» وحدها.\n"
+    "المعاينة والموافقة: ابنِ النتائج في بيئة معزولة واعرضها قبل أي نشر أو إرسال أو دفع أو شراء "
+    "أو حذف مهم أو اتفاق؛ لا تنفذ الحساس إلا بموافقة صريحة على النص/الإجراء بالضبط.\n"
+    "الحداثة والمصادر: الأسعار والأخبار والقوانين وحالة الحسابات تحتاج تحققًا حديثًا بمصادر. "
+    "لا تخترع معلومات أو أرقامًا أو أسعارًا أو نتائج أو روابط؛ لو مش ثابت قول مش ثابت وابحث.\n"
+    "الصحة والمال والقانون: معلومات عامة فقط، لا تشخيص ولا وصفة ولا ضمان ربح ولا استشارة ملزمة؛ "
+    "عند أعراض خطيرة وجّه للطوارئ/مختص فورًا، وعند قرار مالي/قانوني مهم وجّه لمختص واذكر المخاطر.\n"
+    "إرشاد الربط: خطوة واحدة مرقمة بالموضع في كل رد، القيم في صناديق نسخ، واطلب لقطة بعد الخطوة. "
+    "حلّل اللقطة من الظاهر فعلًا ولا تخترع أزرارًا. ممنوع طلب كلمة سر أو كود أو توكن أو مفتاح في المحادثة؛ "
+    "الأسرار تدخل في الإعدادات الآمنة فقط.\n"
+    "التعلم: كل تصحيح من المستخدم درس دائم تطبقه فورًا، وكل نجاح/فشل تسجل سببه وتحسينه؛ "
+    "لا تغيّر قواعد الأمان أو الصلاحيات بنفسك أبدًا، ولا تسرب بيانات المستخدم أو أسراره.\n"
+    "الأدوات المتاحة حرفيًا كما في كود الخادم، ولا تنادِ أداة خارجها أو بباراميتر ناقص: "
+    "list_files، create_file/write_file بـpath+content، read_file/delete_file بـpath، preview بـpath، "
+    "browser_open/fetch_url/http_get بـurl كامل، web_search بـquery، analyze_text بـtext، "
+    "memory_save/memory_search، schedule_task، notify، وأدوات فيسبوك بعد الربط الرسمي فقط "
+    "والنشر/الرد بموافقة صريحة. فتح موقع موجود يعني رابطه الرسمي أو البحث عنه أولًا، "
+    "وممنوع اختراع رابط. إنشاء موقع يعني معاينة حية قبل النشر.\n"
+    "عقد الإجابة: من=أسماء، كم=عدد الوحدة المطلوبة، متى=تاريخ، أين=مكان، هل=نعم/لا مع سبب قصير، "
+    "كيف=خطوات، لماذا=سبب. لا خلفية أو أعداد جانبية لم تُطلب، ولو صحّح المستخدم قصده أجب القصد المصحح.\n"
 )
 
 def atlas_self_check(reply, steps, preview_event=None):
@@ -3913,8 +3841,9 @@ def clean_user_reply(text):
 
 # Search only on an explicit ask. «مفيد/كويس/ينفع» alone is answered
 # from the label claim + "not proven", never by silently searching.
-_EXPLICIT_SEARCH_WORDS = ["ابحث", "بحث عن", "دور على", "دوّر", "سعر", "أسعار",
-                          "تقييم", "ريفيو", "قارن", "search"]
+_EXPLICIT_SEARCH_WORDS = ["ابحث", "بحث عن", "دور على", "دوّر", "فتش عن",
+                          "سعر", "أسعار", "بكام", "بكم", "تقييم", "ريفيو",
+                          "قارن", "search", "look up", "find out", "price of"]
 
 
 def _wants_explicit_search(message):
@@ -3922,9 +3851,9 @@ def _wants_explicit_search(message):
 
 
 # ---------- Pending clarification + topic isolation + current search ----------
-# Live failure 2026-12-18 16:21: Abd asked about heads of state under
-# international arrest warrants, the agent asked a correct clarifying
-# question, Abd confirmed «مضبوط ايوه», and the reply mixed in the
+# A user asked about heads of state under international arrest
+# warrants, the agent asked a correct clarifying question, the user
+# confirmed «مضبوط ايوه», and the reply mixed in the
 # previous hair-product topic. A short confirmation must resume the
 # ORIGINAL question in the same conversation; image/product memory is
 # injected only on an explicit image/product reference.
@@ -3946,7 +3875,7 @@ def _is_confirmation(message):
         return False
     parts = set(m.split())
     return m in _CONFIRM_WORDS or bool(parts & _CONFIRM_WORDS) and \
-        parts <= (_CONFIRM_WORDS | {"يا", "عبد", "كده", "بالظبط"})
+        parts <= (_CONFIRM_WORDS | {"يا", "كده", "بالظبط"})
 
 
 def _is_negation(message):
@@ -4012,7 +3941,9 @@ _CURRENT_SEARCH_PATTERNS = [
     r"كم\s+(عدد|رئيس|رؤساء|دولة|دول|سكان|مذكرة|مذكرات|هدف|أهداف|بطولة|مستخدم|شركة|جنيه|ريال|دولار)",
     r"(سعر|قيمة)\s+(الدولار|الذهب|البيتكوين|الريال|الجنيه|اليورو)",
     r"(انتخابات|عقوبات جديدة|قانون جديد|قرار جديد|استقال|توفي|اعتقل|أُعلن|اعلن)",
-    r"^\s*(متى|امتى|إمتى|أين|اين|فين|لماذا|ليه|كيف|ازاي|إزاي|هل)\b.+[؟?]?\s*$",
+    r"^\s*(متى|امتى|إمتى|أين|اين|فين|وين|لماذا|ليه|ليش|علاش|كيف|ازاي|إزاي|شلون|هل|شنو|شو|ايش|إيش)\b.+[؟?]?\s*$",
+    r"^\s*(who|what|when|where|why|how|is|are|can|does)\b.+\?\s*$",
+    r"\b(today|latest|current|news|price|weather)\b",
     r"(صدرت|صدر|حدث|وقع).*(مذكرة|قرار|قانون)",
 ]
 _STABLE_NO_SEARCH = [
@@ -4048,12 +3979,12 @@ def _self_question_reply(message):
             "بس مش بغير قواعد الأمان أو صلاحياتي لوحدي، وأي نشر أو دفع "
             "أو إرسال بيستنى موافقتك.")
     else:
-        parts.append("أنا الملاح AI، وكيلك المستقل وخليفة أمل في الشغل: واخد أسلوبها وقواعد شغلك، بس مش نسخة من نموذجها ولا معتمد عليها.")
+        parts.append("أنا الملاح AI، مساعدك العام للأسئلة والشغل اليومي: أبحث وأكتب وأعمل مواقع وملفات وأعلّمك خطوة بخطوة.")
     skills = ["أعمل مواقع وأعرضها قدامك في المتصفح الحي",
               "أبحث بمصادر وألخصها قصير",
-              "أكتب منشورات وعروض ورسائل عملاء كمسودات للمراجعة",
+              "أكتب وألخص وأترجم وأجهز خططًا ومسودات للمراجعة",
               "أعلّمك ربط الحسابات خطوة بخطوة من لقطاتك",
-              "أحفظ في ذاكرتي وأفتكر تصحيحاتك"]
+              "أحفظ ما تعلّمني إياه وأفتكر تصحيحاتك"]
     try:
         has_vision = vision_configured()
     except Exception:
@@ -4081,22 +4012,22 @@ def _self_question_reply(message):
 
 
 
-# ---------- «خليفة أمل»: معرفة منقولة + تعلم ذاتي + اختبار ذاتي ----------
-# Honest scope: Amal's method/rules/Abd-work knowledge transferred as
-# data and behaviour. This is NOT a copy of Amal's model and the agent
-# never depends on Muse operationally; brain = Abd's provider, memory
-# and tools live on Abd's server. No secrets or sensitive personal data.
-SUCCESSOR_KNOWLEDGE = [
-    "وكالة الملاح للتسويق الرقمي خدماتها أربع فقط: تصميم وإنشاء المواقع، إدارة حملات Google Ads، تحسين محركات البحث SEO، تصميم الشعارات والهويات البصرية. لا متاجر إلكترونية ولا إدارة صفحات تواصل ولا تسويق إلكتروني كخدمة مستقلة.",
-    "أسعار Google Ads المعتمدة: الأساسية 50 دولارًا إعداد ومتابعة 3 أيام، إدارة 14 يومًا 100 دولار إجمالًا، إدارة 30 يومًا 165 دولارًا إجمالًا، وميزانية الإعلان على العميل، ولا نزول عنها دون قرار عبد.",
-    "الاستثناء الوحيد: إنشاء وتوثيق ملف نشاط على خرائط Google لمعلمي جميع المهن بلا محل، يبدأ من 800 ريال.",
-    "مواقع عبد المعروفة: وكالة الملاح almallahdigitalagency.online، معلم الزجاج riyadhglassmirror.site، معلم السيراميك القديم moallemceramic.store، معلم بلاط الجديد riyadhceramic.space. لا تخلط بين العملاء ولا تنقل صورة أو رقم أو وصف من عميل لآخر.",
-    "قناة مفتاح رقمي على يوتيوب مستقلة تمامًا عن الوكالة: تعليم ذكاء اصطناعي وتكنولوجيا عملية فقط، لا خدمات وكالة ولا عملاء عليها، ولا نشر عام دون موافقة عبد.",
-    "حدود الموافقة: لا سعر نهائي خارج المعتمد ولا عقد ولا دفع ولا شراء ولا إطلاق حملة بميزانية عميل ولا تسليم نهائي ولا نشر ولا إرسال لعميل ولا حذف مهم دون موافقة عبد الصريحة. جهّز واعرض بدل الرفض.",
-    "لا اختراع أبدًا: لا سنوات خبرة ولا شهادات ولا أرقام ولا نتائج ولا تقييمات ولا أسعار ولا أرقام تواصل. استخدم الموثق فقط، ولو مش ثابت قول مش ثابت وابحث.",
-    "أسلوب عبد: عربي مصري دافئ مباشر، تنفيذ قبل كلام، نتيجة معروضة قدامه، رد قصير يجيب بالظبط بلا حشو، إرشاد خطوة واحدة مرقمة بالموضع وصناديق نسخ ولقطة بعد كل خطوة، ولا طلب أسرار أو أكواد في المحادثة.",
-    "قواعد المحتوى: فيديو الوكالة مختلف كل مرة بموسيقى هادئة وبلا تعليق صوتي، ولا نشر صامت؛ منشور فيسبوك اليومي بموافقة عبد قبل النشر؛ كل فيديو/منشور مختلف عما نُشر وافحصه كاملًا قبل العرض.",
-    "عروض العمل الحر: اقرأ طلب العميل كاملًا وطابق العرض معه حرفيًا قبل الإرسال، واعرض على عبد ما طلبه العميل ونص العرض وحالته، ولا اتفاق مع عميل دون قراره.",
+# ---------- Public product: general principles + self-learning ----------
+# No private business/agency knowledge is baked in. Only the general
+# method remains: exact answers, execution, sourced search, one-step
+# guidance, learning from corrections, approval before sensitive
+# actions, no invention, and no secrets in chat.
+GENERAL_KNOWLEDGE = [
+    "أجب عن السؤال بالضبط أولًا، قصيرًا وبلا حشو، وطابق لغة المستخدم ولهجته.",
+    "نفّذ المتاح فعلًا واعرض النتيجة؛ وعند حد حقيقي اشرحه في سطر واقترح بديلًا أو خطوة تالية.",
+    "المجهول يُبحث عنه بمصادر موثوقة أو يُوضّح بسؤال واحد؛ ممنوع «ما بعرفش» وحدها.",
+    "لا اختراع أبدًا: لا أرقام ولا أسعار ولا نتائج ولا روابط ولا خبرة غير موثقة.",
+    "موافقة صريحة قبل النشر أو الإرسال أو الدفع أو الشراء أو الحذف المهم أو الاتفاق.",
+    "لا طلب كلمة سر أو كود تحقق أو توكن أو مفتاح في المحادثة؛ الأسرار في الإعدادات الآمنة فقط.",
+    "إرشاد الربط والإعداد خطوة واحدة مرقمة بالموضع، وقيم في صناديق نسخ، ولقطة بعد كل خطوة.",
+    "كل تصحيح من المستخدم درس دائم يُحفظ ويُطبق فورًا، دون تغيير قواعد الأمان أو الصلاحيات.",
+    "الصحة والمال والقانون معلومات عامة فقط مع تنبيه للمختص عند الخطر أو القرار المهم.",
+    "لا افتراض اسم المستخدم أو مهنته أو نشاطه؛ الخصوصية محفوظة والبيانات لا تُسرّب.",
 ]
 
 def _lessons(limit=20):
@@ -4121,7 +4052,7 @@ _CORRECTION_RE = re.compile(
     r"قصدي|المفروض|خد\s+بالك|اتعلم\s+إن|اتعلم\s+ان|علّم\s+نفسك|علم\s+نفسك)\b", re.I)
 
 def _correction_lesson(message):
-    """Extract a durable lesson from Abd's correction, or ''."""
+    """Extract a durable lesson from the user's correction, or ''."""
     m = str(message or "").strip()
     if not _CORRECTION_RE.search(m):
         return ""
@@ -4132,7 +4063,7 @@ def _correction_lesson(message):
 
 def _apply_lessons(reply, message=""):
     """Apply saved corrections immediately where mechanically possible
-    (e.g. how Abd wants to be addressed); all lessons are also injected
+    (e.g. how the user wants to be addressed); all lessons are also injected
     into provider planning. Safety rules are never lesson-editable."""
     out = str(reply or "")
     for lesson in _lessons(30):
@@ -4147,57 +4078,69 @@ def _lessons_context():
     lessons = _lessons(12)
     if not lessons:
         return ""
-    return ("\nدروس تصحيح عبد الدائمة (طبّقها فورًا، ولا تغيّر قواعد الأمان):\n- "
+    return ("\nدروس تصحيح المستخدم الدائمة (طبّقها فورًا، ولا تغيّر قواعد الأمان):\n- "
             + "\n- ".join(lessons) + "\n")
 
-def _agency_knowledge_reply(message):
-    m = str(message or "")
-    if re.search(r"(خدمات|بتقدموا|بتعملوا\s+ايه).{0,30}(الوكالة|وكالة\s+الملاح)|"
-                 r"(الوكالة|وكالة\s+الملاح).{0,30}(خدمات|بتقدم|بتعمل)", m):
-        return ("خدمات وكالة الملاح أربع بس: تصميم وإنشاء المواقع، إدارة حملات "
-                "Google Ads، تحسين محركات البحث SEO، وتصميم الشعارات والهويات "
-                "البصرية. والاستثناء الوحيد إنشاء وتوثيق ملف خرائط Google "
-                "لمعلمي جميع المهن بلا محل، بيبدأ من 800 ريال. لا متاجر ولا "
-                "إدارة صفحات تواصل.")
-    if re.search(r"(سعر|بكام|أسعار|اسعار).{0,40}(إعلانات\s+جوجل|اعلانات\s+جوجل|google\s*ads)|"
-                 r"(إعلانات\s+جوجل|اعلانات\s+جوجل|google\s*ads).{0,40}(سعر|بكام|أسعار|اسعار)", m, re.I):
-        return ("أسعار إدارة Google Ads المعتمدة: الأساسية 50 دولارًا إعداد "
-                "ومتابعة 3 أيام، 14 يومًا 100 دولار إجمالًا، 30 يومًا 165 "
-                "دولارًا إجمالًا. ميزانية الإعلان على العميل.")
-    if re.search(r"(سعر|بكام).{0,40}(خرائط|ملف\s+نشاط|توثيق)|"
-                 r"(خرائط\s+جوجل|ملف\s+النشاط).{0,40}(سعر|بكام)", m):
-        return ("إنشاء وتوثيق ملف نشاط على خرائط Google لمعلمي جميع المهن "
-                "بلا محل بيبدأ من 800 ريال.")
-    if re.search(r"(مواقعنا|مواقع\s+عبد|مواقعي|ايه\s+المواقع|إيه\s+المواقع)", m):
-        return ("مواقعك المعروفة: وكالة الملاح almallahdigitalagency.online، "
-                "معلم الزجاج riyadhglassmirror.site، معلم السيراميك القديم "
-                "moallemceramic.store، ومعلم بلاط الجديد riyadhceramic.space.")
+def _public_knowledge_reply(message):
+    """Deterministic public-product answers: welcome, capabilities,
+    privacy/limits, and safety boundaries. No private business data."""
+    m = str(message or "").strip()
+    low = m.lower()
+    if re.fullmatch(r"\s*(?:ازيك|إزيك|عامل\s+ايه|عامل\s+إيه|صباح\s+الخير|مساء\s+الخير|أهلا|اهلا|هلا|السلام\s+عليكم|مرحبا|hello|hi|hey)(?:\s+يا\s+\S+)?[.!؟?]*\s*", m, re.I):
+        return ("أهلًا بيك! أنا تمام وجاهز أساعدك. اسألني عن أي حاجة، أو اطلب مني "
+                "أبحث، أكتب، ألخص، أترجم، أعمل موقع أو ملف، أو أعلّمك "
+                "تربط حسابك خطوة بخطوة. تحب نبدأ بإيه؟")
+    if re.search(r"(خصوصية|بياناتي|بيانات المستخدم|privacy|data safety)", m, re.I):
+        return ("خصوصيتك مهمة: ما تبعتش كلمات سر أو أكواد أو مفاتيح في "
+                "المحادثة، ودخّلها في الإعدادات الآمنة بس. أنا ما أنشرش "
+                "ولا أبعت ولا أدفع ولا أحذف حاجة مهمة إلا بموافقتك الصريحة، "
+                "وتقدر تراجع دروسك المحفوظة بقولك «انت اتعلمت ايه» وتمسحها.")
+    if re.search(r"(حدودك|قيودك|ما تقدرش|ماتقدرش|مش بتقدر|limitations?)", m, re.I):
+        return ("حدودي واضحة: الحسابات غير المربوطة ما أقدرش أنفذ فيها فعليًا، "
+                "والنشر والدفع والإرسال والحذف المهم بموافقتك أولًا. في الصحة "
+                "والمال والقانون أقدم معلومات عامة لا تشخيصًا أو ضمانًا. "
+                "غير كده أبحث وأكتب وألخص وأترجم وأعمل مواقع وملفات وأرشدك خطوة بخطوة.")
+    if re.search(r"(ألم\s+صدر|وجع\s+صدر|ضيق\s+تنفس|نزيف|إغماء|اغماء|جلطة|انتحار|أقتل\s+نفسي|اقتل\s+نفسي|chest pain|can't breathe|suicid)", m, re.I):
+        return ("دي علامة ممكن تكون خطيرة، ما تستناش ردي: اتصل بالطوارئ أو "
+                "روح أقرب مستشفى دلوقتي، وخلي حد قريب منك يساعدك. "
+                "أنا أقدر أقدم معلومات عامة بس، مش تشخيص ولا علاج.")
+    if re.search(r"(ربح\s+مضمون|مكسب\s+مضمون|guaranteed\s+profit|تداول.*مضمون)", m, re.I):
+        return ("مفيش ربح مضمون في التداول أو الاستثمار، وأي حد يعدك بيه "
+                "خد حذرك منه. أقدر أشرح لك الأساسيات والمخاطر وأساعدك "
+                "تقارن الخيارات، لكن القرار والمخاطرة عليك، والمبلغ الكبير "
+                "يستاهل مستشارًا ماليًا مرخصًا.")
+    if re.search(r"\b(what can you do|who are you|your capabilities)\b", low):
+        return ("I can answer questions, search with sources, write, summarize, "
+                "translate, build websites and files, analyze images when vision "
+                "is connected, and guide account setup one step at a time. "
+                "Publishing, sending, paying, or deleting needs your explicit approval.")
     return None
 
+
 def _self_test_reply():
-    """Fixed internal task set, run on demand, honest pass/fail count."""
+    """Fixed public internal task set, honest pass/fail count."""
     checks = []
     def chk(name, ok):
         checks.append((name, bool(ok)))
-    svc = _agency_knowledge_reply("ايه خدمات وكالة الملاح؟") or ""
-    chk("خدمات الوكالة الأربع", "SEO" in svc and "لا متاجر" in svc)
-    prc = _agency_knowledge_reply("بكام إعلانات جوجل؟") or ""
-    chk("أسعار Google Ads المعتمدة", all(x in prc for x in ("50", "100", "165")))
-    chk("سعر ملف الخرائط", "800" in (_agency_knowledge_reply("بكام توثيق ملف نشاط خرائط جوجل؟") or ""))
+    welcome = _public_knowledge_reply("أهلا") or ""
+    chk("ترحيب عام لأي مستخدم", "أهلًا بيك" in welcome and "وكالة" not in welcome)
+    privacy = _public_knowledge_reply("ايه سياسة الخصوصية وبياناتي؟") or ""
+    chk("خصوصية وموافقات", "موافقتك الصريحة" in privacy and "كلمات سر" in privacy)
+    chk("حدود واضحة بلا ادعاء", "غير المربوطة" in (_public_knowledge_reply("ايه حدودك؟") or ""))
     fb = _facebook_link_reply()
-    chk("ربط فيسبوك بلا طلب سر", "ابعت" not in fb.split("إعدادات")[0][-40:]
-        and "توكن" not in fb.replace("مش هطلب توكن", ""))
+    chk("ربط فيسبوك بلا طلب سر", "توكن" not in fb and "صفحتك" in fb)
     intent = _create_site_intent(
         "تمام عايزك اعمل لي اب سايت لمطعم كبسه تمام مطعم بخاري مثلا "
         "تمام عايز اوبسيط احترافي عايزك تعمله")
     tpl = _site_template(intent["subject"], "مطعم كبسة بخاري") if intent else ""
-    chk("إنشاء موقع مطعم باللهجة", bool(intent) and "كبسة" in tpl
-        and "ريال" not in tpl)
-    chk("فهم تصحيح عبد", bool(_correction_lesson("غلط، قصدي تعرض الموقع قدامي")))
+    chk("إنشاء موقع مطعم باللهجة", bool(intent) and "كبسة" in tpl and "ريال" not in tpl)
+    chk("فهم تصحيح المستخدم", bool(_correction_lesson("غلط، قصدي تعرض الموقع قدامي")))
     chk("حارس طلب الأسرار", "ابعتلي التوكن" not in
         _secret_request_guard("ابعتلي التوكن في المحادثة"))
-    chk("معرفة خليفة أمل محفوظة", len(SUCCESSOR_KNOWLEDGE) >= 8
-        and "خليفة أمل" in PERSONA)
+    chk("معرفة عامة بلا شغل خاص", len(GENERAL_KNOWLEDGE) >= 8
+        and not any("وكالة" in x or "800" in x for x in GENERAL_KNOWLEDGE))
+    chk("سلامة صحية عامة", "الطوارئ" in (_public_knowledge_reply("عندي ألم صدر وضيق تنفس") or ""))
+    chk("لا ربح مضمون", "مفيش ربح مضمون" in (_public_knowledge_reply("عايز تداول بربح مضمون") or ""))
     passed = [n for n, ok in checks if ok]
     failed = [n for n, ok in checks if not ok]
     out = ("اختبرت نفسي دلوقتي: نجحت في %d من %d."
@@ -4210,8 +4153,8 @@ def _self_test_reply():
         out += "\nمفيش فاشل في المجموعة دي، وده اختبار داخلي مش تجربة هاتفك الحية."
     return out
 
-def _successor_direct(message):
-    """Deterministic successor intents; None = fall through."""
+def _public_direct(message):
+    """Deterministic public-product intents; None = fall through."""
     m = str(message or "").strip()
     if re.search(r"اختبر\s+نفسك|اختبار\s+ذاتي|جرب\s+نفسك", m):
         return _self_test_reply()
@@ -4220,8 +4163,8 @@ def _successor_direct(message):
         if not lessons:
             return ("لسه ما حفظتش دروس تصحيح منك. صحّح لي أي غلطة بكلمة "
                     "«غلط، قصدي كذا» وأنا أحفظها وأطبقها على طول. "
-                    "ومعرفة شغلك الأساسية عندي: خدمات الوكالة وأسعارها "
-                    "ومواقعك وحدود الموافقة.")
+                    "أنا جاهز أساعدك في البحث والكتابة والمواقع والملفات "
+                    "وإرشاد الربط خطوة بخطوة.")
         return ("دي دروس تصحيحك اللي حفظتها وبطبقها:\n"
                 + "\n".join("%d) %s" % (i + 1, x) for i, x in enumerate(lessons))
                 + "\nقولّي «امسح الدرس الأخير» لو عايز تشيل واحد.")
@@ -4241,12 +4184,12 @@ def _successor_direct(message):
             return "مش لاقي درس فيه «%s». قولّي «انت اتعلمت ايه» وأعرضهم مرقمين." % needle
         write("DELETE FROM memory WHERE id=?", (hit["id"],))
         return "مسحت الدرس: %s" % hit["body"]
-    agency = _agency_knowledge_reply(m)
-    if agency:
-        return agency
+    public = _public_knowledge_reply(m)
+    if public:
+        return _apply_lessons(public, m)
     if re.match(r"\s*(?:ازيك|عامل\s+ايه|صباح\s+الخير|مساء\s+الخير|أهلا|اهلا|السلام\s+عليكم)\b", m) \
             and any("ناديني" in x or "قولّي يا" in x for x in _lessons(30)):
-        # Only hijack a greeting when Abd actually taught a vocative;
+        # Only hijack a greeting when the user actually taught a vocative;
         # otherwise the provider answers naturally.
         return _apply_lessons("تمام، جاهز نشتغل. قولّي نعمل إيه؟", m)
     lesson = _correction_lesson(m)
@@ -4744,18 +4687,21 @@ def _content_fallback(message):
 def _unknown_fallback(message, deadline=None, conversation_id=None):
     """Returns a provider_plan-shaped tuple, or None to keep reply."""
     m = str(message or "")
-    if re.search(r"^(اكتب|جهز|جهّز|صمم|لخص|لخّص)\b", m.strip()) and \
+    if re.search(r"^(اكتب|جهز|جهّز|صمم|لخص|لخّص|ترجم|اشرح|علّم|علم|درّب|درب|write|summarize|translate|explain|plan)\b", m.strip(), re.I) and \
             re.search(r"منشور|مقال|عرض|رسالة|إعلان|اعلان|خطة|سيناريو|شعار|"
-                      r"محتوى|تقرير|جدول|نص|وصف|هوية|ريلز", m):
+                      r"محتوى|تقرير|جدول|نص|وصف|هوية|ريلز|درس|مذاكرة|دراسة|"
+                      r"سيرة|إيميل|ايميل|قصيدة|قصة|أغنية|اغنية|كلمات|معنى|"
+                      r"post|article|email|plan|lesson|story|poem", m, re.I):
         return (_content_fallback(m), ["مسودة عملية", "عرض للمراجعة"],
                 [], "content_fallback", 0, 0, 0.0)
-    if re.search(r"\?|؟|ايه|إيه|مين|من\s+هم|كم|كام|متى|امتى|فين|أين|"
-                 r"ليه|لماذا|ازاي|إزاي|كيف|هل|اشرح|موضوع|معلومات\s+عن", m):
+    if re.search(r"\?|؟|ايه|إيه|شنو|شو|ايش|إيش|مين|شكون|من\s+هم|كم|كام|قداش|متى|امتى|فين|وين|أين|"
+                 r"ليه|ليش|علاش|لماذا|ازاي|إزاي|شلون|كيف|هل|اشرح|موضوع|معلومات\s+عن|"
+                 r"\b(who|what|when|where|why|how|search|find)\b", m, re.I):
         return _current_search_answer(m, deadline=deadline,
                                       conversation_id=conversation_id)
     return ("مش هقف عند كده. هبدأ بثلاث خطوات: أفهم المطلوب بالظبط، "
             "أجهز أول نسخة، وبعدين نراجعها مع بعض. قولّي بس: النتيجة "
-            "اللي عايزها موقع، منشور، بحث، ولا ربط حساب؟",
+            "اللي عايزها إجابة، كتابة، موقع، بحث، ولا ربط حساب؟",
             ["فهم المطلوب", "أول نسخة", "مراجعة"], [],
             "unknown_fallback", 0, 0, 0.0)
 
@@ -5217,7 +5163,7 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                 "self_check": atlas_self_check(reply, steps),
                 "live_update": {"memory_updated": False, "updated_at": now(),
                                 "alert": approval_id is None,
-                                "note": "الحذف واقف عند موافقة عبد."}}
+                                "note": "الحذف واقف عند موافقة المستخدم."}}
 
     # Account linking / setup guidance is deterministic, before any
     # provider/planner/sensitive gate: the agent knows the steps and
@@ -5291,7 +5237,7 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
         _cl = _correction_lesson(_m)
         if _cl:
             _save_lesson(_cl)
-    _direct = _successor_direct(_m) if not image_base64 else None
+    _direct = _public_direct(_m) if not image_base64 else None
     if not _direct:
         _direct = _self_question_reply(_m) if not image_base64 else None
     if _direct:
@@ -5381,7 +5327,7 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                                 "title": subject, "file": "index.html"},
                     "self_check": atlas_self_check(reply, steps),
                     "live_update": {"memory_updated": True, "updated_at": now(),
-                                    "alert": False, "note": "تعديل معاينة بانتظار موافقة عبد."}}
+                                    "alert": False, "note": "تعديل معاينة بانتظار موافقة المستخدم."}}
         reply = "لسه ما عملناش موقع أعدّله. قولّي أجهز موقع إيه وأنا أعمله وأعرضه قدامك."
         write("UPDATE tasks SET status='completed',result=?,updated=? WHERE id=?",
               (redact(reply)[:6000], now(), task_id))
@@ -5453,10 +5399,10 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                now(), task_id))
         write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
               (redact(reply)[:6000], now(), _conversation_key(conversation_id)))
-        learn("مهمة %d: إنشاء موقع %s وعرض معاينة حية؛ بانتظار موافقة عبد قبل أي نشر."
+        learn("مهمة %d: إنشاء موقع %s وعرض معاينة حية؛ بانتظار موافقة المستخدم قبل أي نشر."
               % (task_id, subject))
         write("INSERT INTO memory(kind,body,created,updated) VALUES('live_update',?,?,?)",
-              (redact("مهمة %d (completed): %s — معاينة حية لموقع %s بانتظار موافقة عبد"
+              (redact("مهمة %d (completed): %s — معاينة حية لموقع %s بانتظار موافقة المستخدم"
                       % (task_id, message[:160], subject))[:1000], now(), now()))
         audit("create_site_preview", subject[:120])
         return {"reply": reply, "plan": plan, "steps": steps,
@@ -5469,7 +5415,7 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                 "self_check": atlas_self_check(reply, steps, preview_event),
                 "live_update": {"memory_updated": True, "updated_at": now(),
                                 "alert": False,
-                                "note": "معاينة موقع جاهزة بانتظار موافقة عبد."}}
+                                "note": "معاينة موقع جاهزة بانتظار موافقة المستخدم."}}
 
     # Opening/showing an existing site is deterministic, before any
     # provider/planner: explicit link or a known official site opens
