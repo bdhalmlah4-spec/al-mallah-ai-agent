@@ -17,6 +17,7 @@ import re
 import socket
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
 import urllib.error
 import urllib.parse
@@ -33,6 +34,25 @@ API_TOKEN = os.environ.get("AGENT_API_TOKEN", "")
 SECRET = os.environ.get("AGENT_SECRET", "")
 MAX_BODY = 8 * 1024 * 1024
 MAX_FETCH = 512 * 1024
+# Hard wall-clock budget for one chat request. The old path stacked a 40s
+# vision attempt (x3 provider retries) + 35s text attempt (x3) + a re-ask
+# + sequential 5x12s search + a full tool retry, i.e. many minutes, while
+# the phone re-sent the same expensive POST and stacked duplicate work on
+# a 512MB instance. Everything below shares this one deadline.
+CHAT_BUDGET_SECONDS = float(os.environ.get("AGENT_CHAT_BUDGET_SECONDS", "80"))
+SEARCH_TOTAL_SECONDS = 12.0
+SEARCH_SOURCE_SECONDS = 8.0
+_ctx = threading.local()
+_chat_sem = threading.BoundedSemaphore(2)  # protect the small instance
+
+
+def _deadline():
+    return getattr(_ctx, "deadline", None)
+
+
+def _remaining(deadline=None):
+    d = deadline if deadline is not None else _deadline()
+    return None if d is None else d - time.monotonic()
 
 os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
 os.makedirs(SANDBOX_DIR, exist_ok=True)
@@ -86,6 +106,9 @@ def init_db():
             id INTEGER PRIMARY KEY CHECK(id=1), app_id TEXT, app_secret_enc TEXT,
             page_id TEXT, page_name TEXT, page_token_enc TEXT, pages_enc TEXT,
             connected INTEGER DEFAULT 0, updated TEXT);
+        CREATE TABLE IF NOT EXISTS chat_requests(
+            request_id TEXT PRIMARY KEY, status TEXT, result TEXT,
+            created TEXT, updated TEXT);
         INSERT OR IGNORE INTO agent_state(id, running) VALUES(1, 1);
         """)
 
@@ -401,38 +424,52 @@ _SEARCH_SOURCES = [
 
 
 def tool_web_search(args):
+    """All no-key sources in parallel under one total cap; the first
+    readable result wins. Sequentially this cost up to 5x12s=60s."""
     query = str(args.get("query", "")).strip()
     if not query:
         raise ToolError("يلزم نص بحث.")
-    errors = []
-    for name, template, parser in _SEARCH_SOURCES:
+    rem = _remaining()
+    total = SEARCH_TOTAL_SECONDS if rem is None else max(2.0, min(SEARCH_TOTAL_SECONDS, rem - 2))
+    per_source = max(2.0, min(SEARCH_SOURCE_SECONDS, total))
+
+    def fetch(name, template, parser):
         url = template % urllib.parse.quote(query)
+        text, _, _ = _http_get_text(url, timeout=per_source, headers=_SEARCH_HEADERS)
+        results, seen = [], set()
+        for r in parser(text):
+            if not r["title"] or not r["url"] or r["url"] in seen:
+                continue
+            seen.add(r["url"]); results.append(r)
+            if len(results) >= 6:
+                break
+        return name, results
+
+    errors = []
+    pool = ThreadPoolExecutor(max_workers=len(_SEARCH_SOURCES))
+    try:
+        futs = [pool.submit(fetch, n, t, pa) for n, t, pa in _SEARCH_SOURCES]
         try:
-            text, _, _ = _http_get_text(url, timeout=12, headers=_SEARCH_HEADERS)
-            results = []
-            seen = set()
-            for r in parser(text):
-                if not r["title"] or not r["url"] or r["url"] in seen:
-                    continue
-                seen.add(r["url"])
-                results.append(r)
-                if len(results) >= 6:
-                    break
-        except Exception as e:
-            errors.append("%s: %s" % (name, e))
-            continue
-        if results:
-            lines = ["نتائج بحث من %s (مصدر عام بلا مفتاح):" % name]
-            for i, r in enumerate(results, 1):
-                lines.append("%d. %s\n%s" % (i, r["title"], r["url"]))
-                if r.get("snippet"):
-                    lines.append("   %s" % r["snippet"][:300])
-            return "\n".join(lines)
-        errors.append("%s: بلا نتائج قابلة للقراءة" % name)
-    raise ToolError("جرّبت مصادر البحث العامة كلها (DuckDuckGo وBing وغيرها) "
+            for fut in as_completed(futs, timeout=total):
+                try:
+                    name, results = fut.result()
+                except Exception as e:
+                    errors.append(str(e)[:120]); continue
+                if results:
+                    lines = ["نتائج بحث من %s (مصدر عام بلا مفتاح):" % name]
+                    for i, r in enumerate(results, 1):
+                        lines.append("%d. %s\n%s" % (i, r["title"], r["url"]))
+                        if r.get("snippet"):
+                            lines.append("   %s" % r["snippet"][:300])
+                    return "\n".join(lines)
+                errors.append("بلا نتائج قابلة للقراءة")
+        except Exception:
+            errors.append("انتهت مهلة البحث الإجمالية (%d ثانية)" % int(total))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    raise ToolError("جرّبت مصادر البحث العامة كلها بالتوازي (DuckDuckGo وBing وغيرها) "
                     "ومفيش نتائج قابلة للقراءة دلوقتي؛ جرّب صياغة أخرى بعد شوية. "
                     "[%s]" % "؛ ".join(errors)[:400])
-
 
 def tool_fetch_url(args):
     args = repair_url_args(args)
@@ -1020,6 +1057,15 @@ def run_tool(name, args, context=""):
             step["validation_repaired"] = validation_errors
         return step
     except Exception as first:
+        # Network tools are never retried wholesale: re-running a failed
+        # multi-source search doubled its cost and blew the chat budget.
+        rem = _remaining()
+        if name in ("web_search", "fetch_url", "http_get", "browser_open") or (rem is not None and rem < 8):
+            record_error("فشل أداة " + name, str(first),
+                         "راجع المدخلات أو الاتصال ثم أعد المحاولة بأمان.")
+            return {"tool": name, "status": "error",
+                    "detail": "فيه مشكلة في الأداة، محتاج أصلحها: " + str(first)[:1900],
+                    "args": shown, "validation_errors": validation_errors}
         # One automatic retry with aggressively repaired arguments instead
         # of surrendering to the owner with a raw tool error.
         try:
@@ -1076,8 +1122,8 @@ DEFAULT_BASE = {
 
 RETRYABLE_PROVIDER_CODES = (429, 500, 502, 503)
 PROVIDER_BUSY_MESSAGE = "المزود مشغول دلوقتي، جرّب تاني بعد شوية."
-PROVIDER_TIMEOUT = 35          # seconds per provider attempt (text)
-PROVIDER_IMAGE_TIMEOUT = 40    # seconds for the single vision attempt
+PROVIDER_TIMEOUT = 25          # seconds per provider attempt (text)
+PROVIDER_IMAGE_TIMEOUT = 20    # seconds for the single vision attempt
 IMAGE_FALLBACK_NOTE = ("الصورة وصلتني وحفظتها، بس النموذج المربوط حاليًا مقدرش يحلّلها بصريًا، "
                        "فمش هقدر أجزم بمحتواها. ")
 IMAGE_FALLBACK_PROMPT = (
@@ -1088,13 +1134,18 @@ IMAGE_FALLBACK_PROMPT = (
     "واشرح باختصار إنك تقدر تبحث بالنص لكن مش تحلّل الصورة نفسها بالنموذج الحالي.")
 
 
-def _post_json(url, payload, headers, timeout=PROVIDER_TIMEOUT):
+def _post_json(url, payload, headers, timeout=PROVIDER_TIMEOUT, max_attempts=2, deadline=None):
     """POST to the AI provider. Transient provider errors (429/500/502/503)
     and connection hiccups are retried twice with a short delay; the owner
     only ever sees a simple Arabic message, never raw provider JSON."""
     body_bytes = json.dumps(payload).encode("utf-8")
     last_detail = ""
-    for attempt in range(3):  # initial try + 2 automatic retries
+    for attempt in range(max_attempts):
+        rem = _remaining(deadline)
+        if rem is not None:
+            if rem < 3:
+                raise ProviderError(PROVIDER_BUSY_MESSAGE, "chat budget exhausted before provider call")
+            timeout = min(timeout, rem)
         req = urllib.request.Request(
             url, data=body_bytes, method="POST",
             headers=dict({"Content-Type": "application/json"}, **headers))
@@ -1104,11 +1155,14 @@ def _post_json(url, payload, headers, timeout=PROVIDER_TIMEOUT):
         except urllib.error.HTTPError as e:
             body = e.read(2000).decode("utf-8", errors="replace")
             last_detail = "HTTP %d: %s" % (e.code, body[:500])
-            if e.code in RETRYABLE_PROVIDER_CODES and attempt < 2:
+            if e.code in RETRYABLE_PROVIDER_CODES and attempt < max_attempts - 1:
                 delay = 1.5 * (attempt + 1)
                 retry_after = (e.headers or {}).get("Retry-After", "")
                 if str(retry_after).strip().isdigit():
                     delay = min(max(int(retry_after), 1), 5)
+                rem = _remaining(deadline)
+                if rem is not None and rem < delay + 5:
+                    raise ProviderError(PROVIDER_BUSY_MESSAGE, last_detail)
                 time.sleep(delay)
                 continue
             if e.code in RETRYABLE_PROVIDER_CODES:
@@ -1130,7 +1184,7 @@ def _post_json(url, payload, headers, timeout=PROVIDER_TIMEOUT):
             last_detail = "connection error: %s" % e
             if "timed out" in str(e).lower() or "timeout" in str(e).lower():
                 raise ProviderError(PROVIDER_BUSY_MESSAGE, last_detail)
-            if attempt < 2:
+            if attempt < max_attempts - 1:
                 time.sleep(1.5 * (attempt + 1))
                 continue
             raise ProviderError(PROVIDER_BUSY_MESSAGE, last_detail)
@@ -1156,7 +1210,7 @@ def provider_supports_image():
     return True
 
 
-def call_provider(prompt, image_base64=None, image_mime=None, row=None):
+def call_provider(prompt, image_base64=None, image_mime=None, row=None, deadline=None):
     """Returns (text, input_tokens, output_tokens, provider_name).
     `row` selects an explicit config (e.g. the separate vision provider);
     default is the text provider."""
@@ -1176,7 +1230,8 @@ def call_provider(prompt, image_base64=None, image_mime=None, row=None):
         data = _post_json(base + "/chat/completions",
                           {"model": model, "messages": [{"role": "user", "content": content}]},
                           {"Authorization": "Bearer " + key},
-                          timeout=PROVIDER_IMAGE_TIMEOUT if image_base64 else PROVIDER_TIMEOUT)
+                          timeout=PROVIDER_IMAGE_TIMEOUT if image_base64 else PROVIDER_TIMEOUT,
+                          max_attempts=1 if image_base64 else 2, deadline=deadline)
         text = data["choices"][0]["message"]["content"]
         usage = data.get("usage") or {}
         return text, int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0)), provider
@@ -1190,7 +1245,8 @@ def call_provider(prompt, image_base64=None, image_mime=None, row=None):
                           {"model": model, "max_tokens": 2000,
                            "messages": [{"role": "user", "content": content}]},
                           {"x-api-key": key, "anthropic-version": "2023-06-01"},
-                          timeout=PROVIDER_IMAGE_TIMEOUT if image_base64 else PROVIDER_TIMEOUT)
+                          timeout=PROVIDER_IMAGE_TIMEOUT if image_base64 else PROVIDER_TIMEOUT,
+                          max_attempts=1 if image_base64 else 2, deadline=deadline)
         text = "".join(part.get("text", "") for part in data.get("content", []) if part.get("type") == "text")
         usage = data.get("usage") or {}
         return text, int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0)), provider
@@ -1202,7 +1258,8 @@ def call_provider(prompt, image_base64=None, image_mime=None, row=None):
         data = _post_json("%s/models/%s:generateContent" % (base, urllib.parse.quote(model)),
                           {"contents": [{"parts": parts}]},
                           {"x-goog-api-key": key},
-                          timeout=PROVIDER_IMAGE_TIMEOUT if image_base64 else PROVIDER_TIMEOUT)
+                          timeout=PROVIDER_IMAGE_TIMEOUT if image_base64 else PROVIDER_TIMEOUT,
+                          max_attempts=1 if image_base64 else 2, deadline=deadline)
         cand = (data.get("candidates") or [{}])[0]
         text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []))
         usage = data.get("usageMetadata") or {}
@@ -1227,14 +1284,14 @@ VISION_ANALYSIS_PROMPT = (
     "ولو حاجة مش واضحة قول إنها مش واضحة.\nأمر المستخدم: ")
 
 
-def analyze_image_with_vision(message, image_base64, image_mime):
+def analyze_image_with_vision(message, image_base64, image_mime, deadline=None):
     """Analyze an attached image with the separate vision provider.
     Returns (analysis, input_tokens, output_tokens, provider, cost)."""
     row = vision_row()
     if not row or not row.get("api_key_enc"):
         raise ToolError("لا يوجد مزود رؤية مضبوط.")
     text, inp, out, provider = call_provider(
-        VISION_ANALYSIS_PROMPT + message, image_base64, image_mime, row=row)
+        VISION_ANALYSIS_PROMPT + message, image_base64, image_mime, row=row, deadline=deadline)
     if not str(text or "").strip():
         raise ProviderError("مزود الرؤية رد فاضي، جرّب تاني بعد شوية.",
                             "vision provider returned empty analysis")
@@ -1506,7 +1563,7 @@ def extract_provider_plan(text):
     return text, [], []
 
 
-def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
+def provider_plan(message, image_base64=None, image_mime=None, file_text=None, deadline=None):
     recent = q("SELECT role,body FROM messages ORDER BY id DESC LIMIT 8")[::-1]
     memories = q("SELECT kind,body,created,updated FROM memory ORDER BY id DESC LIMIT 10")
     prompt = (
@@ -1536,7 +1593,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
         # the text provider then continues with tools/search on the analysis.
         try:
             vision_analysis, vision_inp, vision_out, _vp, vision_cost = \
-                analyze_image_with_vision(message, image_base64, image_mime)
+                analyze_image_with_vision(message, image_base64, image_mime, deadline=deadline)
             prompt += ("\nتحليل الصورة الفعلي من مزود الرؤية (ده اللي ظهر في الصورة فعلًا):\n"
                        + vision_analysis[:4000]
                        + "\nاستخدم التحليل ده في ردك، ولو المستخدم طلب بحثًا أو تقييمًا "
@@ -1559,16 +1616,32 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
         return ("حللت الصورة بمزود الرؤية:\n" + vision_analysis, plan, calls,
                 "vision", vision_inp, vision_out, vision_cost)
     if vision_analysis:
-        text, inp, out, provider = call_provider(prompt)
+        try:
+            text, inp, out, provider = call_provider(prompt, deadline=deadline)
+        except Exception as e:
+            # Vision succeeded but the text provider failed/timed out:
+            # return the real analysis (plus a search call if asked)
+            # instead of failing the whole request.
+            record_error("تعذّر مزود النص بعد تحليل الصورة",
+                         getattr(e, "detail", "") or str(e),
+                         "رُدّ بتحليل الصورة الفعلي كإجابة جزئية صادقة.")
+            calls = []
+            if any(w in message for w in ["ابحث", "بحث", "دور", "مفيد", "سعر", "تقييم"]):
+                query = re.sub(r"\s+", " ", vision_analysis)[:160]
+                calls = [("web_search", {"query": query})]
+            return ("حللت الصورة بمزود الرؤية:\n" + vision_analysis +
+                    "\n\n(مزود النص اتأخر، فده تحليل الصورة الفعلي من غير تلخيص إضافي.)",
+                    ["تحليل الصورة بمزود الرؤية"], calls,
+                    "vision", vision_inp, vision_out, vision_cost)
     elif image_base64 and not provider_supports_image():
         # Known text-only model: skip the vision attempt entirely and go
         # straight to one text attempt that is honest about the limit.
         image_note = IMAGE_FALLBACK_NOTE
         audit("image_vision_unsupported", "text-only model; image kept, text fallback used")
-        text, inp, out, provider = call_provider(prompt + IMAGE_FALLBACK_PROMPT)
+        text, inp, out, provider = call_provider(prompt + IMAGE_FALLBACK_PROMPT, deadline=deadline)
     elif image_base64:
         try:
-            text, inp, out, provider = call_provider(prompt, image_base64, image_mime)
+            text, inp, out, provider = call_provider(prompt, image_base64, image_mime, deadline=deadline)
         except Exception as e:
             # Vision failed/timed out/unsupported: one text-only retry,
             # never hang and never pretend the image was seen.
@@ -1576,9 +1649,9 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
                          getattr(e, "detail", "") or str(e),
                          "أُعيد الطلب مرة واحدة بدون صورة مع إعلان حدود التحليل.")
             image_note = IMAGE_FALLBACK_NOTE
-            text, inp, out, provider = call_provider(prompt + IMAGE_FALLBACK_PROMPT)
+            text, inp, out, provider = call_provider(prompt + IMAGE_FALLBACK_PROMPT, deadline=deadline)
     else:
-        text, inp, out, provider = call_provider(prompt)
+        text, inp, out, provider = call_provider(prompt, deadline=deadline)
     row = provider_row()
     cost = record_usage(provider, row["model"], inp, out) + vision_cost
     inp, out = inp + vision_inp, out + vision_out
@@ -1597,10 +1670,16 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
             "لو محتاج أداة حطها في tools بشكل {\"tool\":\"اسم الأداة\",\"args\":{...}} بوسائط كاملة، "
             "ولو مش محتاج سيب tools فاضية واكتب ردك في reply.\n"
             "أمر المستخدم: " + message)
+        rem = _remaining(deadline)
+        if rem is not None and rem < 20:
+            raise ProviderError(
+                "المزود رد بشكل مش مفهوم، جرّب تاني بعد شوية.",
+                "provider reply unparseable and no budget left for re-ask: " + reason)
         text2, inp2, out2, provider = call_provider(
             simple + (IMAGE_FALLBACK_PROMPT if image_note else ""),
             None if (image_note or vision_analysis) else image_base64,
-            None if (image_note or vision_analysis) else image_mime)
+            None if (image_note or vision_analysis) else image_mime,
+            deadline=deadline)
         cost += record_usage(provider, row["model"], inp2, out2)
         inp, out = inp + inp2, out + out2
         parsed = extract_provider_plan(text2)
@@ -1617,6 +1696,18 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
 
 
 def orchestrate(message, image_base64=None, image_mime=None, file_name=None, file_text=None, public_base=""):
+    # At most 2 concurrent orchestrations on the small instance; queued
+    # requests start their budget only once they actually run.
+    with _chat_sem:
+        _ctx.deadline = time.monotonic() + CHAT_BUDGET_SECONDS
+        try:
+            return _orchestrate_inner(message, image_base64, image_mime,
+                                      file_name, file_text, public_base)
+        finally:
+            _ctx.deadline = None
+
+
+def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=None, file_text=None, public_base=""):
     if not agent_running():
         return {"reply": "الوكيل واقف حاليًا بأمرك. شغّله أولًا ثم أعد الأمر.",
                 "plan": [], "steps": [{"tool": "agent_state", "status": "stopped",
@@ -1692,7 +1783,7 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
     if provider_configured() or (image_base64 and vision_configured()):
         try:
             reply_prefix, plan, calls, provider_used, inp, out, cost = provider_plan(
-                message, image_base64, image_mime, file_text)
+                message, image_base64, image_mime, file_text, deadline=_deadline())
             usage = {"input_tokens": inp, "output_tokens": out, "estimated_cost": cost}
         except Exception as e:
             # Technical detail goes to the redacted error log only; the owner
@@ -1709,7 +1800,12 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
 
     browser_event = None
     preview_event = None
-    for name, args in calls:
+    for name, args in calls[:6]:
+        rem = _remaining()
+        if rem is not None and rem < 3:
+            steps.append({"tool": name, "status": "error",
+                          "detail": "ما لحقتش أنفذ الخطوة دي ضمن مهلة الرد؛ النتيجة جزئية."})
+            continue
         step = run_tool(name, args, context=message)
         steps.append(step)
         if step["status"] != "done":
@@ -1757,8 +1853,8 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
                   "\nنسخة قابلة للتحميل: " + preview_event["download_url"] +
                   "\nموافق ولا فيه تعديل؟ مش هنشر حاجة قبل موافقتك.")
     if failed:
-        reply += ("\n\nبالمناسبة، فيه حاجة اتغيرت عندك، خد بالك: خطوات ما كملتش (%s)، "
-                  "فالنتيجة دي معاينة بس ومحتاجة قرارك قبل أي خطوة جاية."
+        reply += ("\n\nملحوظة صريحة: خطوات ما كملتش (%s)، فالرد اللي فوق جزئي "
+                  "ومبني على اللي وصل فعلًا بس، من غير ما أخترع الباقي."
                   % ", ".join(s["tool"] for s in failed))
     write("UPDATE tasks SET status=?,plan=?,result=?,updated=? WHERE id=?",
           (status, json.dumps(plan, ensure_ascii=False), redact(reply)[:6000], now(), task_id))
@@ -2047,6 +2143,48 @@ class Handler(BaseHTTPRequestHandler):
             record_error("خطأ API GET", str(e))
             return self.send_json(500, {"error": str(e)})
 
+    def chat_idempotent(self, body, message):
+        """One execution per client_request_id. A phone retry after a
+        dropped connection waits for / returns the SAME execution instead
+        of stacking a second expensive vision+provider+search run."""
+        rid = str(body.get("client_request_id") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9-]{8,64}", rid):
+            return orchestrate(message or "حلل المرفق",
+                               body.get("image_base64"), body.get("image_mime"),
+                               body.get("file_name"), body.get("file_text"),
+                               public_base=self.public_base())
+        write("DELETE FROM chat_requests WHERE created < datetime('now','-1 day')")
+        try:
+            write("INSERT INTO chat_requests(request_id,status,result,created,updated)"
+                  " VALUES(?,'running',NULL,?,?)", (rid, now(), now()))
+            claimed = True
+        except Exception:
+            claimed = False
+        if not claimed:
+            wait_until = time.monotonic() + CHAT_BUDGET_SECONDS + 15
+            while time.monotonic() < wait_until:
+                row = q1("SELECT status,result FROM chat_requests WHERE request_id=?", (rid,))
+                if row and row["status"] == "done" and row["result"]:
+                    return json.loads(row["result"])
+                if not row:
+                    break
+                time.sleep(0.5)
+            return None
+        try:
+            result = orchestrate(message or "حلل المرفق",
+                                 body.get("image_base64"), body.get("image_mime"),
+                                 body.get("file_name"), body.get("file_text"),
+                                 public_base=self.public_base())
+        except Exception as e:
+            result = {"reply": "حصلت مشكلة عندي وأنا بنفذ طلبك، جرّب تبعت تاني.",
+                      "plan": [], "steps": [], "task_id": None, "approval_id": None,
+                      "provider_used": "error",
+                      "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}}
+            record_error("فشل تنفيذ طلب محادثة", str(e), "راجع سجل الأخطاء.")
+        write("UPDATE chat_requests SET status='done',result=?,updated=? WHERE request_id=?",
+              (json.dumps(result, ensure_ascii=False), now(), rid))
+        return result
+
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         try:
@@ -2060,10 +2198,10 @@ class Handler(BaseHTTPRequestHandler):
                 message = str(body.get("message", "")).strip()
                 if not message and not body.get("image_base64") and not body.get("file_text"):
                     return self.send_json(400, {"error": "يلزم message أو صورة أو ملف."})
-                result = orchestrate(message or "حلل المرفق",
-                                     body.get("image_base64"), body.get("image_mime"),
-                                     body.get("file_name"), body.get("file_text"),
-                                     public_base=self.public_base())
+                result = self.chat_idempotent(body, message)
+                if result is None:  # same request still running
+                    return self.send_json(202, {"error": "نفس الطلب لسه شغال على الخادم؛ استنى الرد من غير ما تبعت طلب جديد.",
+                                                "status": "running"})
                 return self.send_json(200, result)
 
             m = re.match(r"^/api/tasks/(\d+)/(stop|resume)$", path)
