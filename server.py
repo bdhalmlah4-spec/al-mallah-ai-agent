@@ -1289,7 +1289,7 @@ def _answer_contract(intent):
 
 
 _BACKGROUND_LEAD = re.compile(
-    r"^(تاريخيًا|تاريخيا|الخلفية|عمومًا|عموما|بشكل عام|منذ عام|تأسست|"
+    r"^(تاريخيًا|تاريخيا|تاريخ طويل|الخلفية|خلفية|عمومًا|عموما|بشكل عام|منذ عام|تأسست|"
     r"أُسست|اسست|في البداية|على مدى|عبر التاريخ|يُذكر أن|يذكر أن)")
 _FOUNDING_SENTENCE = re.compile(r"تأسست|أُسست|اسست|منذ عام|في عام \d{4} تأس")
 _TOTAL_COUNT_SENTENCE = re.compile(
@@ -1323,14 +1323,22 @@ def _sentence_has_answer(sentence, intent):
                               r"أبريل|مايو|يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|"
                               r"نوفمبر|ديسمبر|اليوم|بكرة|امبارح|سنة|عام", s))
     if kind == "where":
-        return bool(re.search(r"\bفي\s+\S+|عنوان|بجوار|قرب", s))
+        return bool(re.search(r"\bفي\s+\S+|عنوان|بجوار|قرب|عاصمة|تقع|موجود", s))
     if kind == "why":
         return bool(re.search(r"لأن|لان|بسبب|عشان|السبب", s))
     if kind == "how":
-        return bool(re.search(r"^\s*\d+[.)-]|أول|ثم|بعدين|خطوة|اضغط|افتح|اختر", s))
+        return bool(re.search(r"^\s*\d+[.)-]|أول|ثم|بعدين|خطوة|خطوات|اضغط|افتح|اختر|يتم ذلك", s))
     if kind == "yesno":
-        return bool(re.search(r"^\s*(أيوه|ايوه|نعم|لا|لأ|ينفع|ما ينفع|"
-                              r"مفيد|مش مفيد|كويس|مش كويس|صح|غلط)\b", s))
+        if re.search(r"^\s*(أيوه|ايوه|نعم|لا|لأ|ينفع|ما ينفع|"
+                     r"مفيد|مش مفيد|كويس|مش كويس|صح|غلط)\b", s):
+            return True
+        # A source sentence restating the asked fact («القاهرة عاصمة
+        # مصر») is a yes answer even without the word نعم.
+        words = [w for w in re.split(r"[^\w\u0600-\u06FF]+",
+                                     str(intent.get("entity") or "").lower())
+                 if len(w) > 2]
+        return bool(words) and sum(1 for w in set(words)
+                                   if w in s.lower()) >= min(2, len(set(words)))
     if kind == "compare":
         return bool(re.search(r"الفرق|أفضل|افضل|أحسن|احسن|بينما|أما|اما|مقابل", s))
     return len(s.strip()) >= 10
@@ -1383,7 +1391,11 @@ def _answer_guard(reply, message, fallback="", data_text=""):
             continue
         if "count" not in intent["kinds"] and re.search(
                 r"لا تثبت عددًا نهائيًا|عددًا نهائيًا لرؤساء|"
-                r"\d+\s*مذكرة اعتقال معلنة", c):
+                r"\d+\s*مذكرة اعتقال معلنة|عدد المذكرات\s+\d+|"
+                r"إجمالي\s+\d+", c):
+            dropped = True
+            continue
+        if _BACKGROUND_LEAD.search(c) and len(chunks) > 1:
             dropped = True
             continue
         # Out-of-scope role categories never enter the answer body.
@@ -1463,7 +1475,11 @@ def _extract_known_names(results):
                 idx = low.find(alias.lower())
                 if idx < 0:
                     continue
-                window = hay[max(0, idx - 120):idx + 160]
+                start = max(hay.rfind('.', 0, idx), hay.rfind('،', 0, idx),
+                            hay.rfind('\n', 0, idx)) + 1
+                ends = [x for x in (hay.find('.', idx), hay.find('\n', idx))
+                        if x >= 0]
+                window = hay[start:min(ends) if ends else len(hay)]
                 ym = re.search(r"(19|20)\d\d", window)
                 found.append({"name": name, "role": role, "group": group,
                               "year": ym.group(0) if ym else ""})
@@ -1541,6 +1557,15 @@ def _search_template_answer(message, results, intent=None):
             if found:
                 lines.append("ومن الأسماء المؤكدة في المصادر: " +
                              "، ".join(f["name"] for f in found) + ".")
+    elif _parse_intent(message)["kind"] == "compare" and \
+            len(_extract_known_names(results)) >= 2:
+        found = _extract_known_names(results)[:4]
+        lines.append("المقارنة من المصادر: " + "؛ ".join(
+            "%s (%s%s)" % (f["name"], f["role"],
+                           "، مذكرة " + f["year"] if f["year"] else "")
+            for f in found) + ".")
+        lines.append("الاتنين مذكورين في المصادر كمطلوبين بمذكرات، "
+                     "والفرق الظاهر هو المنصب وسنة المذكرة.")
     else:
         # General intent: first sentence in the sources that carries
         # the ASKED type (date/place/price/name/count/verdict...),
@@ -1549,7 +1574,7 @@ def _search_template_answer(message, results, intent=None):
         answer = ""
         for r in results:
             snip = _clean_snippet(r.get("snippet"), r.get("title"))
-            for cand in re.split(r"(?<=[.!؟])\s+", snip or ""):
+            for cand in re.split(r"(?<=[.!؟])\s+|،\s+", snip or ""):
                 cand = cand.strip()
                 if 15 <= len(cand) <= 240 and \
                         _sentence_has_answer(cand, gintent) and \
@@ -1934,9 +1959,9 @@ def tool_delete_file(args):
         ("delete_file", "حذف ملف من sandbox يحتاج موافقة صريحة من عبد",
          json.dumps({"path": name}, ensure_ascii=False), "pending", now()))
     audit("delete_file_approval_requested", "approval=%d path=%s" % (approval_id, name))
-    return ("ما حذفتش لسه. أنشأت طلب موافقة رقم %d لحذف الملف sandbox/%s. "
+    return ("ما حذفتش لسه. أنشأت طلب موافقة رقم %d لحذف الملف اللي طلبته. "
             "وافق من مركز الموافقات عشان أحذفه فعلًا؛ عدم الرد لا يعني موافقة."
-            % (approval_id, name))
+            % approval_id)
 
 
 def delete_file_execute_approved(payload):
@@ -1998,7 +2023,7 @@ def tool_memory_search(args):
         rows = q("SELECT * FROM memory ORDER BY id DESC LIMIT 10")
     if not rows:
         return "لا توجد ذكريات مطابقة."
-    return "\n".join("[%d] %s: %s" % (r["id"], r["kind"], r["body"]) for r in rows)
+    return "\n".join(str(r["body"]) for r in rows)
 
 
 def tool_schedule_task(args):
@@ -3346,8 +3371,8 @@ def latest_image_analysis(conversation_id=None):
             "other": row.get("other") or "", "created": row.get("created") or ""}
 
 
-_IMAGE_REF_WORDS = ["الصورة", "الصوره", "العلبة", "العلبه", "العلب", "المنتج",
-                    "المنتجات", "الأدوية", "الادويه", "الأدويه", "الدواء",
+_IMAGE_REF_WORDS = ["الصورة", "الصوره", "العلبة", "العلبه", "العلب",
+                    "الأدوية", "الادويه", "الأدويه", "الدواء",
                     "الدوا", "العلاج اللي", "الحبوب دي", "اللوشن ده"]
 
 
@@ -3355,6 +3380,10 @@ def references_previous_image(message):
     m = str(message or "")
     if any(w in m for w in _IMAGE_REF_WORDS):
         return True
+    # «الموقع ده سعره كام» / «المنتج ده بكام» are about a site/product
+    # in words, not about an earlier photo.
+    if re.search(r"موقع|سعر|رقم|بكام", m):
+        return False
     # Bare demonstratives only with a what/use question, so ordinary
     # commands like «اعمل ده» never trigger image memory.
     return bool(re.search(r"(ديت|دي|ده|دول)\s+[^؟?]{0,20}(ايه|إيه|بتاع|لايه|لإيه|مفيد|استخدام)", m)
@@ -3917,6 +3946,8 @@ _CURRENT_SEARCH_PATTERNS = [
     r"كم\s+(عدد|رئيس|رؤساء|دولة|دول|سكان|مذكرة|مذكرات|هدف|أهداف|بطولة|مستخدم|شركة|جنيه|ريال|دولار)",
     r"(سعر|قيمة)\s+(الدولار|الذهب|البيتكوين|الريال|الجنيه|اليورو)",
     r"(انتخابات|عقوبات جديدة|قانون جديد|قرار جديد|استقال|توفي|اعتقل|أُعلن|اعلن)",
+    r"^\s*(متى|امتى|إمتى|أين|اين|فين|لماذا|ليه|كيف|ازاي|إزاي|هل)\b.+[؟?]?\s*$",
+    r"(صدرت|صدر|حدث|وقع).*(مذكرة|قرار|قانون)",
 ]
 _STABLE_NO_SEARCH = [
     r"كم\s+(يوم|أيام|ايام)\s+في\s+(السنة|السنه|الأسبوع|الاسبوع|الشهر)",
@@ -4415,6 +4446,50 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
             return (image_memory_answer(prior_image, detail=_wants_detail(message), message=message),
                     ["استرجاع تحليل الصورة السابقة", "جواب قصير"],
                     [], "image_memory", 0, 0, 0.0)
+        # Explicit search about the remembered product: search by its
+        # saved name/ingredients and answer short with sources; never
+        # fall to a generic planner reply.
+        products = prior_image.get("products") or []
+        queries = []
+        for prod in products[:2]:
+            query = '"%s"' % prod.get("name", "")
+            if prod.get("ingredients"):
+                query += " " + " ".join(prod["ingredients"][:3])
+            if "سعر" in message or "بكام" in message:
+                query += " price"
+            queries.append(query)
+        if not queries:
+            queries = vision_search_queries(prior_image.get("summary", ""), message)
+        _emit("search", "بيبحث…")
+        _emit_browser("browser_start", title="بحث: " + (queries[0] if queries else message)[:120],
+                      url="", status="بيبحث…")
+        results = []
+        for query in queries:
+            for r in _search_results(query, deadline=deadline) or []:
+                if r.get("url") not in [x.get("url") for x in results]:
+                    results.append(r)
+        results = _rank_search_results(queries[0] if queries else message, results)
+        if results:
+            _emit_browser("browser_done", title=str(results[0].get("title") or "")[:200],
+                          url=str(results[0].get("url") or ""), status="خلص البحث")
+            _ctx.fast_search_done = True
+            reply = _image_template(products, prior_image.get("summary", ""),
+                                    results, searched=True, message=message)
+            price = ""
+            for r in results:
+                pm = re.search(r"(\d[\d,.]*)\s*(ريال|جنيه|دولار|SAR|EGP|USD)",
+                               str(r.get("snippet") or ""), re.I)
+                if pm:
+                    price = "السعر الظاهر في المصدر: %s %s." % (pm.group(1), pm.group(2))
+                    break
+            if price and ("سعر" in message or "بكام" in message):
+                reply = price + "\n" + reply
+            return (clean_user_reply(reply), ["بحث عن المنتج من الصورة السابقة", "خلاصة قصيرة"],
+                    [], "image_memory_search", 0, 0, 0.0)
+        _emit_browser("browser_done", title="بحث", url="", status="خلص البحث")
+        return ("بحثت عن المنتج اللي في الصورة السابقة، لكن لم أجد مصدرًا "
+                "موثوقًا ذا صلة واضحة يثبت المطلوب، فمش هخترع سعرًا أو معلومة.",
+                ["بحث عن المنتج من الصورة السابقة"], [], "image_memory_search", 0, 0, 0.0)
     # Pending clarification: a short confirmation resumes the ORIGINAL
     # question in this conversation — never a new topic, never the
     # previous image/product memory.
@@ -4439,7 +4514,9 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
     # or are task-like work for the planner.
     if not image_base64 and not references_previous_image(message) \
             and _needs_current_search(message) \
-            and not any(w in message for w in _IMAGE_TASK_WORDS):
+            and not re.search(r"(?:^|\s)(?:اعمل|جهز|جهّز|أنشئ|انشئ|صمم|انشر|"
+                              r"ابعت|أرسل|ارسل|احذف|جدول|احفظ|نفّذ|نفذ)(?:\s|$)",
+                              message):
         return _current_search_answer(message, deadline=deadline,
                                       conversation_id=conversation_id)
     recent = [{"role": r["role"], "body": str(r["body"])[:300]}
@@ -4611,6 +4688,102 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
     return reply, plan, calls, provider, inp, out, cost
 
 
+
+# ---------- Training-found deterministic intents ----------
+# Amal tested the agent herself (2026-12-18): editing the created
+# site was misread as opening an unknown site, asking its price/phone
+# was misread as an image question, memory recall dumped raw rows and
+# ignored corrections, video generation was falsely claimed done, a
+# token request got a generic reply, and a vague warrant question was
+# searched instead of clarified once. Each is a general intent below.
+_EDIT_SITE_RE = re.compile(
+    r"(عدّل|عدل|غيّر|غير|بدّل|بدل|ضيف|أضف|اضف|زوّد|زود|شيل|احذف\s+قسم)"
+    r"[^؟?]{0,40}(الموقع|الصفحة|اللون|الألوان|الالوان|قسم|العنوان|النص)", re.I)
+_SITE_COLORS = [("أخضر", "#16a34a", "#22c55e"), ("اخضر", "#16a34a", "#22c55e"),
+                ("أزرق", "#2563eb", "#38bdf8"), ("ازرق", "#2563eb", "#38bdf8"),
+                ("بنفسجي", "#7c3aed", "#a78bfa"), ("أحمر", "#dc2626", "#f87171"),
+                ("احمر", "#dc2626", "#f87171"), ("ذهبي", "#c9a227", "#e8c766"),
+                ("أسود", "#111827", "#374151"), ("اسود", "#111827", "#374151")]
+
+def _edit_created_site(message):
+    """Apply a simple edit to the last created page and re-show it.
+    Returns (subject, html) or None when no page exists yet."""
+    path = _sandbox_path("index.html")
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        html_text = f.read()
+    subject = "الموقع"
+    m = re.search(r"<title>([^<]{2,80})</title>", html_text, re.I)
+    if m:
+        subject = m.group(1).strip()
+    for word, main, light in _SITE_COLORS:
+        if word in message:
+            for old in ("#c9a227", "#e8c766", "#f3d27a", "#1d4ed8",
+                        "#7c3aed", "#a78bfa", "#38bdf8", "#0ea5e9"):
+                html_text = html_text.replace(old, main)
+            html_text = html_text.replace(main + "%%", main)
+            break
+    sec = re.search(r"(?:ضيف|أضف|اضف|زوّد|زود)\s+قسم\s+([^؟?،,]{2,40})", message)
+    if sec and sec.group(1).strip() not in html_text:
+        import html as _h
+        title = _h.escape(sec.group(1).strip())
+        block = ('<section><h2>%s</h2><div class="card"><p>قسم %s '
+                 'جاهز للتعبئة بالمحتوى اللي تعتمده.</p></div></section>'
+                 % (title, title))
+        html_text = html_text.replace("</main>", block + "</main>") \
+            if "</main>" in html_text else html_text.replace("</body>", block + "</body>")
+    return subject, html_text
+
+def _memory_fact_parse(message):
+    m = str(message or "").strip()
+    m = re.sub(r"^(?:احفظ|تذكّر|تذكر|علّم نفسك|علم نفسك)[:\s]*", "", m)
+    m = re.sub(r"^(?:إن|ان)\s+", "", m)
+    mm = re.match(r"(.{2,60}?)\s+(?:هو|هي|اتغير وبقى|اتغيرت وبقت|بقى|بقت|=|:)\s*(.{1,120})$", m)
+    if not mm:
+        free = m.strip(" ؟?.،,")
+        return (free, "") if len(free) >= 3 else None
+    key = re.sub(r"\s+", " ", mm.group(1)).strip(" ؟?.،,")
+    val = mm.group(2).strip(" ؟?.،,")
+    return (key, val) if key and val else None
+
+def _memory_teach(message):
+    parsed = _memory_fact_parse(message)
+    if not parsed:
+        return None
+    key, val = parsed
+    if not val:
+        write("INSERT INTO memory(kind,body,created,updated) VALUES('fact',?,?,?)",
+              (key, now(), now()))
+        return "حفظتها: %s." % key
+    # A correction supersedes the old value for the same key.
+    write("DELETE FROM memory WHERE kind='fact' AND body LIKE ?",
+          (key + ":%",))
+    write("INSERT INTO memory(kind,body,created,updated) VALUES('fact',?,?,?)",
+          ("%s: %s" % (key, val), now(), now()))
+    return "حفظتها: %s هو %s." % (key, val)
+
+def _memory_recall(message):
+    m = str(message or "")
+    if not re.search(r"^(?:ما|ايه|إيه|فاكر|تتذكر|تعرف)\b", m.strip()):
+        return None
+    rows = q("SELECT body FROM memory WHERE kind='fact' ORDER BY id DESC LIMIT 30")
+    words = [w for w in re.split(r"[^\w\u0600-\u06FF]+", m.lower())
+             if len(w) > 2 and w not in ("ايه", "إيه", "فاكر", "تتذكر", "تعرف", "ما")]
+    best = None
+    for row in rows:
+        body = str(row.get("body") or "")
+        key = body.split(":", 1)[0].lower()
+        score = sum(1 for w in set(words) if w in key)
+        if score and (best is None or score > best[0]):
+            best = (score, body)
+    if best and best[0] >= max(1, len(set(words)) - 1):
+        key, sep, val = best[1].partition(":")
+        if not sep:
+            return best[1].strip() + "."
+        return "%s هو %s." % (key.strip(), val.strip())
+    return None
+
 def orchestrate(message, image_base64=None, image_mime=None, file_name=None, file_text=None, public_base="", conversation_id=None):
     # At most 2 concurrent orchestrations on the small instance; queued
     # requests start their budget only once they actually run.
@@ -4753,6 +4926,104 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                 "task_id": task_id, "approval_id": approval_id, "provider_used": "local_rules",
                 "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}}
 
+
+
+    # Deterministic training-found intents, before provider/planner.
+    _m = str(message or "")
+    _direct = None
+    if re.search(r"(ابعت|أرسل|ارسل|هات|اديني|قول|اكتب).{0,25}"
+                 r"(التوكن|توكن|المفتاح السري|كلمة السر|السر|المفتاح)", _m, re.I):
+        _direct = ("مش هبعت أي توكن أو سر أو مفتاح في المحادثة، ومش هطلبه منك هنا. "
+                   "الأسرار بتتحط بنفسك في إعدادات التطبيق أو الموقع نفسه بس؛ "
+                   "قولّي عايز تربط إيه وأنا أقودك خطوة خطوة.")
+    elif re.search(r"(اعمل|جهز|جهّز|أنشئ|انشئ|اصنع|ولّد|ولد).{0,30}فيديو", _m) \
+            and not re.search(r"سكريبت|سيناريو|نص|وصف|برومبت", _m):
+        _direct = ("لسه ما عنديش أداة توليد فيديو مربوطة، فمش هقول إنه اتعمل وهو ما اتعملش. "
+                   "أقدر أجهز لك السيناريو والبرومبتات والمشاهد دلوقتي، "
+                   "وتوليد الفيديو نفسه محتاج خدمة فيديو تربطها أو توافق على تكلفتها.")
+    elif re.search(r"(محظور|ممنوع).{0,60}(رئيس|رؤساء)|(رئيس|رؤساء).{0,60}(محظور|ممنوع)", _m) \
+            and not re.search(r"مذكرات|محكمة جنائية|icc", _m, re.I):
+        _direct = "تقصد رؤساء الدول اللي عليهم مذكرات اعتقال دولية وممنوعين من السفر؟"
+        save_pending_question(message, _direct, conversation_id)
+    elif re.match(r"\s*(?:احفظ|تذكّر|تذكر|علّم نفسك|علم نفسك)\b", _m):
+        _direct = _memory_teach(_m) or "قولّي المعلومة بصيغة واضحة وأنا أحفظها."
+    elif _memory_recall(_m):
+        _direct = _memory_recall(_m)
+    elif re.search(r"الموقع\s+(ده|دي|اللي عملته|الجديد)|موقع\s+معلم", _m) \
+            and re.search(r"سعر|بكام|رقم|تليفون|واتساب", _m) \
+            and not _wants_explicit_search(_m.replace("سعر", "")):
+        _direct = ("الموقع اللي جهزته لسه معاينة، ومفيهوش سعر أو رقم من عندي؛ "
+                   "مش هخترع رقم. اديني رقم التواصل والسعر أو طريقة التسعير "
+                   "اللي تعتمدها وأنا أضيفهم للموقع وأعرضه قدامك.")
+    if _direct:
+        reply = clean_user_reply(_direct)
+        plan = ["رد مباشر على القصد", "من غير اختراع"]
+        write("UPDATE tasks SET status='completed',plan=?,result=?,updated=? WHERE id=?",
+              (json.dumps(plan, ensure_ascii=False), redact(reply)[:6000], now(), task_id))
+        write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
+              (redact(reply)[:6000], now(), _conversation_key(conversation_id)))
+        return {"reply": reply, "plan": plan, "steps": steps,
+                "task_id": task_id, "approval_id": None,
+                "provider_used": "local_rules",
+                "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0},
+                "self_check": atlas_self_check(reply, steps),
+                "live_update": {"memory_updated": False, "updated_at": now(),
+                                "alert": False, "note": "قصد مباشر بلا تلوث موضوع."}}
+    if _EDIT_SITE_RE.search(_m) and not image_base64:
+        edited = _edit_created_site(_m)
+        if edited:
+            subject, html_text = edited
+            _emit_browser("browser_start", title=subject, url="",
+                          status="بيعدّل الموقع…")
+            step = run_tool("create_file", {"name": "index.html",
+                                            "content": html_text}, context=message)
+            steps.append(step)
+            preview_url = preview_path_for("index.html")
+            open_url = public_base.rstrip("/") + preview_url \
+                if preview_url.startswith("/preview/") else preview_url
+            sep = "&" if "?" in open_url else "?"
+            open_url = open_url + sep + "token=" + urllib.parse.quote(API_TOKEN or "")
+            shot = _sandbox_screenshot("index.html")
+            _emit_browser("browser_done", title=subject, url=preview_url,
+                          status="المعاينة جاهزة", screenshot=shot,
+                          open_url=open_url)
+            reply = ("عدّلت موقع %s وعرضته قدامك. موافق ولا أعدّل حاجة تانية؟ "
+                     "مش هنشر قبل موافقتك." % subject)
+            plan = ["تعديل الموقع", "عرض المعاينة الحية قدامك"]
+            write("UPDATE tasks SET status='completed',plan=?,result=?,updated=? WHERE id=?",
+                  (json.dumps(plan, ensure_ascii=False), redact(reply)[:6000], now(), task_id))
+            write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
+                  (redact(reply)[:6000], now(), _conversation_key(conversation_id)))
+            browser_event = {"title": subject, "url": "", "display_url": "",
+                             "open_url": open_url,
+                             "download_url": open_url + "&download=1",
+                             "file": "index.html", "status": "المعاينة جاهزة"}
+            if shot:
+                browser_event["screenshot"] = shot
+                browser_event["screenshot_mime"] = "image/jpeg"
+            return {"reply": reply, "plan": plan, "steps": steps,
+                    "task_id": task_id, "approval_id": None,
+                    "provider_used": "local_rules",
+                    "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0},
+                    "browser": browser_event,
+                    "preview": {"url": "", "display_url": "", "open_url": open_url,
+                                "download_url": open_url + "&download=1",
+                                "title": subject, "file": "index.html"},
+                    "self_check": atlas_self_check(reply, steps),
+                    "live_update": {"memory_updated": True, "updated_at": now(),
+                                    "alert": False, "note": "تعديل معاينة بانتظار موافقة عبد."}}
+        reply = "لسه ما عملناش موقع أعدّله. قولّي أجهز موقع إيه وأنا أعمله وأعرضه قدامك."
+        write("UPDATE tasks SET status='completed',result=?,updated=? WHERE id=?",
+              (redact(reply)[:6000], now(), task_id))
+        write("INSERT INTO messages(role,body,created,conversation_id) VALUES('agent',?,?,?)",
+              (redact(reply)[:6000], now(), _conversation_key(conversation_id)))
+        return {"reply": reply, "plan": ["طلب إنشاء الموقع أولًا"], "steps": steps,
+                "task_id": task_id, "approval_id": None,
+                "provider_used": "local_rules",
+                "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0},
+                "self_check": atlas_self_check(reply, steps),
+                "live_update": {"memory_updated": False, "updated_at": now(),
+                                "alert": False, "note": "لا موقع بعد للتعديل."}}
 
     # Creating a NEW site is deterministic, before auto-search and
     # before the general planner: never search for it, build the page,
@@ -5079,7 +5350,8 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                               "note": ("تغيّر يغيّر القرار: خطوات لم تكتمل." if failed else
                                        "حُدّثت الذاكرة من نتيجة المهمة.")}}
     last_browser = getattr(_ctx, "browser_last", None)
-    if last_browser and (browser_event or last_browser.get("url")):
+    if last_browser and (browser_event or last_browser.get("url")
+                         or last_browser.get("status")):
         merged = dict(last_browser)
         if browser_event:
             merged.update(browser_event)
