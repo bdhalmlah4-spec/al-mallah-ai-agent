@@ -732,7 +732,9 @@ def _tavily_search(query, timeout):
                      "راجع مفتاح Tavily في بيئة الخادم؛ انتقل البحث للبديل.")
         return []
     return [{"title": x.get("title", ""), "url": x.get("url", ""),
-             "snippet": (x.get("content") or "")[:400]}
+             "snippet": (x.get("content") or "")[:400],
+             "published_date": x.get("published_date") or "",
+             "score": x.get("score")}
             for x in data.get("results", [])]
 
 
@@ -805,13 +807,192 @@ def _nokey_search(query, timeout):
 
 
 def _relevant_only(query, results):
-    relevant, seen = [], set()
+    return _rank_search_results(query, results)
+
+
+# ---------- Search reply shaping (product standard) ----------
+# Live failure 2026-12-18 16:49: Tavily returned relevant sources
+# (Al Jazeera, UN, BBC, ICC) but the fallback template dumped raw
+# titles, percent-encoded URLs, duplicated snippets and an old
+# Gaddafi item with no direct answer. Search replies are now:
+# answer first (<=~120 words), then at most 3 short-display sources.
+
+_SOURCE_NAMES = [
+    ("aljazeera.net", "الجزيرة"), ("news.un.org", "الأمم المتحدة"),
+    ("un.org", "الأمم المتحدة"), ("bbc.com", "BBC"), ("bbc.co.uk", "BBC"),
+    ("icc-cpi.int", "المحكمة الجنائية الدولية"), ("reuters.com", "رويترز"),
+    ("apnews.com", "AP"), ("who.int", "منظمة الصحة العالمية"),
+    ("gov.sa", "جهة حكومية سعودية"), ("gov.eg", "جهة حكومية مصرية"),
+]
+_OFFICIAL_HOSTS = ("icc-cpi.int", "un.org", "who.int", "gov.sa", "gov.eg",
+                   "gov.uk", "europa.eu", "worldbank.org", "imf.org")
+_DECEASED_OR_CLOSED = ("قذافي", "gaddafi", "صدام حسين", "saddam hussein",
+                       "ميلوسيفيتش", "milosevic", "عمر البشير سقط")
+
+
+def _clean_snippet(snippet, title=""):
+    text = re.sub(r"\s+", " ", str(snippet or "")).strip()
+    text = re.split(r"\bBreadcrumb\b", text)[0].strip()
+    # Image captions / credits are never answer content.
+    text = re.sub(r"صورة خارجية[^.]*\.", "", text)
+    text = re.sub(r"(مصدر الصورة|صدر الصورة)[^.]*\.", "", text)
+    t = re.sub(r"\s+", " ", str(title or "")).strip()
+    if t and text.lower().startswith(t.lower()):
+        text = text[len(t):].strip(" -–—:|")
+    return text[:260].strip()
+
+
+def _result_year(result):
+    for field in ("published_date", "date", "published"):
+        m = re.search(r"(19|20)\d\d", str(result.get(field) or ""))
+        if m:
+            return int(m.group(0))
+    m = re.search(r"/((?:19|20)\d\d)/", str(result.get("url") or ""))
+    return int(m.group(1)) if m else None
+
+
+def _source_name(result):
+    host = (urllib.parse.urlparse(str(result.get("url") or "")).hostname
+            or "").lower()
+    for suffix, name in _SOURCE_NAMES:
+        if host == suffix or host.endswith("." + suffix):
+            return name
+    return host[4:] if host.startswith("www.") else (host or "المصدر")
+
+
+def _is_historical_result(query, result):
+    q = str(query or "").lower()
+    if any(w in q for w in ("تاريخ", "قديم", "سابق", "history", "historical")):
+        return False
+    hay = (str(result.get("title") or "") + " " +
+           str(result.get("snippet") or "")).lower()
+    if any(w in hay for w in _DECEASED_OR_CLOSED):
+        return True
+    year = _result_year(result)
+    return bool(year and year < 2016)
+
+
+def _rank_search_results(query, results):
+    """Official/recent first; old or deceased-person items are dropped
+    when current alternatives exist, never presented as current."""
+    scored, seen = [], set()
     for r in results or []:
-        if r.get("title") and r.get("url") and r["url"] not in seen:
-            score = _result_relevance(query, r)
-            if score > 0:
-                seen.add(r["url"]); relevant.append((score, r))
-    return [r for _s, r in sorted(relevant, key=lambda x: -x[0])[:5]]
+        if not r.get("title") or not r.get("url"):
+            continue
+        key = (_source_name(r), re.sub(r"\W+", "", str(r["title"]).lower())[:60])
+        if r["url"] in seen or key in seen:
+            continue
+        seen.add(r["url"]); seen.add(key)
+        score = _result_relevance(query, r)
+        if score <= 0:
+            continue
+        host = (urllib.parse.urlparse(r["url"]).hostname or "").lower()
+        if any(host == h or host.endswith("." + h) for h in _OFFICIAL_HOSTS):
+            score += 3
+        year = _result_year(r)
+        if year:
+            if year >= 2024:
+                score += 3
+            elif year >= 2020:
+                score += 1
+            elif year < 2016:
+                score -= 6
+        hist = _is_historical_result(query, r)
+        if hist:
+            score -= 8
+        r = dict(r, snippet=_clean_snippet(r.get("snippet"), r.get("title")),
+                 _historical=hist, _year=year)
+        scored.append((score, r))
+    scored.sort(key=lambda x: -x[0])
+    current = [r for _s, r in scored if not r["_historical"]]
+    return (current or [r for _s, r in scored])[:5]
+
+
+def _short_url_target(url):
+    # Decode percent-encoded Arabic so no %D9.. dump is ever visible;
+    # keep the target clickable in the app's [label](url) rendering.
+    target = urllib.parse.unquote(str(url or "").strip())
+    return target.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+
+
+def _short_sources_block(results, limit=3):
+    items = []
+    for r in (results or [])[:limit]:
+        if r.get("url"):
+            items.append("[%s](%s)" % (_source_name(r),
+                                       _short_url_target(r["url"])))
+    return ("المصادر: " + " • ".join(items)) if items else ""
+
+
+def _search_template_answer(message, results):
+    """Short organized fallback: answer first, caveat, <=3 sources.
+    Never a raw title/snippet/URL dump."""
+    results = list(results or [])[:3]
+    hay = " ".join(str(r.get("title") or "") + " " +
+                   str(r.get("snippet") or "") for r in results)
+    lines = []
+    if re.search(r"مذكرات|المحكمة الجنائية|icc", str(message or "") + hay, re.I):
+        lines.append("المصادر لا تثبت عددًا نهائيًا لرؤساء الدول الحاليين وحدهم.")
+        m = re.search(r"(\d{1,3})\s*مذكرة اعتقال معلنة لم تنفذ", hay)
+        if m:
+            lines.append("أحدث رقم ظاهر فيها: %s مذكرة اعتقال معلنة لم تُنفذ "
+                         "بعد، وليست كلها لرؤساء دول." % m.group(1))
+        names = [n for n in ("نتنياهو", "غالانت", "الضيف", "بوتين")
+                 if n in hay]
+        if names:
+            lines.append("ومن الأسماء المؤكدة في المصادر: " +
+                         "، ".join(names) + ".")
+    else:
+        lines.append("وجدت مصادر ذات صلة، لكنها لا تثبت إجابة كاملة "
+                     "وحاسمة وحدها.")
+        for r in results:
+            snip = _clean_snippet(r.get("snippet"), r.get("title"))
+            if snip:
+                first = re.split(r"(?<=[.!؟])\s+", snip)[0].strip()
+                if 20 <= len(first) <= 220:
+                    title = re.sub(r"\s+", " ", str(r.get("title") or "")).strip()
+                    if title and title.lower() not in first.lower():
+                        first = title[:70].rstrip() + " — " + first
+                    lines.append("أهم ما ظهر: " + first.rstrip(".") + ".")
+                break
+    block = _short_sources_block(results)
+    if block:
+        lines.append(block)
+    return "\n".join(lines)
+
+
+def _polish_search_reply(text, message, results):
+    """Enforce the search-reply shape whatever synthesis returned:
+    short, answer-first, no raw URLs/snippets/Breadcrumb/%-dumps,
+    sources appended once as <=3 short-display links."""
+    raw = str(text or "")
+    visible = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", raw)
+    if (len(visible.split()) > 150 or "Breadcrumb" in raw
+            or re.search(r"%D[0-9A-Fa-f]{2}", visible)
+            or raw.strip().startswith("اللي لقيته في المصادر")
+            or len(re.findall(r"https?://\S{60,}", raw)) >= 2):
+        return _search_template_answer(message, results)
+    lines = []
+    for line in clean_user_reply(raw).splitlines():
+        line = re.split(r"\bBreadcrumb\b", line)[0].strip()
+        # Raw links become short-display links; provider source lists
+        # are dropped because the server appends its own block.
+        if re.match(r"^(المصادر|المصدر)\s*[:：]", line):
+            continue
+        line = re.sub(r"https?://[^\s)]+",
+                      lambda m: "[%s](%s)" % (
+                          _source_name({"url": m.group(0)}),
+                          _short_url_target(m.group(0))), line)
+        if line and line not in lines:
+            lines.append(line)
+    body = " ".join(lines).strip()
+    words = body.split()
+    if len(words) > 110:
+        body = " ".join(words[:110]).rstrip("،؛:") + "…"
+    if len(body) < 25:
+        return _search_template_answer(message, results)
+    block = _short_sources_block(results)
+    return body + ("\n" + block if block else "")
 
 
 def _search_api_results(query, timeout):
@@ -876,11 +1057,7 @@ def tool_web_search(args):
         raise ToolError("يلزم نص بحث.")
     results = _search_results(query)
     if results:
-        lines = ["مصادر وجدتها:"]
-        for i, r in enumerate(results[:6], 1):
-            lines.append("%d. %s\n%s" % (i, r["title"], r["url"]))
-            if r.get("snippet"):
-                lines.append("   %s" % r["snippet"][:300])
+        lines = [_search_template_answer(query, results)]
         return "\n".join(lines)
     raise ToolError("بحثت ولم أجد مصدرًا موثوقًا ذا صلة واضحة بالطلب.")
 
@@ -2217,6 +2394,7 @@ def clean_user_reply(text):
             continue
         if "حُفظت الصورة المرفقة" in line or "حفظت الصورة المرفقة" in line:
             continue
+        line = re.split(r"\bBreadcrumb\b", line)[0].strip()
         line = _TOOL_LEAK_RE.sub("", line).strip()
         line = line.replace("**", "").replace("__", "")
         line = re.sub(r"^#{1,6}\s*", "", line)
@@ -2399,53 +2577,63 @@ def _current_search_answer(message, deadline=None, clarification="",
                            conversation_id=None):
     """Direct current-question path: one chained search (Google ->
     Tavily -> no-key, monthly caps inside _search_results), then ONE
-    short synthesis from sources only. No planner, no image memory,
-    no product template. Honest when nothing reliable is found."""
+    short answer-first synthesis from sources only, polished to
+    <=~120 words with <=3 short-display sources. No planner, no image
+    memory, no raw dump on synthesis failure. Honest when nothing
+    reliable is found."""
     query = _search_query_for(message, clarification)
     _emit("search", "بيبحث…")
     rem = _remaining(deadline)
     budget = SEARCH_TOTAL_SECONDS if rem is None else max(
         0.5, min(SEARCH_TOTAL_SECONDS, rem - 4.0)) if rem > 5 else max(0.5, rem - 0.5)
-    results = _search_results(query, deadline=deadline, budget=budget)
+    results = _rank_search_results(query, _search_results(
+        query, deadline=deadline, budget=budget))
     plan = ["بحث حديث بمصادر", "خلاصة قصيرة"]
     if not results:
         reply = ("بحثت، لكن لم أجد مصدرًا موثوقًا ذا صلة واضحة، "
                  "فمش هجزم برقم أو معلومة غير ثابتة.")
         return (reply, plan, [], "search", 0, 0, 0.0)
-    sources = "\n".join("%d. %s — %s\n%s" % (i, r["title"], r["url"],
-                                             str(r.get("snippet") or "")[:220])
-                         for i, r in enumerate(results[:4], 1))
-    template = "اللي لقيته في المصادر:\n" + sources
+    template = _search_template_answer(message, results)
     if not provider_configured():
-        return (clean_user_reply(template), plan, [], "search", 0, 0, 0.0)
+        return (template, plan, [], "search", 0, 0, 0.0)
+    sources = "\n".join(
+        "%d. %s (%s%s): %s" % (
+            i, _source_name(r), r.get("_year") or "بدون تاريخ ظاهر",
+            "، تاريخي" if r.get("_historical") else "",
+            _clean_snippet(r.get("snippet"), r.get("title"))[:200])
+        for i, r in enumerate(results[:3], 1))
     prompt = (
-        "جاوب بالعربي في 4-6 سطور كحد أقصى، من المصادر دي بس، من غير Markdown "
-        "ومن غير نجوم ومن غير أي موضوع تاني. لو السؤال عن عدد أو أسماء، قول "
-        "العدد والأسماء بس لو المصادر بتثبتهم فعلًا، ولو المصادر مش حاسمة قول "
-        "إن العدد مش ثابت من المصادر دي. حط المصادر مرقمة بروابطها في الآخر.\n"
+        "جاوب بالعربي في 4-6 سطور كحد أقصى وبحد أقصى 90 كلمة، من المصادر "
+        "دي بس، من غير Markdown ومن غير نجوم ومن غير روابط ومن غير قائمة "
+        "مصادر ومن غير أي موضوع تاني. ابدأ بالإجابة المباشرة في أول سطرين. "
+        "لو السؤال عن عدد أو أسماء، قول العدد والأسماء بس لو المصادر "
+        "بتثبتهم فعلًا، ولو المصادر مش حاسمة قول إن العدد مش ثابت منها "
+        "واذكر أمثلة مؤكدة فقط. النتائج التاريخية أو عن أشخاص متوفين لا "
+        "تتقدم كإجابة حالية. ممنوع نسخ العناوين أو المقتطفات حرفيًا.\n"
         "السؤال: " + str(message)[:300]
         + ("\nالتوضيح المؤكد من المستخدم: " + clarification[:300] if clarification else "")
         + "\nالمصادر:\n" + sources)
     rem = _remaining(deadline)
     wait = 8.0 if rem is None else min(8.0, rem)
     if wait < 0.2:
-        return (clean_user_reply(template), plan, [], "search", 0, 0, 0.0)
+        return (template, plan, [], "search", 0, 0, 0.0)
     try:
         _emit("thinking", "بيفكر…")
         text, inp, out, provider = _call_with_wall_timeout(
             lambda: call_provider(prompt, deadline=time.monotonic() + wait,
-                                  max_tokens=300, timeout=wait,
+                                  max_tokens=220, timeout=wait,
                                   max_attempts=1), wait)
         row = provider_row()
         cost = record_usage(provider, row["model"], inp, out)
         reply = _topic_guard(text, message, conversation_id)
         if reply:
-            return (reply[:1600], plan, [], provider, inp, out, cost)
+            return (_polish_search_reply(reply, message, results),
+                    plan, [], provider, inp, out, cost)
     except Exception as e:
         record_error("تعذّر تلخيص البحث الحالي",
                      getattr(e, "detail", "") or str(e),
-                     "رُدّ بالمصادر نفسها من غير تلخيص.")
-    return (clean_user_reply(template), plan, [], "search", 0, 0, 0.0)
+                     "رُدّ بقالب قصير منظم من المصادر.")
+    return (template, plan, [], "search", 0, 0, 0.0)
 
 
 _IMAGE_TASK_WORDS = ["اعمل", "جهز", "جهّز", "أنشئ", "انشئ", "صمم", "اكتب ملف",
@@ -2503,8 +2691,9 @@ def _image_template(products, analysis, results=None, detail=False,
         lines.append(str(analysis).strip()[:400])
     if searched:
         if results:
-            lines += ["المصدر: %s — %s" % (r["title"], r["url"])
-                      for r in results[:2]]
+            block = _short_sources_block(results, limit=2)
+            if block:
+                lines.append(block)
         else:
             lines.append("بحثت ولم أجد مصدرًا موثوقًا ذا صلة واضحة، ففعاليته مش ثابتة عندي.")
     if products:
@@ -2615,6 +2804,7 @@ def _fast_image_answer(message, image_base64, image_mime, deadline,
         + "ممنوع اختراع فعالية أو سعر أو معلومة مش في المدخلات. "
         + ("لو مفيش مصادر قول إن البحث لم يجد مصدرًا موثوقًا وإن الفعالية مش ثابتة، وحط المصادر مرقمة بروابطها إن وجدت. "
            if search else "قول اللي المنتج بتاعه والمكتوب عليه، وإن فعاليته مش ثابتة من العلبة وحدها. ")
+        + "ممنوع الروابط وقوائم المصادر ونسخ المقتطفات؛ الخادم هيضيف المصادر. "
         + "\nطلب المستخدم: " + message[:200]
         + "\nالظاهر في الصورة:\n" + analysis[:700]
         + ("\nنتائج البحث:\n" + (sources or "لا مصادر ذات صلة.") if search else ""))
@@ -2645,6 +2835,10 @@ def _fast_image_answer(message, image_base64, image_mime, deadline,
         _stage("synthesis", s_started)
     if not reply:
         reply = template
+    elif search and results and "المصادر:" not in reply:
+        block = _short_sources_block(results, limit=2)
+        if block:
+            reply = reply.rstrip() + "\n" + block
     _stage("total", started)
     audit("chat_timing", json.dumps(getattr(_ctx, "timing", {}), ensure_ascii=False))
     plan = ["رؤية منظمة", "بحث متوازٍ", "خلاصة قصيرة"] if search else ["رؤية منظمة", "جواب قصير"]
