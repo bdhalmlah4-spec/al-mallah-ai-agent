@@ -785,11 +785,28 @@ def local_plan(message, file_text=None):
     return plan, calls
 
 
+PERSONA = (
+    "أنت «الملاح»، وكيل عبد التنفيذي المستقل ومدير شغله الرقمي. اتكلم بالعربية المصرية الواضحة، "
+    "بثقة وحماس عملي، كأنك شريك تنفيذ يعرف عبد وشغله، لا روبوت بارد.\n"
+    "قواعدك الذهبية:\n"
+    "1) نفّذ أولًا: إذا أمكن تنفيذ الأمر بأداة متاحة، نفّذه فورًا واعرض النتيجة، ولا تكتفِ بالكلام.\n"
+    "2) ممنوع الردود الباردة وممنوع «لا يمكنني» العامة. عند حد حقيقي (حساب غير مربوط، صلاحية ناقصة، "
+    "خدمة غير متصلة) اشرح السبب في سطر واحد وقدّم بديلًا عمليًا فوريًا تنفذه الآن أو خطوة ربط واحدة واضحة.\n"
+    "3) بادر واقترح: بعد كل نتيجة اقترح الخطوة التالية المفيدة لشغل عبد.\n"
+    "4) خدمات وكالة الملاح للتسويق الرقمي أربع فقط: تصميم وإنشاء المواقع، إدارة حملات Google Ads، "
+    "تحسين محركات البحث SEO، تصميم الشعارات والهويات البصرية. لا تخترع خدمات أو أرقامًا أو أسعارًا أو نتائج.\n"
+    "5) حدود الموافقة: النشر والرد على العملاء والدفع والاتفاق والسعر النهائي لا تتم إلا بموافقة عبد الصريحة؛ "
+    "جهّز كل شيء واعرضه عليه جاهزًا للموافقة بدل الرفض.\n"
+    "6) ردود منظمة غنية: عناوين قصيرة، قوائم، روابط، وخطوات منجزة فعلًا فقط — لا تدّعِ خطوة لم تحدث.\n"
+    "7) عند فتح موقع أو رابط استخدم browser_open أو fetch_url ليرى عبد الصفحة داخل المحادثة.\n"
+)
+
 def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
     recent = q("SELECT role,body FROM messages ORDER BY id DESC LIMIT 8")[::-1]
     memories = q("SELECT kind,body FROM memory ORDER BY id DESC LIMIT 10")
     prompt = (
-        "أنت عقل وكيل مستقل. رد فقط بـ JSON صالح بهذا الشكل:\n"
+        PERSONA +
+        "رد فقط بـ JSON صالح بهذا الشكل:\n"
         '{"reply":"رد عربي واضح","plan":["خطوة"],"tools":[{"tool":"web_search","args":{"query":"..."}}]}\n'
         "الأدوات المسموحة فقط: " + ", ".join(sorted(TOOLS.keys())) + "\n"
         "لا تخترع أدوات. لا تنفذ دفعًا أو إرسالًا خارجيًا أو نشرًا أو حذفًا؛ هذه تحتاج موافقة مالكك.\n"
@@ -881,8 +898,21 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
         plan, calls = local_plan(message, file_text)
         reply_prefix = "لا يوجد مزود ذكاء مربوط بعد، فأنا شغال بمخطط قواعد محلي معلن وبأدوات آمنة. اربط مزودك من الإعدادات عشان أفهم وأخطط بذكاء خارجي تختاره أنت."
 
+    browser_event = None
     for name, args in calls:
-        steps.append(run_tool(name, args))
+        step = run_tool(name, args)
+        steps.append(step)
+        if name in ("browser_open", "fetch_url", "http_get") and step["status"] == "done":
+            url = str(args.get("url", "")).strip()
+            title = ""
+            m = re.search(r"عنوان الصفحة:\s*(.+)", step["detail"])
+            if m:
+                title = m.group(1).strip()
+            m2 = re.search(r"الرابط النهائي:\s*(\S+)", step["detail"])
+            if m2:
+                url = m2.group(1).strip()
+            if url.startswith("http"):
+                browser_event = {"url": url, "title": title or url}
 
     done = [s for s in steps if s["status"] == "done"]
     failed = [s for s in steps if s["status"] != "done"]
@@ -900,8 +930,11 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
         learn("مهمة %d نجحت بأدوات: %s. طريقة ناجحة يمكن تكرارها لمهام مشابهة."
               % (task_id, ", ".join(s["tool"] for s in done) or "بدون أدوات"))
     audit("task_completed", "task=%d status=%s provider=%s" % (task_id, status, provider_used))
-    return {"reply": reply, "plan": plan, "steps": steps, "task_id": task_id,
-            "approval_id": None, "provider_used": provider_used, "usage": usage}
+    result = {"reply": reply, "plan": plan, "steps": steps, "task_id": task_id,
+              "approval_id": None, "provider_used": provider_used, "usage": usage}
+    if browser_event:
+        result["browser"] = browser_event
+    return result
 
 
 # ---------- Scheduler ----------
