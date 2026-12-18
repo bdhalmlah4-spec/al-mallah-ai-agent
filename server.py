@@ -1048,6 +1048,90 @@ _GOV_PROCEDURE_RE = re.compile(
 def _is_gov_procedure(message):
     return bool(_GOV_PROCEDURE_RE.search(str(message or "")))
 
+def _gov_norm(text):
+    """Normalize Arabic spelling variants for procedure matching only."""
+    t = str(text or "").lower()
+    t = re.sub(r"[\u064b-\u0652\u0640]", "", t)
+    for a, b in (("إ", "ا"), ("أ", "ا"), ("آ", "ا"), ("ة", "ه"),
+                 ("ى", "ي"), ("ؤ", "و"), ("ئ", "ي")):
+        t = t.replace(a, b)
+    return re.sub(r"[^0-9a-z\u0600-\u06ff]+", " ", t).strip()
+
+def _vehicle_procedure_kind(message, clarification=""):
+    """Distinguish look-alike Saudi vehicle procedures.
+
+    Returns 'plate_transfer' (نقل/تبديل اللوحات نفسها بين مركبتين),
+    'plate_replacement' (إعادة إصدار لوحة تالفة/مفقودة),
+    'ownership_transfer' (نقل ملكية المركبة/المبايعة),
+    'ambiguous_vehicle_transfer' (نقل سيارة من شخص لشخص بلا تحديد),
+    or None. Live failure 2026-12-18: «انقل اللوحه بتاع سياره ...
+    من على شخص لشخص» was answered as ownership transfer; Absher's
+    «نقل اللوحات» service is a different procedure."""
+    t = _gov_norm(str(message or "") + " " + str(clarification or ""))
+    if not t:
+        return None
+    plate = bool(re.search(r"\b(?:ال)?لوح(?:ه|ات|تي|ته|تها|اتي|اتها)?\b", t))
+    ownership = bool(re.search(
+        r"نقل ملكيه|ملكيه المركبه|ملكيه السياره|مبايعه|بيع السياره|"
+        r"بيع المركبه|اشتري السياره|شراء السياره|السياره باسمي|"
+        r"المركبه باسمي|نقل السياره باسم|نقل المركبه باسم|"
+        r"(?:نقل|انقل) .{0,20}ولا (?:ال)?ملكيه|ملكيه السياره كلها", t))
+    # Explicit negation decides: «نقل اللوحة مش نقل الملكية» = plate.
+    if plate and re.search(r"(?:مش|مو|لا|ليس|بدون|من غير) (?:نقل )?(?:ملكيه|مبايعه)", t):
+        ownership = False
+    if ownership and re.search(r"(?:مش|مو|لا|ليس|بدون|من غير) (?:نقل )?(?:ال)?لوح", t):
+        plate = False
+    damaged = bool(re.search(r"تالفه|مفقوده|مسروقه|ضاعت|انكسرت|تغير مقاس|تغيير مقاس|اضافه شعار", t))
+    plate_action = bool(re.search(
+        r"(?:نقل|انقل|تبديل|استبدال|تحويل|حول|بدل) (?:ال)?لوح|"
+        r"(?:ال)?لوح(?:ه|ات)? .{0,30}(?:من شخص|لشخص|مالك اخر|مركبه اخري|سياره اخري|بين مركبتين|بين سيارتين)|"
+        r"خدمه نقل اللوحات|نقل اللوحات", t))
+    if plate and damaged and not re.search(r"من شخص|لشخص|مالك اخر|بين مركبتين", t):
+        return "plate_replacement"
+    if plate_action and ownership:
+        # Both named without negation («أنقل اللوحة ولا الملكية؟»):
+        # genuinely ambiguous unless one is clearly the asked service.
+        if re.search(r"ولا|او |ام |الفرق", t):
+            return "ambiguous_vehicle_transfer"
+        return "plate_transfer" if t.find("لوح") < t.find("ملكيه") else "ownership_transfer"
+    if plate_action:
+        return "plate_transfer"
+    if ownership:
+        return "ownership_transfer"
+    if re.search(r"(?:نقل|انقل|تحويل|حول) (?:ال)?(?:سياره|مركبه) .{0,30}"
+                 r"(?:من شخص|لشخص|للمشتري|باسم)", t) or \
+            re.search(r"(?:سياره|مركبه) من شخص لشخص", t):
+        return "ambiguous_vehicle_transfer"
+    return None
+
+_VEHICLE_CLARIFICATION = ("تقصد نقل اللوحة نفسها لمركبة شخص تاني، "
+                          "ولا نقل ملكية السيارة كلها للمشتري؟")
+
+def _vehicle_clarification(message):
+    return _VEHICLE_CLARIFICATION if \
+        _vehicle_procedure_kind(message) == "ambiguous_vehicle_transfer" else None
+
+def _plate_transfer_reply(results=None):
+    """Absher «نقل اللوحات» steps; never ownership-transfer steps."""
+    lines = [
+        "دي خدمة «نقل اللوحات» في أبشر، مش نقل ملكية السيارة: "
+        "بتتيح تبديل اللوحات بين مركباتك، أو استبدال لوحتك مع لوحة "
+        "مركبة يملكها شخص آخر.",
+        "1) ادفع رسوم «تغيير لوحة مركبة» الحكومية أولًا.",
+        "2) ادخل أبشر واختر «نقل اللوحات بين مركبتي ومركبة مالك آخر».",
+        "3) اكتب بيانات الطرف الآخر، وخليه يدخل رمز التحقق المرسل لجوال مالك اللوحة الأخرى.",
+        "4) راجع الطلب وادفع الأجور الظاهرة، وبعدها يتم نقل اللوحات وإصدار رخص سير المركبتين.",
+        "الرسوم والشروط المعتمدة هي اللي تظهر في حسابك في أبشر وقت التنفيذ.",
+    ]
+    official = [r for r in (results or []) if _is_official_result(r)
+                and _vehicle_procedure_kind(
+                    str(r.get("title") or "") + " " + str(r.get("snippet") or ""))
+                in ("plate_transfer", "plate_replacement")]
+    block = _short_sources_block(official)
+    if block:
+        lines.append(block)
+    return "\n".join(lines)
+
 def _is_official_result(result):
     host = (urllib.parse.urlparse(str(result.get("url") or "")).hostname or "").lower()
     return any(host == h or host.endswith("." + h) for h in _OFFICIAL_HOSTS)
@@ -1091,8 +1175,19 @@ def _verify_source_links(results, timeout=4.0):
 def _gov_steps_template(message, results):
     """Practical steps from official snippets; never evasive when an
     official source exists, never inventing steps it does not show."""
+    kind = _vehicle_procedure_kind(message)
+    if kind == "plate_transfer":
+        return _plate_transfer_reply(results)
+    if kind == "ambiguous_vehicle_transfer":
+        return _VEHICLE_CLARIFICATION
     official = [r for r in results if _is_official_result(r)]
     pool = official or list(results or [])
+    if kind in ("ownership_transfer", "plate_replacement"):
+        # Never borrow steps from the look-alike procedure.
+        matched = [r for r in pool if _vehicle_procedure_kind(
+            str(r.get("title") or "") + " " + str(r.get("snippet") or "")) == kind]
+        if matched:
+            pool = matched
     steps = []
     for r in pool:
         snip = _clean_snippet(r.get("snippet"), r.get("title"))
@@ -1529,6 +1624,10 @@ def _answer_guard(reply, message, fallback="", data_text=""):
     if kept and _sentence_has_answer(kept[0], intent):
         out = "\n".join(kept)
         return out + sources if not dropped or out else out + sources
+    # A numbered procedure is already in order: never move step 1
+    # above its intro (live: plate-transfer steps scrambled).
+    if sum(1 for c in kept if re.match(r"^\d+[.)-]", c)) >= 2:
+        return "\n".join(kept) + sources
     # Answer buried later: move the first answering sentence first.
     for i, c in enumerate(kept):
         if i and _sentence_has_answer(c, intent):
@@ -1740,6 +1839,15 @@ def _polish_search_reply(text, message, results, intent=None):
                 (scope == "heads_current" and re.search(
                     r"وزراء\s*:|قادة عسكريون\s*:|رؤساء سابقون\s*:", raw)):
             return _search_template_answer(message, results, intent)
+    _vkind = _vehicle_procedure_kind(message)
+    if _vkind == "plate_transfer" and (
+            "نقل اللوحات" not in raw or re.search(
+                r"نقل ملكية المركبة|مبايعة|بطاقة جمركية|ليس نقل اللوحة وحدها|"
+                r"وليس نقل اللوحة|بيانات المشتري|يدخل البائع", raw)):
+        return _plate_transfer_reply(results)
+    if _vkind == "ownership_transfer" and re.search(
+            r"خدمة «?نقل اللوحات|نقل اللوحات بين مركبتي", raw):
+        return _gov_steps_template(message, results)
     if _is_gov_procedure(message) and any(_is_official_result(r) for r in results) and \
             re.search(r"لا تثبت|مش حاسم|غير حاسم|لا تحسم|مش هجزم", raw):
         return _gov_steps_template(message, results)
@@ -5229,11 +5337,18 @@ def _self_test_checks():
         ("Gmail", "مستقل", "نفذلي", "خمسات", "واتساب", "تيليجرام", "لينكدإن")))
     chk("عرض عمل حر لا يرسل وحده", "لسه ما اتبعتتش" in tool_freelance_offer_draft(
         {"platform": "mostaql", "brief": "مطلوب تصميم موقع شركة بميزانية 500 دولار خلال 14 يوم مع صفحات عربية"}))
-    chk("إجراء حكومي بمصدر رسمي", _is_gov_procedure(
-        "ازاي انقل اللوحه بتاع سياره في السعوديه من على شخص لشخص")
-        and "أبشر" in _gov_steps_template("نقل لوحة سيارة", [{
-            "title": "نقل ملكية مركبة", "url": "https://www.absher.sa/portal/landing",
-            "snippet": "ادخل أبشر ثم خدمات المركبات. اختر نقل ملكية مركبة واكتب بيانات المشتري. أكد الطلب وادفع الرسوم الظاهرة."}]))
+    _plate_q = "ازاي انقل اللوحه بتاع سياره في السعوديه من على شخص لشخص"
+    _plate_a = _gov_steps_template(_plate_q, [{
+        "title": "نقل ملكية مركبة", "url": "https://www.absher.sa/portal/landing",
+        "snippet": "اختر نقل ملكية مركبة واكتب بيانات المشتري."}])
+    chk("إجراء حكومي بمصدر رسمي", _is_gov_procedure(_plate_q)
+        and _vehicle_procedure_kind(_plate_q) == "plate_transfer"
+        and "نقل اللوحات بين مركبتي ومركبة مالك آخر" in _plate_a
+        and "رمز التحقق" in _plate_a and "بيانات المشتري" not in _plate_a
+        and _vehicle_procedure_kind("ازاي انقل ملكية سيارة لمشتري في أبشر")
+            == "ownership_transfer"
+        and _vehicle_procedure_kind("ازاي انقل سيارة من شخص لشخص")
+            == "ambiguous_vehicle_transfer")
     chk("متصفح حساس بموافقة", "طلب موافقة" in tool_browser_action(
         {"steps": [{"action": "goto", "url": "https://example.com"},
                    {"action": "click", "text": "إرسال"}]}))
@@ -5402,12 +5517,24 @@ def _needs_current_search(message):
         return False
     if _wants_explicit_search(m):
         return True
+    if _vehicle_procedure_kind(m) in ("plate_transfer", "ownership_transfer",
+                                       "plate_replacement") and re.search(
+            r"ازاي|إزاي|كيف|خطوات|طريقة|انقل|نقل|أبغى|ابغى|عايز|أريد|اريد", m):
+        return True
     return any(re.search(p, m, re.I) for p in _CURRENT_SEARCH_PATTERNS)
 
 
 def _search_query_for(message, clarification=""):
     m = str(message or "").strip()
     both = m + " " + str(clarification or "")
+    _vkind = _vehicle_procedure_kind(both)
+    if _vkind == "plate_transfer":
+        return ("خدمة نقل اللوحات أبشر نقل اللوحات بين مركبتي ومركبة مالك آخر "
+                "تغيير لوحة مركبة رمز التحقق إصدار رخص السير")
+    if _vkind == "ownership_transfer":
+        return "نقل ملكية مركبة مبايعة المركبات أبشر خطوات البائع المشتري"
+    if _vkind == "plate_replacement":
+        return "خدمة استبدال اللوحات أبشر لوحة تالفة مفقودة إعادة إصدار"
     if re.search(r"(رئيس|رؤساء).*(دولة|دول)", both) and \
             re.search(r"اعتقال|محكمة جنائية|محظور|ممنوع|سفر", both):
         if _search_intent(both) in ("names", "both"):
@@ -5519,6 +5646,11 @@ def _current_search_answer(message, deadline=None, clarification="",
     <=~120 words with <=3 short-display sources. No planner, no image
     memory, no raw dump on synthesis failure. Honest when nothing
     reliable is found."""
+    if _vehicle_procedure_kind(str(message or "") + " " + str(clarification or "")) \
+            == "ambiguous_vehicle_transfer":
+        save_pending_question(message, _VEHICLE_CLARIFICATION, conversation_id)
+        return (_VEHICLE_CLARIFICATION, ["سؤال توضيحي واحد"], [],
+                "clarification", 0, 0, 0.0)
     query = _search_query_for(message, clarification)
     _emit("search", "بيبحث…")
     _emit_browser("browser_start", title="بحث: " + query[:120], url="",
@@ -5588,6 +5720,12 @@ def _current_search_answer(message, deadline=None, clarification="",
     else:
         _emit_browser("browser_done", title="بحث: " + query[:120], url="",
                       status="خلص البحث")
+    if _vehicle_procedure_kind(str(message or "") + " " + str(clarification or "")) \
+            == "plate_transfer":
+        # Deterministic official-service answer: provider synthesis
+        # mixed this with ownership transfer live, so it never phrases it.
+        return (_plate_transfer_reply(results),
+                ["بحث رسمي", "خدمة نقل اللوحات"], [], "search", 0, 0, 0.0)
     if not results:
         reply = ("بحثت، لكن لم أجد مصدرًا موثوقًا ذا صلة واضحة يثبت %s، "
                  "فمش هجزم بمعلومة غير ثابتة."
@@ -5626,7 +5764,9 @@ def _current_search_answer(message, deadline=None, clarification="",
         + ("ده سؤال إجراء حكومي: جاوب بخطوات عملية مرقمة مباشرة من المصدر "
            "الرسمي أولًا (أبشر/المرور/منصة حكومية)، وممنوع الرد الهروبي "
            "«المصادر لا تثبت بشكل حاسم» لو فيه مصدر رسمي، وممنوع تخترع "
-           "رسوم أو شروط مش ظاهرة. " if gov else "")
+           "رسوم أو شروط مش ظاهرة. ما تخلطش إجراءين متشابهين: نقل اللوحات "
+           "غير نقل ملكية المركبة/المبايعة، واستبدال لوحة تالفة غير نقلها "
+           "لشخص آخر؛ جاوب الإجراء اللي المستخدم سمّاه بس. " if gov else "")
         + _answer_contract(str(message) + " " + str(clarification or "")) + " "
         + "النتائج التاريخية أو عن أشخاص متوفين لا "
         "تتقدم كإجابة حالية. ممنوع نسخ العناوين أو المقتطفات حرفيًا.\n"
@@ -6006,6 +6146,26 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
     # Pending clarification: a short confirmation resumes the ORIGINAL
     # question in this conversation — never a new topic, never the
     # previous image/product memory.
+    _choice_kind = _vehicle_procedure_kind(message)
+    if _choice_kind is None and len(str(message or "")) <= 60:
+        _ct = _gov_norm(message)
+        if re.search(r"لوح", _ct):
+            _choice_kind = "plate_transfer"
+        elif re.search(r"ملكيه|مبايعه|السياره كلها|المركبه كلها", _ct):
+            _choice_kind = "ownership_transfer"
+    if not image_base64 and _choice_kind in (
+            "plate_transfer", "ownership_transfer") and len(str(message or "")) <= 60:
+        pending = latest_pending_question(conversation_id) or \
+            _pending_from_history(conversation_id)
+        if pending and _vehicle_procedure_kind(pending["original"]) \
+                == "ambiguous_vehicle_transfer":
+            clear_pending_question(conversation_id)
+            _choice = ("نقل اللوحة نفسها لمركبة شخص آخر"
+                       if _choice_kind == "plate_transfer"
+                       else "نقل ملكية السيارة كلها للمشتري")
+            return _current_search_answer(
+                pending["original"], deadline=deadline, clarification=_choice,
+                conversation_id=conversation_id)
     if not image_base64 and (_is_confirmation(message) or _is_negation(message)):
         pending = latest_pending_question(conversation_id) or \
             _pending_from_history(conversation_id)
@@ -6471,6 +6631,9 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
         _direct = ("لسه ما عنديش أداة توليد فيديو مربوطة، فمش هقول إنه اتعمل وهو ما اتعملش. "
                    "أقدر أجهز لك السيناريو والبرومبتات والمشاهد دلوقتي، "
                    "وتوليد الفيديو نفسه محتاج خدمة فيديو تربطها أو توافق على تكلفتها.")
+    elif _vehicle_clarification(_m):
+        _direct = _vehicle_clarification(_m)
+        save_pending_question(message, _direct, conversation_id)
     elif re.search(r"(محظور|ممنوع).{0,60}(رئيس|رؤساء)|(رئيس|رؤساء).{0,60}(محظور|ممنوع)", _m) \
             and not re.search(r"مذكرات|محكمة جنائية|icc", _m, re.I):
         _direct = "تقصد رؤساء الدول اللي عليهم مذكرات اعتقال دولية وممنوعين من السفر؟"
@@ -6742,8 +6905,9 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
     if provider_configured() or (image_base64 and vision_configured()) \
             or (not image_base64 and references_previous_image(message)) \
             or (not image_base64 and _needs_current_search(message)) \
-            or (not image_base64 and (_is_confirmation(message) or _is_negation(message))
-                and latest_pending_question(conversation_id)):
+            or (not image_base64 and latest_pending_question(conversation_id)
+                and ((_is_confirmation(message) or _is_negation(message))
+                     or len(str(message or "").strip()) <= 60)):
         try:
             reply_prefix, plan, calls, provider_used, inp, out, cost = provider_plan(
                 message, image_base64, image_mime, file_text, deadline=_deadline(),
