@@ -2296,6 +2296,14 @@ def _setup_service_for(message):
     m = str(message or "")
     if not _SETUP_VERB_RE.search(m):
         return None
+    # Content work mentioning a platform is NOT linking: «جهز خطة حملة
+    # إعلانات جوجل» / «جهز عرض لخدمة خرائط جوجل» must be written, not
+    # answered with setup steps, unless linking is explicitly asked.
+    if re.search(r"خطة|عرض|منشور|مقال|إعلان|اعلان|حملة|سيناريو|شعار|"
+                 r"محتوى|رسالة|نص|وصف", m) and not re.search(
+            r"اربط|ربط|وصّل|وصلني|توصيل|شبّك|علّمني\s+اربط|علمني\s+اربط|"
+            r"ازاي\s+اربط|إزاي\s+اربط|كيف\s+اربط|أوثق|اوثق|توثيق", m):
+        return None
     for service, pattern in _SETUP_SERVICE_WORDS:
         if re.search(pattern, m, re.I):
             return service
@@ -3386,8 +3394,8 @@ def references_previous_image(message):
         return False
     # Bare demonstratives only with a what/use question, so ordinary
     # commands like «اعمل ده» never trigger image memory.
-    return bool(re.search(r"(ديت|دي|ده|دول)\s+[^؟?]{0,20}(ايه|إيه|بتاع|لايه|لإيه|مفيد|استخدام)", m)
-                or re.search(r"(بتاعة|بتاع|لايه|لإيه)\s+(ديت|دي|ده|دول)", m))
+    return bool(re.search(r"(?<!\w)(ديت|دي|ده|دول)(?!\w)\s+[^؟?]{0,20}(ايه|إيه|بتاع|لايه|لإيه|مفيد|استخدام)", m)
+                or re.search(r"(بتاعة|بتاع|لايه|لإيه)\s+(?<!\w)(ديت|دي|ده|دول)(?!\w)", m))
 
 
 def explicitly_previous_image(message):
@@ -3491,8 +3499,23 @@ SENSITIVE_WORDS = ["pay", "buy", "purchase", "send to", "publish", "post this",
                    "كلمة السر", "غيّر الإعدادات", "غير الاعدادات", "حوّل فلوس", "حول فلوس"]
 
 
+_SENSITIVE_RE = re.compile(
+    r"(ابعت|أرسل|ارسل|ابعث).{0,30}(للعميل|واتساب|رسالة|للناس|للمتابعين)|"
+    r"رد\s+على\s+(تعليق|تعليقات|رسالة|رسائل)|"
+    r"(قدم|قدّم|تقديم)\s+عرض|"
+    r"(شغّل|شغل|أطلق|اطلق|فعّل|فعل)\s+حملة|"
+    r"حملة.{0,30}بميزانية|"
+    r"(انشر|نشر).{0,25}(فيديو|منشور|صورة|مقال|ريلز)|"
+    r"تواصل\s+مع\s+العميل|كلم\s+العميل|اتفق\s+مع|وقّع|وقع\s+العقد")
+
 def is_sensitive(message):
-    return any(w in message for w in SENSITIVE_WORDS)
+    m = str(message or "")
+    # Preparing/planning is not executing: «جهز خطة حملة من غير ما
+    # تشغلها» and «اكتب رسالة عميل» stay drafting, no approval gate.
+    if re.search(r"من\s+غير\s+ما\s+(تشغل|تنشر|تبعت|ترسل)|"
+                 r"^(اكتب|جهز|جهّز|صمم|لخص|لخّص)\b", m.strip()):
+        return any(w in m for w in ("ادفع", "اشتري", "احذف حساب", "وقّع"))
+    return any(w in m for w in SENSITIVE_WORDS) or bool(_SENSITIVE_RE.search(m))
 
 
 def local_plan(message, file_text=None):
@@ -3942,7 +3965,10 @@ _CURRENT_SEARCH_PATTERNS = [
     r"(محظور|ممنوع).*(يخرج|يسافر|السفر|جواله|بلده)",
     r"\b(أخبار|اخبار|آخر أخبار|احدث|أحدث|نتيجة مباراة|حالة الجو|الطقس)\b",
     r"(اليوم|دلوقتي|الآن|الان|حاليًا|حاليا|حالياً).*(كم|مين|من هو|من هي|سعر|نتيجة|رئيس|وزير)",
-    r"(مين|من هو|من هي)\s+(رئيس|وزير|مدرب|محافظ|ملك|أمير|رئيس وزراء|قائد)",
+    r"(مين|من هو|من هي)\s+(رئيس|وزير|مدرب|محافظ|ملك|أمير|رئيس وزراء|قائد|مسؤول|مسئول|مدير|صاحب)",
+    r"^(من هم|مين هم|مين دول|أسماء|اسماء)\b",
+    r"(قانون|قرار|نظام|لائحة).{0,30}(جديد|الجديد|دلوقتي|الآن)|"
+    r"(جديد|الجديد).{0,20}(قانون|قرار|نظام)",
     r"كم\s+(عدد|رئيس|رؤساء|دولة|دول|سكان|مذكرة|مذكرات|هدف|أهداف|بطولة|مستخدم|شركة|جنيه|ريال|دولار)",
     r"(سعر|قيمة)\s+(الدولار|الذهب|البيتكوين|الريال|الجنيه|اليورو)",
     r"(انتخابات|عقوبات جديدة|قانون جديد|قرار جديد|استقال|توفي|اعتقل|أُعلن|اعلن)",
@@ -3953,6 +3979,7 @@ _STABLE_NO_SEARCH = [
     r"كم\s+(يوم|أيام|ايام)\s+في\s+(السنة|السنه|الأسبوع|الاسبوع|الشهر)",
     r"كم\s+ساعة|كم\s+عمرك|عامل ايه|ازيك|إزيك|اخبارك|أخبارك",
     r"^\s*[\d\s+\-*/x×().=]+\s*$",
+    r"مين\s+(انت|إنت|أنت)|من\s+أنت|اسمك\s+ايه",
 ]
 
 
@@ -4412,6 +4439,53 @@ def _fast_image_answer(message, image_base64, image_mime, deadline,
 
 
 
+# ---------- Unknown-topic general path (expanded training) ----------
+# Abd: «مش عايز حاجة أسأله عنها يقول لي ما بعرفش». Honest version:
+# never a bare refusal. A factual unknown is searched with sources;
+# a writing task gets a real draft; anything else gets a concrete
+# plan / one clarifying question / practical alternative.
+_BARE_REFUSAL_RE = re.compile(
+    r"^\s*(ما\s*بعرفش|مش\s+عارف|لا\s+أعرف|لا\s+اعرف|مش\s+قادر|"
+    r"لا\s+أستطيع|لا\s+استطيع|مش\s+هقدر|مش\s+عارف\s+الموضوع|"
+    r"معنديش\s+معلومات|i\s+don'?t\s+know)\s*[.!؟?]*\s*$", re.I)
+_REFUSAL_RE = re.compile(
+    r"ما\s*بعرفش|مش\s+عارف|لا\s+أعرف|مش\s+قادر|لا\s+أستطيع|مش\s+هقدر")
+_NEXT_STEP_RE = re.compile(
+    r"بحثت|هبحث|ابحث|خطوة|بديل|قولي|قولّي|ابعت|أقدر\s+أجهز|اقدر\s+اجهز|"
+    r"أجهز\s+لك|اجهز\s+لك|خطة")
+
+def _content_fallback(message):
+    """A real usable draft when the provider refuses a writing task:
+    structure + the owner's own topic, no invented facts/prices."""
+    topic = re.sub(r"^(اكتب|جهز|جهّز|صمم|لخص|لخّص|اعمل)\s+", "",
+                   str(message or "").strip())[:120]
+    return ("جهزت مسودة جاهزة للمراجعة عن %s:\n"
+            "العنوان: %s — حل عملي يفرق معاك\n"
+            "النص: لو بتدور على نتيجة واضحة من غير لف ودوران، دي الخدمة "
+            "المناسبة: شغل مرتب، متابعة خطوة بخطوة، وتقرير بالنتيجة. "
+            "ابعت تفاصيلك وهنبدأ بأقرب خطوة عملية.\n"
+            "قولّي أعدّل الأسلوب ولا أطوّلها ولا أخليها أقصر؟ "
+            "مش هنشر أو أبعت حاجة إلا بموافقتك." % (topic, topic))
+
+def _unknown_fallback(message, deadline=None, conversation_id=None):
+    """Returns a provider_plan-shaped tuple, or None to keep reply."""
+    m = str(message or "")
+    if re.search(r"^(اكتب|جهز|جهّز|صمم|لخص|لخّص)\b", m.strip()) and \
+            re.search(r"منشور|مقال|عرض|رسالة|إعلان|اعلان|خطة|سيناريو|شعار|"
+                      r"محتوى|تقرير|جدول|نص|وصف|هوية|ريلز", m):
+        return (_content_fallback(m), ["مسودة عملية", "عرض للمراجعة"],
+                [], "content_fallback", 0, 0, 0.0)
+    if re.search(r"\?|؟|ايه|إيه|مين|من\s+هم|كم|كام|متى|امتى|فين|أين|"
+                 r"ليه|لماذا|ازاي|إزاي|كيف|هل|اشرح|موضوع|معلومات\s+عن", m):
+        return _current_search_answer(m, deadline=deadline,
+                                      conversation_id=conversation_id)
+    return ("مش هقف عند كده. هبدأ بثلاث خطوات: أفهم المطلوب بالظبط، "
+            "أجهز أول نسخة، وبعدين نراجعها مع بعض. قولّي بس: النتيجة "
+            "اللي عايزها موقع، منشور، بحث، ولا ربط حساب؟",
+            ["فهم المطلوب", "أول نسخة", "مراجعة"], [],
+            "unknown_fallback", 0, 0, 0.0)
+
+
 def provider_plan(message, image_base64=None, image_mime=None, file_text=None, deadline=None, conversation_id=None):
     if image_base64 and vision_configured() and _is_simple_image_question(message):
         return _fast_image_answer(message, image_base64, image_mime, deadline,
@@ -4514,7 +4588,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
     # or are task-like work for the planner.
     if not image_base64 and not references_previous_image(message) \
             and _needs_current_search(message) \
-            and not re.search(r"(?:^|\s)(?:اعمل|جهز|جهّز|أنشئ|انشئ|صمم|انشر|"
+            and not re.search(r"(?:^|\s)(?:اعمل|جهز|جهّز|أنشئ|انشئ|صمم|انشر|اكتب|لخص|لخّص|اشرح|"
                               r"ابعت|أرسل|ارسل|احذف|جدول|احفظ|نفّذ|نفذ)(?:\s|$)",
                               message):
         return _current_search_answer(message, deadline=deadline,
@@ -4661,6 +4735,14 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
                 % (reason, len(str(text2 or "")), redact(str(text2 or ""))[:300]))
         audit("provider_reask_recovered", "simple re-ask parsed after: " + reason[:300])
     reply, plan, calls = parsed
+    if not calls and not image_base64 and (
+            _BARE_REFUSAL_RE.search(str(reply or ""))
+            or (_REFUSAL_RE.search(str(reply or ""))
+                and not _NEXT_STEP_RE.search(str(reply or "")))):
+        fb = _unknown_fallback(message, deadline=deadline,
+                               conversation_id=conversation_id)
+        if fb is not None:
+            return fb
     if vision_analysis and _wants_explicit_search(message):
         queries = vision_search_queries(vision_analysis, message)
         if queries:
@@ -4944,6 +5026,11 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
     elif re.search(r"(محظور|ممنوع).{0,60}(رئيس|رؤساء)|(رئيس|رؤساء).{0,60}(محظور|ممنوع)", _m) \
             and not re.search(r"مذكرات|محكمة جنائية|icc", _m, re.I):
         _direct = "تقصد رؤساء الدول اللي عليهم مذكرات اعتقال دولية وممنوعين من السفر؟"
+        save_pending_question(message, _direct, conversation_id)
+    elif re.match(r"\s*(?:اعمل|جهز|جهّز|نفّذ|نفذ|ساعدني|ساعدنى)\s*"
+                  r"(?:الحاجة|الحاجه|ده|دي|كده|بقى)?\s*\d*\s*[.!؟?]*\s*$", _m):
+        _direct = ("تقصد أعمل إيه بالظبط: موقع أعرضه قدامك، منشور أو نص "
+                   "أجهزه، بحث بمصادر، ولا ربط حساب أعلّمك خطواته؟")
         save_pending_question(message, _direct, conversation_id)
     elif re.match(r"\s*(?:احفظ|تذكّر|تذكر|علّم نفسك|علم نفسك)\b", _m):
         _direct = _memory_teach(_m) or "قولّي المعلومة بصيغة واضحة وأنا أحفظها."
