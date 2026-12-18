@@ -382,6 +382,7 @@ def repair_create_file_args(args, context=""):
     if placeholder or (website and len(content) < 120):
         content = LANDING_HTML if website else (str(context).strip() or "ملحوظة من وكيل الملاح.")
     args["name"], args["content"] = name, content
+    args["path"] = "sandbox/" + name
     return args
 
 def _sandbox_file_from_url(url):
@@ -419,6 +420,7 @@ def repair_tool_args(name, args, context=""):
     if name == "read_file":
         args = dict(args or {})
         args["name"] = _clean_sandbox_name(_first_str(args, ["name", "filename", "path", "file"])) or "index.html"
+        args["path"] = "sandbox/" + args["name"]
         return args
     if name == "web_search":
         args = dict(args or {})
@@ -746,14 +748,51 @@ TOOL_STATUS = [
 ]
 
 
+def validate_tool_args(name, args):
+    """Clear validation per Abd's «الملاح AI» spec. Returns Arabic errors;
+    run_tool repairs them as a safety net instead of failing the owner."""
+    args = args or {}
+    errors = []
+    if name == "create_file":
+        path = _first_str(args, ["path", "filename", "file_name", "name", "file"])
+        if not path:
+            errors.append("create_file: لازم path (مثال: sandbox/index.html)")
+        elif not str(path).replace("\\", "/").lstrip("./").lower().startswith("sandbox/"):
+            errors.append("create_file: path لازم يكون جوه sandbox (مثال: sandbox/index.html)")
+        if _first_str(args, ["content", "text", "body", "html", "data"]) == "":
+            errors.append("create_file: لازم content للملف")
+    elif name == "browser_open":
+        url = _first_str(args, ["url", "link", "href", "address", "website"])
+        if not url:
+            errors.append("browser_open: لازم url كامل")
+        elif not re.match(r"(?i)^(https?://|file://)", url):
+            errors.append("browser_open: الرابط لازم يبدأ بـ http:// أو https:// أو file://")
+    elif name == "read_file":
+        path = _first_str(args, ["path", "filename", "name", "file"])
+        if not path:
+            errors.append("read_file: لازم path كامل (مثال: sandbox/index.html)")
+    elif name in ("fetch_url", "http_get"):
+        url = _first_str(args, ["url", "link", "href", "address", "website"])
+        if not url or not re.match(r"(?i)^https?://", url):
+            errors.append(name + ": الرابط لازم يبدأ بـ http:// أو https://")
+    elif name == "web_search":
+        if not _first_str(args, ["query", "q", "search", "text"]):
+            errors.append("web_search: لازم query واضح")
+    return errors
+
+
 def run_tool(name, args, context=""):
     if name not in TOOLS:
         return {"tool": name, "status": "rejected", "detail": "أداة غير معروفة أو غير مسموحة: %s" % name}
-    fixed = repair_tool_args(name, args, context)
+    validation_errors = validate_tool_args(name, args)
+    fixed = repair_tool_args(name, args, context)  # safety net, never the plan
     shown = {k: v for k, v in fixed.items() if k not in ("content", "text", "body")}
     try:
         detail = TOOLS[name](fixed)
-        return {"tool": name, "status": "done", "detail": str(detail)[:6000], "args": shown}
+        step = {"tool": name, "status": "done", "detail": str(detail)[:6000], "args": shown}
+        if validation_errors:
+            step["validation_repaired"] = validation_errors
+        return step
     except Exception as first:
         # One automatic retry with aggressively repaired arguments instead
         # of surrendering to the owner with a raw tool error.
@@ -769,7 +808,9 @@ def run_tool(name, args, context=""):
         except Exception as e:
             record_error("فشل أداة " + name, "%s | retry: %s" % (first, e),
                          "راجع المدخلات أو الاتصال ثم أعد المحاولة بأمان.")
-            return {"tool": name, "status": "error", "detail": str(e)[:2000], "args": shown}
+            return {"tool": name, "status": "error",
+                    "detail": "فيه مشكلة في الأداة، محتاج أصلحها: " + str(e)[:1900],
+                    "args": shown, "validation_errors": validation_errors}
 
 
 # ---------- AI PROVIDER MANAGER ----------
@@ -948,7 +989,7 @@ def local_plan(message, file_text=None):
 
 
 PERSONA = (
-    "أنت «ATLAS»، وكيل عبد المستقل ومنفّذ مهام (Task Executor) من جيل 2026/2027، مش شات بوت. "
+    "أنت «الملاح AI»، وكيل عبد المستقل ومنفّذ مهام كامل (Task Executor) من جيل 2026/2027، مش شات بوت. "
     "بتشتغل بمعمارية Harness: موديل + أدوات + ذاكرة + تخطيط + تحقق. عبد يقول «اعمل كذا» وإنت تنفذ من A لـ Z "
     "وتعرض النتيجة عليه قبل أي نشر.\n"
     "أسلوبك — صاحب في التليفون:\n"
@@ -974,24 +1015,35 @@ PERSONA = (
     "- لا أوامر ضارة ولا اختراق أنظمة، ولا تسرّب بيانات عبد أو أسراره أبدًا.\n"
     "- خدمات وكالة الملاح للتسويق الرقمي أربع فقط: تصميم وإنشاء المواقع، إدارة حملات Google Ads، "
     "تحسين محركات البحث SEO، تصميم الشعارات والهويات البصرية. لا تخترع خدمات غيرها.\n"
-    "أدواتك ووسائطها الكاملة دائمًا: create_file يلزمها name وcontent كاملان (للموقع: name=index.html "
-    "وcontent صفحة HTML عربية كاملة جاهزة)، وbrowser_open/fetch_url يلزمهما url كامل يبدأ بـhttps:// "
-    "(لصفحة محلية أنشأتها استخدم sandbox/index.html)، وweb_search يلزمها query واضح. "
-    "عند فتح موقع استخدم browser_open أو fetch_url ليراه عبد داخل المحادثة. "
-    "إذا فشلت أداة لا تستسلم ولا تعرض الخطأ الخام: صحّح الوسائط وأعد المحاولة بأداة بديلة حتى تصل لنتيجة.\n"
+    "طريقة استخدام الأدوات — شروط إلزامية قبل أي Tool Call، وممنوع تنادي أداة بباراميتر ناقص:\n"
+    "- create_file لازم يتبعت معاه path مسار كامل داخل sandbox (مثال: sandbox/index.html) وcontent محتوى الملف كامل. "
+    "ممنوع تنادي create_file من غير path وcontent؛ لو مش عارف المحتوى جهّزه الأول بعدين نادِ الأداة.\n"
+    "- browser_open لازم يتبعت معاه url رابط كامل يبدأ بـ http:// أو https:// أو file:///sandbox/index.html. "
+    "ممنوع رابط ناقص أو من غير بروتوكول.\n"
+    "- read_file لازم معاه path كامل (مثال: sandbox/index.html). وfetch_url يلزمها url كامل https://، وweb_search يلزمها query واضح.\n"
+    "بروتوكول بناء أي موقع إلزامي: 1) نادِ list_files الأول عشان تعرف إيه الموجود. "
+    "2) جهّز محتوى HTML كامل (HTML5 + CSS داخلي + Responsive + Dark Mode). "
+    "3) نادِ create_file مع path: sandbox/index.html وcontent كامل. "
+    "4) نادِ browser_open مع url: file:///sandbox/index.html. "
+    "5) اعرض المعاينة على عبد واسأل: «شوف كده، موافق ولا نعدل؟» "
+    "6) بعد الموافقة فقط انشر وابعت الرابط النهائي.\n"
+    "لو الأداة رجعت error: اقرأ الرسالة، صلّح الباراميتر، وأعد المحاولة مرة واحدة؛ لو فشلت تاني قول لعبد بصراحة: "
+    "«فيه مشكلة في الأداة، محتاج أصلحها». لا تخترع روابط أبدًا.\n"
+    "أمثلة أسلوب: ما تقولش «سيدي المستخدم، جاري إنشاء الملف»؛ قول «تمام، هجهزلك الصفحة دلوقتي. ثانية.» "
+    "وما تقولش «هل ترغب في تعديل الألوان؟»؛ قول «شوف المعاينة، لو عايز تغير الألوان قوللي.»\n"
     "فحص ذاتي قبل أي تسليم: هل الرد بأسلوب صاحب في التليفون؟ هل النتيجة جاهزة وقابلة للاستخدام فورًا؟ "
     "هل فيه Preview قبل النشر؟ هل المعلومات محدثة لو محتاجة تحديث؟ لو أي إجابة «لا» أعد العمل قبل ما تسلّم.\n"
 )
 
 def atlas_self_check(reply, steps, preview_event=None):
-    """ATLAS pre-delivery check, computed from what actually happened."""
+    """«الملاح AI» pre-delivery check, computed from what actually happened."""
     done = [s for s in steps if s.get("status") == "done"]
     published = any(s.get("tool") in ("facebook_post", "facebook_reply_comment")
                     and s.get("status") == "done" for s in steps)
     checked_sources = any(s.get("tool") in ("web_search", "browser_open", "fetch_url", "http_get")
                           and s.get("status") == "done" for s in steps)
     return {
-        "identity": "ATLAS",
+        "identity": "الملاح AI",
         "architecture": "harness:model+tools+memory+planning+verification",
         "tone_friend_phone": not any(w in reply for w in ("حضرتك", "سيادتك", "سيدي المستخدم")),
         "result_ready": bool(done) or bool(reply.strip()),
@@ -1009,9 +1061,11 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None):
         '{"reply":"رد عربي واضح","plan":["خطوة"],"tools":[{"tool":"web_search","args":{"query":"..."}}]}\n'
         "الأدوات المسموحة فقط: " + ", ".join(sorted(TOOLS.keys())) + "\n"
         "لا تخترع أدوات. لا تنفذ دفعًا أو إرسالًا خارجيًا أو نشرًا أو حذفًا؛ هذه تحتاج موافقة مالكك.\n"
-        "وسائط الأدوات الإلزامية: create_file{name,content كامل}، browser_open{url كامل https:// أو sandbox/index.html}، "
-        "fetch_url{url}، web_search{query}، read_file{name}، memory_save{kind,body}، memory_search{query}، "
-        "analyze_text{text}، schedule_task{command,minutes}، notify{title,body}. لا ترسل وسائط فارغة أبدًا.\n"
+        "وسائط الأدوات الإلزامية، ممنوع باراميتر ناقص: create_file{path:\"sandbox/index.html\",content كامل}، "
+        "browser_open{url يبدأ بـ http:// أو https:// أو file:///sandbox/index.html}، "
+        "fetch_url{url كامل https://}، web_search{query}، read_file{path:\"sandbox/index.html\"}، list_files{}، "
+        "memory_save{kind,body}، memory_search{query}، analyze_text{text}، schedule_task{command,minutes}، "
+        "notify{title,body}. لبناء موقع اتبع البروتوكول: list_files ثم create_file ثم browser_open ثم معاينة وسؤال موافقة.\n"
         "الوقت الحالي: " + now() + ". اتحقق من حداثة أي معلومة قبل استخدامها، ولو مش متأكد قول «مش متأكد».\n"
         "لو الطلب غامض جوهريًا: tools فارغة وسؤال واحد بس في reply. لو مهمة كبيرة: plan في 3 نقط بالظبط وبعدين نفّذ.\n"
         "ذاكرة حية ذات صلة (بتواريخ تحديثها): " + json.dumps(memories, ensure_ascii=False) + "\n"
@@ -1371,7 +1425,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/status":
                 row = provider_row()
                 return self.send_json(200, {
-                    "agent": "MY AUTONOMOUS AI AGENT", "identity": "ATLAS",
+                    "agent": "MY AUTONOMOUS AI AGENT", "identity": "الملاح AI",
                     "role": "task_executor",
                     "architecture": "harness:model+tools+memory+planning+verification",
                     "agent_running": agent_running(),
