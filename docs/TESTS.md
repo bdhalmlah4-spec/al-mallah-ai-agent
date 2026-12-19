@@ -1,0 +1,22 @@
+# MADAR AI brain upgrade: test record
+
+Run against the local server (same code as deployed) with `tests/`. Model: deepseek-flash.
+
+## Passed
+- (a) Browser task, planned, executed, verified live (`tests/browser_client.py`, headless Chromium against `tests/site`).
+  Goal "accept cookies, search lamp, open Nimbus Desk Lamp, add to wishlist": 5 steps, each verified, done with page quote "Added to wishlist: Nimbus Desk Lamp".
+  Final action "place the order": server returned `needs_approval` before clicking; after approval it clicked once and finished quoting "ORDER PLACED".
+  Impossible goal ("Gift wrap"): replanned (search, navigate, scroll), stopped at the 15-step limit with an honest report.
+- (b) Thinking: bakery comparison request produced a plan, research, verify pass that replaced a non-answer draft, and a full table, recommendation, 14-day plan, risks. The follow-up about day 3 used the earlier context. Arabic (Egyptian) request answered in dialect with a plan.
+- (c) Video: vague request got a spec question (no task). After the specs reply, a task rendered a 36.7 s, 540x960, 5-scene video with synthetic voice and generated music; audio mean -18.4 dB, frames checked, mp4 downloaded.
+- (d) Background: task queued, client disconnected 120 s, on reconnect `/api/notifications` listed it done and the chat held the cited result.
+
+## Failed / fixed during testing
+- Order button clicked twice (fixed with `finals_done`). Reasoning model truncated JSON (raised max_tokens). Analysis requests popped a browser (tool filter). Video render hung (zoompan loop) and audio check misread -0.0 dB (both fixed).
+
+## Not tested / limits
+- Real mobile app: not in this repo; eyes and hands proven only with the reference Playwright client. The app must send the new snapshot fields and call `POST /api/browser/step`.
+- Push notifications: not implemented server-side; only `/api/notifications` and the chat message.
+- Video: motion graphics, espeak-ng synthetic voice, not live footage. Length can exceed the requested 30 s (36.7 s).
+- `recent_research` returned 0 results in some runs; the agent disclosed it. Not investigated.
+- Google sign-in not re-tested after the changes (needs a real Google token).

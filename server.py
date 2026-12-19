@@ -478,6 +478,9 @@ class Database:
             bcols = {r[1] for r in self.conn.execute("PRAGMA table_info(browser_state)")}
             if "account_name" not in bcols:
                 self.conn.execute("ALTER TABLE browser_state ADD COLUMN account_name TEXT")
+            for col in ("goal_json", "page_json", "elements_json"):
+                if col not in bcols:
+                    self.conn.execute(f"ALTER TABLE browser_state ADD COLUMN {col} TEXT")
 
     def execute(self, sql: str, params: tuple = ()) -> int:
         with self.lock:
@@ -1431,6 +1434,11 @@ WORK_INTENT_RE = re.compile(
 # A pure question ("how do I...?") is not a work order; a work verb is.
 QUESTION_ONLY_RE = re.compile(r"^\s*(ازاي|إزاي|كيف|ليه|لماذا|ايه|إيه|ما هو|ما هي|how|why|what|when|where)\b", re.I)
 
+BACKGROUND_RE = re.compile(
+    r"(في الخلفية|بالخلفية|وانا مش موجود|وأنا مش موجود|لما تخلص|أول ما تخلص|ابلغني|نبهني|إشعار|اشعار|"
+    r"in the background|while i(?:'m| am) away|notify me|let me know when|when (?:it(?:'s| is)|you(?:'re| are)) done|take your time and)", re.I)
+
+
 def is_work_request(text: str) -> bool:
     t = (text or "").strip()
     if len(t) < 8 or not WORK_INTENT_RE.search(t):
@@ -1533,6 +1541,8 @@ class TurnContext:
     searches: int = 0
     lang: str = "en"
     user_text: str = ""
+    thinking: Optional[dict] = None
+    pending_video: Optional[dict] = None
 
     def record(self, name: str, ok: bool, detail: str = "", proves: Optional[str] = None, **extra: Any) -> None:
         entry = {"name": name, "ok": bool(ok), "detail": redact(detail)[:300]}
@@ -1619,6 +1629,10 @@ def build_system_prompt(user: dict, mode: str, lang: str = "en") -> str:
         "LIVE PAGE: when a live browser page snapshot is provided in this turn, that IS the page open in front of the user inside the conversation right now — you read it yourself. Answer from its actual text/links. NEVER say the browser/session/page is not visible to you, never ask the user to type or screenshot what is on it. If the snapshot does not contain the answer, say what you did read and that you will open the relevant section inside the same browser.",
         "BROWSER: you HAVE a real browser inside the conversation. If the user asks to open a browser, Google, or any site, or to search/do something on a website, you MUST call open_browser in this reply; the app opens the page in front of the user and you work in it yourself (search, open results, click, fill non-secret fields) and report back. NEVER say you have no browser tool, never give manual steps instead.",
         "Style: answer directly and concisely. No filler, no preamble, no restating the question.",
+        "THINKING: for any non-trivial request work as Understand, Plan, Act, Verify, Replan: state the plan in one short line, execute it, check each result against the goal, and when a step fails change approach instead of repeating it or stopping. Use the conversation context (earlier turns, memories) and answer in the user's language and dialect with deep, precise, practical content and no invented facts.",
+        "JUDGMENT: ask a question only when the answer changes the outcome (for example video length, format, voice, style); when the user has no spec, propose concrete options with a recommended default; otherwise decide and execute. Never start with manual instructions, links or proposals when you can do the work yourself. Final actions (send, publish, buy, pay, delete) need the user's explicit approval first, then you execute and verify the result is visible.",
+        "CONTEXT: when the user refers to something said earlier (my plan, that option, the file) it must exist in the conversation above; if it does not, say plainly that it is not there and ask for it or redo it, never invent it.",
+        "HONESTY: never claim a login, link, publish, learning or completion without verified evidence from a tool or the page itself. State limits plainly and give the practical alternative. Video limits: you produce motion-graphics scenes with synthetic voice-over and generated music, not live footage or studio voices.",
         "Rules:",
         "1. If an image analysis is provided, read it first and base your answer on it.",
         "2. Hypothetical, planning, or 'what if' questions: answer directly with a concrete plan. Do not search.",
@@ -1662,6 +1676,116 @@ def load_history(user_id: str, conv_id: str) -> list[dict]:
 
 def format_results_for_model(numbered: list[dict]) -> str:
     return "\n".join(f"[{s['n']}] {s['title']} ({s['url']}): {s['snippet']}" for s in numbered)
+
+
+# ---------------------------------------------------------------------------
+# Thinking core: Understand -> Plan -> Act -> Verify -> Replan
+# ---------------------------------------------------------------------------
+
+TRIVIAL_RE = re.compile(
+    r"^\s*(hi|hello|hey|thanks?|thank you|ok(?:ay)?|مرحبا|مرحبًا|اهلا|أهلا|السلام عليكم|شكرا|شكراً|تمام|ازيك|إزيك|صباح الخير|مساء الخير)\b[\s!.؟?،,]*$",
+    re.I)
+
+
+def needs_thinking(text: str) -> bool:
+    """Non-trivial = long, a work order, a planning ask or several questions."""
+    t = (text or "").strip()
+    if len(t) < 25 or TRIVIAL_RE.match(t):
+        return False
+    return (len(t) >= 60 or bool(WORK_INTENT_RE.search(t)) or bool(PLAN_RE.search(t))
+            or (t.count("?") + t.count("؟")) >= 2)
+
+
+THINK_SYSTEM = (
+    "You are the planning core of MADAR AI. Read the conversation and the user's latest request. "
+    "Reply ONLY with JSON: {\"understand\": one sentence: what the user really wants and why, "
+    "\"goal\": the concrete outcome, \"plan\": [2 to 5 concrete steps, each under 120 characters], "
+    "\"success\": [1 to 3 checkable criteria the final answer must meet], "
+    "\"assumptions\": [defaults you will use for anything unspecified], "
+    "\"ask\": null, or ONE question only if the answer would materially change the outcome and cannot be assumed}. "
+    "Use the user's language and dialect. Never invent facts, numbers or sources.")
+
+
+async def think_pass(ctx: "TurnContext", history: list[dict]) -> Optional[dict]:
+    convo = [m for m in history if m.get("role") in ("user", "assistant")][-8:]
+    try:
+        msg = await llm_call([{"role": "system", "content": THINK_SYSTEM}] + convo,
+                             max_tokens=1800, temperature=0.2, json_mode=True)
+    except ProviderError as exc:
+        ctx.record("think", False, exc.why)
+        return None
+    data = parse_json_object(msg.get("content") or "")
+    if not data or not isinstance(data.get("plan"), list) or not data["plan"]:
+        ctx.record("think", False, "planner returned no plan")
+        return None
+    data["plan"] = [str(x)[:200] for x in data["plan"]][:5]
+    data["success"] = [str(x)[:200] for x in (data.get("success") or [])][:3]
+    data["assumptions"] = [str(x)[:200] for x in (data.get("assumptions") or [])][:4]
+    ask = data.get("ask")
+    data["ask"] = str(ask)[:300] if ask else None
+    ctx.thinking = data
+    ctx.record("think", True, f"plan of {len(data['plan'])} steps", proves="plan_made")
+    return data
+
+
+def thinking_note(think: dict, lang: str) -> str:
+    label = "الخطة:" if lang == "ar" else "Plan:"
+    lines = [
+        "THINKING CORE (internal, follow it): ",
+        f"Understanding: {think.get('understand', '')}",
+        f"Goal: {think.get('goal', '')}",
+        "Plan: " + " | ".join(f"{i + 1}) {s}" for i, s in enumerate(think["plan"])),
+        "Success criteria: " + " | ".join(think.get("success") or ["answer fully and precisely"]),
+    ]
+    if think.get("assumptions"):
+        lines.append("Assumptions to state briefly: " + " | ".join(think["assumptions"]))
+    lines.append(
+        f"Reply format: start with one short line '{label}' naming the steps (max 2 lines), then EXECUTE the plan in this same "
+        "reply and deliver the finished result (use tools now when a step needs them). Deep, precise, practical; no filler; "
+        "no invented facts. If a step fails, change approach instead of repeating it.")
+    if think.get("ask"):
+        lines.append(
+            "This question changes the outcome: after the plan line ask exactly this ONE question and offer 2-3 concrete options "
+            f"with your recommended default: {think['ask']}")
+    return "\n".join(lines)
+
+
+VERIFY_SYSTEM = (
+    "You are the verifier of MADAR AI. Compare DRAFT with GOAL and SUCCESS criteria. Reply ONLY JSON: "
+    "{\"meets_goal\": bool, \"problems\": [short strings], \"revised\": string or null}. "
+    "meets_goal is false if: the draft ignores part of the request; is in the wrong language or dialect; contains filler; "
+    "states an action was done that TOOLS does not show as ok; invents facts, numbers or sources; or stops at a promise. "
+    "When false, put the full corrected reply in revised (same language, keep [n] citations, no invented facts). "
+    "When true, revised is null.")
+
+
+async def verify_pass(ctx: "TurnContext", draft: str) -> str:
+    think = ctx.thinking
+    if not think or len(draft) < 40 or ctx.card:
+        return draft
+    problems: list[str] = []
+    if ctx.lang == "ar" and not ARABIC_RE.search(draft):
+        problems.append("reply is not in Arabic")
+    tools = [f"{t['name']}={'ok' if t['ok'] else 'FAILED'}" for t in ctx.tools_used]
+    try:
+        msg = await llm_call(
+            [{"role": "system", "content": VERIFY_SYSTEM},
+             {"role": "user", "content": json.dumps({
+                 "goal": think.get("goal"), "success": think.get("success"),
+                 "language": ctx.lang, "TOOLS": tools, "known_problems": problems,
+                 "DRAFT": draft[:5000]}, ensure_ascii=False)}],
+            max_tokens=3500, temperature=0.1, json_mode=True)
+    except ProviderError as exc:
+        ctx.record("verify", False, exc.why)
+        return draft
+    data = parse_json_object(msg.get("content") or "") or {}
+    revised = str(data.get("revised") or "").strip()
+    if data.get("meets_goal") is False and len(revised) >= 40:
+        ctx.record("verify", True, "draft failed check, replaced: " + "; ".join(str(p) for p in (data.get("problems") or problems))[:200],
+                   proves="verified_revised")
+        return revised
+    ctx.record("verify", True, "draft met the goal", proves="verified")
+    return draft
 
 
 async def dispatch_tool(ctx: TurnContext, name: str, args: dict) -> dict:
@@ -1955,7 +2079,15 @@ async def run_agent(ctx: TurnContext, extra_context: list[str]) -> str:
             ctx.record("web_search", False, why)
             messages.append({"role": "system", "content": "Web search could not be completed this time. Tell the user in one short human sentence (no technical details), then answer from general knowledge clearly labelled as possibly out of date."})
 
+    if needs_thinking(ctx.user_text):
+        think = await think_pass(ctx, messages)
+        if think:
+            messages.append({"role": "system", "content": thinking_note(think, ctx.lang)})
+
     tools = tool_specs(ctx.mode)
+    if not re.search(r"(browser|متصفح|google|جوجل|قوقل|website|web ?site|\bsite\b|موقع|صفحة|https?://|www\.|\.com\b|افتح|\bopen\b|ادخل|log ?in|sign ?in|سجل|link|اربط|حساب|account)", ctx.user_text or "", re.I):
+        # Never pop a browser for a thinking/analysis request that names no site.
+        tools = [t for t in tools if t["function"]["name"] not in ("open_browser", "link_platform")]
     nudged = False
     final_text = ""
     for step in range(MAX_AGENT_STEPS):
@@ -1987,6 +2119,13 @@ async def run_agent(ctx: TurnContext, extra_context: list[str]) -> str:
                 messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": json.dumps(result)[:6000]})
             for call in tool_calls[4:]:
                 messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": json.dumps({"ok": False, "why": "too many tool calls in one step"})})
+            failed_now = [t for t in ctx.tools_used[-len(tool_calls[:4]):] if not t["ok"]]
+            if failed_now and step < MAX_AGENT_STEPS - 1:
+                # Replan: a failed step must change the approach, not repeat or stop.
+                messages.append({"role": "system", "content": (
+                    "[MADAR replan] These steps failed: " + "; ".join(f"{t['name']}: {t['detail']}" for t in failed_now)[:400]
+                    + ". Do NOT repeat the same call with the same input. Choose a different tool, query or method that still reaches the goal; "
+                    "if no other route exists, say exactly what failed and the practical alternative.")})
             continue
         final_text = (msg.get("content") or "").strip()
         if PROMISE_RE.search(final_text) and not ctx.tasks and not ctx.card and not nudged and step < MAX_AGENT_STEPS - 1:
@@ -2010,6 +2149,7 @@ async def run_agent(ctx: TurnContext, extra_context: list[str]) -> str:
         final_text = ("ما طلعش مني رد واضح. ابعت تاني بصياغة أبسط وأنا أجاوب على طول."
                       if ctx.lang == "ar" else
                       "I did not produce a clear answer. Send it again more simply and I will answer right away.")
+    final_text = await verify_pass(ctx, final_text)
     if PROMISE_RE.search(final_text) and not ctx.tasks and not ctx.card:
         final_text += "\n\n[Note from MADAR: no action was started for that statement. Ask again and it will be run now.]"
     return final_text
@@ -2024,6 +2164,10 @@ def finalize_reply(ctx: TurnContext, text: str) -> tuple[str, str]:
     text = redact(text)
     message_id = new_id("msg")
     meta = {"mode": ctx.mode, "tools_used": ctx.tools_used, "sources": ctx.sources, "card": ctx.card, "tasks": ctx.tasks, "media": ctx.media}
+    if ctx.pending_video:
+        meta["pending_video"] = ctx.pending_video
+    if ctx.thinking:
+        meta["thinking"] = {k: ctx.thinking.get(k) for k in ("goal", "plan", "success")}
     db.execute(
         "INSERT INTO messages (id, conversation_id, user_id, role, content, meta, created_at) VALUES (?,?,?,?,?,?,?)",
         (message_id, ctx.conv_id, ctx.user["id"], "assistant", text, json.dumps(meta), now()),
@@ -4382,7 +4526,7 @@ def _video_font(bold: bool = False) -> Optional[str]:
 
 
 def _render_scene_image(text: str, index: int, width: int, height: int,
-                        out_path: str) -> None:
+                        out_path: str, total_scenes: int = 1) -> None:
     from PIL import Image, ImageDraw, ImageFont
     palettes = [((13, 13, 24), (124, 92, 252)), ((10, 20, 32), (56, 169, 224)),
                 ((22, 12, 32), (236, 72, 153)), ((8, 26, 24), (52, 199, 123)),
@@ -4437,6 +4581,13 @@ def _render_scene_image(text: str, index: int, width: int, height: int,
             draw.text((width / 2, y), line, font=font, fill=(240, 240, 248),
                       anchor="ma", align="center")
         y += line_h
+    # progress segments (which scene of how many) + scene badge
+    n = max(total_scenes, 1)
+    bar_w = (width * 0.84) / n
+    for k in range(n):
+        x0 = width * 0.08 + k * bar_w
+        draw.rounded_rectangle([x0 + 4, height * 0.095, x0 + bar_w - 4, height * 0.095 + max(6, height * 0.006)],
+                               radius=4, fill=(accent + (255,)) if k <= index else (255, 255, 255, 60))
     latin = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
     footer_font = (ImageFont.truetype(latin, int(size * 0.7))
                    if os.path.exists(latin) else font)
@@ -4486,55 +4637,195 @@ def _synth_music_wav(path: str, total_seconds: int) -> None:
         wf.writeframes(bytes(frames))
 
 
-def create_video_file(title: str, scenes: list[str],
-                      seconds_each: int = 3, vertical: bool = True) -> dict:
+# --- Video: spec parsing, voice-over, motion scenes, music, verified output ---
+
+DECIDE_RE = re.compile(
+    r"(اختار(?:ي)? (?:انت|إنت|أنت)|اختار لي|قرر(?:ي)? (?:انت|إنت|أنت)|أي حاجة|اي حاجة|مش فارق|سيبها عليك|على ذوقك|"
+    r"you (?:choose|decide|pick)|decide for me|choose for me|surprise me|your call|up to you|defaults?|go ahead|\bgo\b|نفذ|نفّذ|ابدأ|يلا)", re.I)
+DURATION_RE = re.compile(r"(\d{1,3})\s*(?:ث|ثانية|ثواني|sec(?:ond)?s?|s\b)|(\d{1,2})\s*(?:د|دقيقة|دقايق|min(?:ute)?s?)", re.I)
+
+
+def parse_video_spec(text: str) -> dict:
+    t = text or ""
+    spec: dict[str, Any] = {"duration": None, "vertical": None, "voice": None, "style": None, "topic": True}
+    m = DURATION_RE.search(t)
+    if m:
+        spec["duration"] = int(m.group(1)) if m.group(1) else int(m.group(2)) * 60
+    if re.search(r"(tiktok|تيك ?توك|reel|ريلز|shorts?|شورتس|عمودي|vertical|9:16|سناب|snap)", t, re.I):
+        spec["vertical"] = True
+    elif re.search(r"(youtube|يوتيوب|أفقي|افقي|horizontal|landscape|16:9)", t, re.I):
+        spec["vertical"] = False
+    if re.search(r"(بدون صوت|no voice|silent|music only|موسيقى فقط)", t, re.I):
+        spec["voice"] = False
+    elif re.search(r"(صوت|تعليق|voice|narrat|speak|بصوت)", t, re.I):
+        spec["voice"] = True
+    if re.search(r"(هادي|calm|حماس|energetic|فخم|luxury|بسيط|minimal|كوميد|fun|احترافي|professional|corporate|cinematic|سينمائي|modern|عصري)", t, re.I):
+        spec["style"] = True
+    return spec
+
+
+def video_missing_specs(text: str) -> list[str]:
+    """What the user did not say and that changes the video materially."""
+    if DECIDE_RE.search(text or ""):
+        return []
+    spec = parse_video_spec(text)
+    body = VIDEO_VERB_RE.sub(" ", VIDEO_NOUN_RE.sub(" ", text or ""))
+    words = [w for w in re.split(r"\s+", body) if len(w) > 2]
+    missing: list[str] = []
+    if len(words) < 3:
+        missing.append("topic")
+    if spec["duration"] is None:
+        missing.append("duration")
+    if spec["vertical"] is None:
+        missing.append("format")
+    if spec["voice"] is None:
+        missing.append("voice")
+    if spec["style"] is None:
+        missing.append("style")
+    # Ask only when it changes the outcome: no topic, or two or more open choices.
+    return missing if ("topic" in missing or len(missing) >= 3) else []
+
+
+def video_spec_question(lang: str, missing: list[str]) -> str:
+    if lang == "ar":
+        head = "قبل ما أبدأ محتاج أحسم نقط بتغيّر الفيديو نفسه. "
+        if "topic" in missing:
+            head += "أهمها: الفيديو عن إيه بالظبط ومين الجمهور؟ "
+        return (head + "ده اقتراحي لو مفيش عندك تفضيل:\n"
+                "1) المدة: 30 ثانية\n2) الشكل: عمودي 9:16 للريلز/تيك توك\n"
+                "3) الصوت: تعليق صوتي بالعربي + موسيقى هادية تحت الصوت\n"
+                "4) الستايل: داكن عصري بنص واضح وحركة سلسة\n"
+                "اكتب «ابدأ» وأنفّذ المقترح كما هو، أو غيّر أي نقطة (مثلًا: 15 ثانية، أفقي، من غير صوت).")
+    head = "Before I render, a few choices change the video itself. "
+    if "topic" in missing:
+        head += "Most important: what exactly is it about, and who is it for? "
+    return (head + "My proposal if you have no preference:\n"
+            "1) Length: 30 seconds\n2) Format: vertical 9:16 for Reels/TikTok\n"
+            "3) Sound: English voice-over + soft music under it\n"
+            "4) Style: modern dark look, clear text, smooth motion\n"
+            "Say \"go\" and I render this as is, or change any item (for example: 15 seconds, horizontal, no voice).")
+
+
+def pending_video_request(conv_id: str, user_id: str) -> Optional[str]:
+    row = db.one("SELECT meta, created_at FROM messages WHERE conversation_id=? AND user_id=? AND role='assistant' ORDER BY created_at DESC LIMIT 1",
+                 (conv_id, user_id))
+    if not row or now() - row["created_at"] > 3600:
+        return None
+    try:
+        meta = json.loads(row["meta"] or "{}")
+    except ValueError:
+        return None
+    pv = meta.get("pending_video")
+    return str(pv.get("request"))[:1500] if isinstance(pv, dict) and pv.get("request") else None
+
+
+def synth_voice(text: str, lang: str, out_wav: str) -> Optional[float]:
+    """Narration with espeak-ng (offline). Returns seconds, or None when the engine is unavailable."""
+    exe = shutil.which("espeak-ng") or shutil.which("espeak")
+    if not exe or not text.strip():
+        return None
+    voice = "ar" if lang == "ar" else "en-us"
+    try:
+        proc = subprocess.run([exe, "-v", voice, "-s", "150" if lang != "ar" else "135", "-p", "45", "-a", "180",
+                               "-w", out_wav, text[:400]], capture_output=True, text=True, timeout=40)
+        if proc.returncode != 0 or not os.path.exists(out_wav):
+            return None
+        import wave
+        with wave.open(out_wav, "rb") as wf:
+            return wf.getnframes() / float(wf.getframerate())
+    except Exception as exc:
+        log_error("tts", exc)
+        return None
+
+
+def _concat_voice(parts: list[tuple[str, float]], out_path: str) -> None:
+    """Join narration clips on one timeline: each scene's clip starts at its scene start."""
+    import wave
+    sr = 22050
+    pcm = bytearray()
+    for wav_path, scene_len in parts:
+        need = int(scene_len * sr) * 2
+        chunk = b""
+        if wav_path and os.path.exists(wav_path):
+            with wave.open(wav_path, "rb") as wf:
+                if wf.getframerate() != sr or wf.getnchannels() != 1:
+                    chunk = b""
+                else:
+                    chunk = wf.readframes(wf.getnframes())
+        lead = int(0.25 * sr) * 2
+        piece = b"\x00" * lead + chunk
+        piece = piece[:need] + b"\x00" * max(0, need - len(piece))
+        pcm += piece
+    with wave.open(out_path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(bytes(pcm))
+
+
+def create_video_file(title: str, scenes: list, seconds_each: int = 3, vertical: bool = True,
+                      lang: str = "en", voice: bool = True) -> dict:
     try:
         import PIL  # noqa: F401
     except Exception:
-        raise ProviderError("video", "image rendering library is not installed",
-                            "server deployment with video support")
+        raise ProviderError("video", "image rendering library is not installed", "server deployment with video support")
     ffmpeg = shutil.which("ffmpeg")
     ffprobe = shutil.which("ffprobe")
     if not ffmpeg:
-        raise ProviderError("video", "ffmpeg is not installed on the server",
-                            "server deployment with ffmpeg")
-    scenes = [re.sub(r"\s+", " ", str(x)).strip()[:160]
-              for x in scenes if str(x).strip()][:6]
-    if any(ARABIC_RE.search(x) for x in scenes) and not _font_renders_arabic(_video_font(bold=True)):
-        # Never deliver tofu boxes again: fail so the task retries
-        # instead of posting a video with empty squares.
+        raise ProviderError("video", "ffmpeg is not installed on the server", "server deployment with ffmpeg")
+    items: list[dict] = []
+    for x in scenes[:10]:
+        if isinstance(x, dict):
+            txt = re.sub(r"\s+", " ", str(x.get("text", ""))).strip()[:160]
+            nar = re.sub(r"\s+", " ", str(x.get("narration", ""))).strip()[:400]
+        else:
+            txt, nar = re.sub(r"\s+", " ", str(x)).strip()[:160], ""
+        if txt:
+            items.append({"text": txt, "narration": nar})
+    if not items:
+        items = [{"text": title or "MADAR AI", "narration": ""}]
+    if any(ARABIC_RE.search(i["text"]) for i in items) and not _font_renders_arabic(_video_font(bold=True)):
         log.warning("arabic font probe failed; refusing tofu video")
-        raise ProviderError("video", "arabic font is not rendering",
-                            "a retry")
-    if not scenes:
-        scenes = [title or "MADAR AI"]
-    width, height = (540, 960) if vertical else (960, 540)  # light: 512MB plan
+        raise ProviderError("video", "arabic font is not rendering", "a retry")
+    width, height = (540, 960) if vertical else (960, 540)
     os.makedirs(MEDIA_DIR, exist_ok=True)
     media_id = new_id("vid")
     work = os.path.join(MEDIA_DIR, media_id + "_work")
     os.makedirs(work, exist_ok=True)
     out_path = os.path.join(MEDIA_DIR, media_id + ".mp4")
     try:
-        # Render scene by scene (one input at a time, 24fps, ultrafast,
-        # single thread) then concat-copy: peak memory stays tiny on the
-        # 512MB production instance instead of holding every 1080x1920
-        # zoompan stream at once, which killed the worker (raw 502).
-        total = seconds_each * len(scenes)
+        # 1) Voice-over per scene decides each scene's length.
+        durations: list[float] = []
+        voice_parts: list[tuple[str, float]] = []
+        voiced = 0
+        for i, item in enumerate(items):
+            wav = os.path.join(work, f"voice{i}.wav")
+            spoken = synth_voice(item["narration"] or item["text"], lang, wav) if voice else None
+            if spoken:
+                voiced += 1
+                # espeak output rate is 22050 mono; if not, the clip is ignored by _concat_voice
+                length = max(float(seconds_each), spoken + 0.9)
+            else:
+                length = float(seconds_each)
+                wav = ""
+            durations.append(length)
+            voice_parts.append((wav, length))
+        total = sum(durations)
+        # 2) Scenes: designed still + slow zoom + fades, rendered one at a time.
         segments: list[str] = []
-        for i, scene in enumerate(scenes):
+        for i, item in enumerate(items):
             img_path = os.path.join(work, f"scene{i}.png")
-            _render_scene_image(scene, i, width, height, img_path)
+            _render_scene_image(item["text"], i, width * 2, height * 2, img_path, total_scenes=len(items))
             seg = os.path.join(work, f"seg{i}.mp4")
-            seg_cmd = [ffmpeg, "-y", "-threads", "1", "-loop", "1",
-                       "-t", str(seconds_each), "-i", img_path,
-                       "-vf", f"scale={width}:{height},fps=24,format=yuv420p",
-                       "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
-                       "-threads", "1", "-an", seg]
-            sp = subprocess.run(seg_cmd, capture_output=True, text=True,
-                                timeout=90)
+            d = durations[i]
+            frames = int(d * 24)
+            vf = (f"zoompan=z='min(zoom+0.0007,1.10)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps=24,"
+                  f"fade=t=in:st=0:d=0.35,fade=t=out:st={max(d - 0.35, 0.1):.2f}:d=0.35,format=yuv420p")
+            sp = subprocess.run([ffmpeg, "-y", "-threads", "1", "-i", img_path,
+                                 "-vf", vf, "-frames:v", str(frames), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+                                 "-threads", "1", "-an", seg], capture_output=True, text=True, timeout=150)
             if sp.returncode != 0 or not os.path.exists(seg):
-                log.warning("ffmpeg segment failed: %s",
-                            redact((sp.stderr or "")[-400:]))
+                log.warning("ffmpeg segment failed: %s", redact((sp.stderr or "")[-400:]))
                 raise ProviderError("video", "video rendering failed", "a retry")
             segments.append(seg)
         list_path = os.path.join(work, "concat.txt")
@@ -4542,98 +4833,108 @@ def create_video_file(title: str, scenes: list[str],
             for seg in segments:
                 fh.write(f"file '{seg}'\n")
         music_path = os.path.join(work, "music.wav")
-        _synth_music_wav(music_path, total)
-        cmd = [ffmpeg, "-y", "-threads", "1",
-               "-f", "concat", "-safe", "0", "-i", list_path,
-               "-i", music_path,
-               "-map", "0:v", "-map", "1:a", "-c:v", "copy",
-               "-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "2",
-               "-movflags", "+faststart", "-t", str(total), out_path]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        _synth_music_wav(music_path, int(total) + 1)
+        cmd = [ffmpeg, "-y", "-threads", "1", "-f", "concat", "-safe", "0", "-i", list_path, "-i", music_path]
+        if voiced:
+            voice_path = os.path.join(work, "voice_all.wav")
+            _concat_voice(voice_parts, voice_path)
+            cmd += ["-i", voice_path, "-filter_complex",
+                    "[1:a]volume=0.22[m];[2:a]volume=1.6[v];[v][m]amix=inputs=2:duration=first:dropout_transition=0,volume=1.3,alimiter=limit=0.9[a]",
+                    "-map", "0:v", "-map", "[a]"]
+        else:
+            cmd += ["-map", "0:v", "-map", "1:a"]
+        cmd += ["-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+                "-movflags", "+faststart", "-t", f"{total:.2f}", out_path]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         if proc.returncode != 0 or not os.path.exists(out_path):
             log.warning("ffmpeg failed: %s", redact((proc.stderr or "")[-400:]))
             raise ProviderError("video", "video rendering failed", "a retry")
         probe: dict = {}
         if ffprobe:
-            pr = subprocess.run(
-                [ffprobe, "-v", "quiet", "-print_format", "json",
-                 "-show_format", "-show_streams", out_path],
-                capture_output=True, text=True, timeout=30)
+            pr = subprocess.run([ffprobe, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", out_path],
+                                capture_output=True, text=True, timeout=30)
             if pr.returncode == 0:
                 probe = json.loads(pr.stdout or "{}")
         fmt = probe.get("format", {})
-        vstream = next((x for x in probe.get("streams", [])
-                        if x.get("codec_type") == "video"), {})
+        vstream = next((x for x in probe.get("streams", []) if x.get("codec_type") == "video"), {})
         duration = float(fmt.get("duration") or total)
         if duration < total - 1.5:
-            raise ProviderError("video", "rendered video is shorter than planned",
-                                "a retry")
-        # Prove the audio is really audible before claiming sound:
-        # an audio stream must exist and volumedetect must show a
-        # non-silent mean/max level.
-        astream = next((x for x in probe.get("streams", [])
-                        if x.get("codec_type") == "audio"), None)
-        mean_db = max_db = None
-        vd = subprocess.run(
-            [ffmpeg, "-i", out_path, "-map", "0:a", "-af", "volumedetect",
-             "-f", "null", "-"], capture_output=True, text=True, timeout=60)
+            raise ProviderError("video", "rendered video is shorter than planned", "a retry")
+        astream = next((x for x in probe.get("streams", []) if x.get("codec_type") == "audio"), None)
+        vd = subprocess.run([ffmpeg, "-i", out_path, "-map", "0:a", "-af", "volumedetect", "-f", "null", "-"],
+                            capture_output=True, text=True, timeout=60)
         m = re.search(r"mean_volume:\s*(-?[\d.]+) dB", vd.stderr or "")
         x = re.search(r"max_volume:\s*(-?[\d.]+) dB", vd.stderr or "")
-        if m:
-            mean_db = float(m.group(1))
-        if x:
-            max_db = float(x.group(1))
-        if not astream or mean_db is None or mean_db < -45 or (max_db or -99) < -20:
-            log.warning("video audio silent: stream=%s mean=%s max=%s",
-                        bool(astream), mean_db, max_db)
-            raise ProviderError("video", "rendered video audio is silent",
-                                "a retry")
+        mean_db = float(m.group(1)) if m else None
+        max_db = float(x.group(1)) if x else None
+        if not astream or mean_db is None or mean_db < -45 or max_db is None or max_db < -20:
+            log.warning("video audio silent: stream=%s mean=%s max=%s", bool(astream), mean_db, max_db)
+            raise ProviderError("video", "rendered video audio is silent", "a retry")
+        # Visual check: sampled frames must not be blank.
+        from PIL import Image, ImageStat
+        frame_ok = True
+        for ts in (min(1.0, duration / 2), duration / 2):
+            fp = os.path.join(work, f"chk_{ts:.1f}.png")
+            subprocess.run([ffmpeg, "-y", "-ss", f"{ts:.2f}", "-i", out_path, "-frames:v", "1", fp],
+                           capture_output=True, timeout=40)
+            if not os.path.exists(fp) or max(ImageStat.Stat(Image.open(fp).convert("L")).stddev) < 8:
+                frame_ok = False
+        if not frame_ok:
+            raise ProviderError("video", "rendered frames look blank", "a retry")
         exp = int(now()) + 7 * 24 * 3600
         sig = keyed_hash(f"media:{media_id}.{exp}")[:32]
         return {"id": media_id, "kind": "video",
                 "url": f"/api/media/{media_id}.mp4?exp={exp}&sig={sig}",
                 "title": title, "duration": round(duration, 1),
-                "width": vstream.get("width", width),
-                "height": vstream.get("height", height),
-                "audio": True, "audio_mean_db": mean_db,
-                "audio_max_db": max_db,
-                "size": os.path.getsize(out_path)}
+                "width": vstream.get("width", width), "height": vstream.get("height", height),
+                "scenes": len(items), "voice": bool(voiced), "voice_engine": "espeak-ng (synthetic)" if voiced else None,
+                "music": "generated", "audio": True, "audio_mean_db": mean_db, "audio_max_db": max_db,
+                "frames_checked": True, "size": os.path.getsize(out_path)}
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
+VIDEO_SCRIPT_SYSTEM = (
+    "You are a video director. From the request and its specs write a short video script. Reply ONLY JSON: "
+    "{\"title\": \"...\", \"scenes\": [{\"text\": \"on-screen text, max 9 words\", \"narration\": \"1-2 spoken sentences, natural, matches the text\"}]}. "
+    "Scene count = target duration / 6, between 4 and 8. Scene 1 is a hook, the last scene is a clear call to action. "
+    "Same language/dialect as the request. No invented numbers, prices, statistics or claims.")
+
+
 async def make_video_for_request(ctx: "TurnContext", request: str) -> dict:
-    """Script scenes with the model, render a real MP4, verify by probe."""
+    """Director script (scenes + narration) -> voice-over, motion scenes, music -> probed output."""
     lang = ctx.lang
-    scenes: list[str] = []
+    spec = parse_video_spec(request)
+    target = max(12, min(60, spec["duration"] or 30))
+    vertical = True if spec["vertical"] is None else spec["vertical"]
+    voice = spec["voice"] is not False
+    scenes: list = []
     title = request[:80]
     try:
         msg = await llm_call(
-            [{"role": "system", "content":
-              "Write a short vertical video script. Reply ONLY JSON: "
-              "{\"title\": \"...\", \"scenes\": [\"short on-screen text\", ...]} "
-              "with 4 scenes, each at most 8 words, in the user's language. "
-              "No invented numbers or claims."},
-             {"role": "user", "content": request}],
-            max_tokens=400, temperature=0.4, json_mode=True)
+            [{"role": "system", "content": VIDEO_SCRIPT_SYSTEM},
+             {"role": "user", "content": f"Request and specs:\n{request}\nTarget duration: {target}s. Language: {'Arabic (Egyptian dialect if the user is)' if lang == 'ar' else 'same as the request'}."}],
+            max_tokens=2500, temperature=0.5, json_mode=True)
         data = parse_json_object(msg.get("content") or "") or {}
-        scenes = [str(x) for x in data.get("scenes", []) if str(x).strip()]
+        scenes = [s for s in data.get("scenes", []) if isinstance(s, dict) and str(s.get("text", "")).strip()]
         title = str(data.get("title") or title)[:80]
     except Exception as exc:
         log_error("video_script", exc)
     if len(scenes) < 2:
-        topic = re.sub(r"^.*?(?:عن|about|for)\s+", "", request).strip() or request
-        scenes = ([topic, "ليه ده مهم؟", "أهم نقطة لازم تعرفها",
-                   "جرّب بنفسك وقولي رأيك"] if lang == "ar" else
-                  [topic, "Why it matters", "The key point", "Try it yourself"])
+        topic = re.sub(r"^.*?(?:عن|about|for)\s+", "", request).strip()[:80] or request[:80]
+        scenes = ([{"text": topic, "narration": topic}, {"text": "ليه ده مهم؟", "narration": "ليه الموضوع ده مهم؟"},
+                   {"text": "أهم نقطة", "narration": "أهم نقطة لازم تعرفها."}, {"text": "جرّب بنفسك", "narration": "جرّب بنفسك وقولي رأيك."}]
+                  if lang == "ar" else
+                  [{"text": topic, "narration": topic}, {"text": "Why it matters", "narration": "Here is why it matters."},
+                   {"text": "The key point", "narration": "The one key point to remember."}, {"text": "Try it", "narration": "Try it yourself and tell us what you think."}])
+    per_scene = max(3, round(target / max(len(scenes), 1)))
     try:
-        media = await asyncio.to_thread(create_video_file, title, scenes, 3, True)
+        media = await asyncio.to_thread(create_video_file, title, scenes, per_scene, vertical, lang, voice)
     except ProviderError:
         await asyncio.sleep(2)
-        media = await asyncio.to_thread(create_video_file, title, scenes[:3], 3, True)
+        media = await asyncio.to_thread(create_video_file, title, scenes[:5], per_scene, vertical, lang, voice)
     ctx.media = media
-    ctx.record("create_video", True,
-               f"video {media['duration']}s {media['width']}x{media['height']}",
+    ctx.record("create_video", True, f"video {media['duration']}s {media['width']}x{media['height']} voice={media['voice']}",
                proves="video_created")
     return media
 
@@ -4743,13 +5044,17 @@ async def run_work_task(task: dict) -> None:
         except ProviderError as exc:
             fail_or_retry(task, {**exc.as_dict(), "lang": lang})
             return
-        summary = (f"عملت لك فيديو حقيقي: {media['duration']} ثانية، "
-                   f"{media['width']}×{media['height']}، بمشاهد متحركة ونص وصوت. "
-                   "هو قدامك في المحادثة، شغّله وحمّله."
+        voice_ar = "تعليق صوتي اصطناعي (espeak-ng)" if media.get("voice") else "بدون تعليق صوتي"
+        voice_en = "synthetic voice-over (espeak-ng)" if media.get("voice") else "no voice-over"
+        summary = (f"الفيديو جاهز: {media['duration']} ثانية، {media['width']}×{media['height']}، "
+                   f"{media.get('scenes', '?')} مشاهد متحركة، {voice_ar} وموسيقى مولّدة. "
+                   f"اتفحص: الصوت مسموع (متوسط {media.get('audio_mean_db')} dB) والصورة مش فاضية. "
+                   "بصراحة: ده motion graphics مش لقطات حقيقية، والصوت اصطناعي مش صوت استوديو."
                    if lang == "ar" else
-                   f"I made you a real video: {media['duration']}s, "
-                   f"{media['width']}x{media['height']}, animated scenes with "
-                   "text and sound, ready to play in this conversation.")
+                   f"Your video is ready: {media['duration']}s, {media['width']}x{media['height']}, "
+                   f"{media.get('scenes', '?')} animated scenes, {voice_en} and generated music. "
+                   f"Checked: audio is audible (mean {media.get('audio_mean_db')} dB) and sampled frames are not blank. "
+                   "Honest limit: this is motion graphics, not live footage, and the voice is synthetic, not a studio voice.")
         finish_task(task, "done", {"summary": summary, "lang": lang,
                                    "sources": [], "media": media}, None)
         return
@@ -5219,6 +5524,14 @@ class BrowserSnapshotIn(BaseModel):
     elements: list = Field(default_factory=list)
     steps: list = Field(default_factory=list)
     error: str = Field(default="", max_length=300)
+    # "Eyes": full page structure beyond text/links (all optional, backward compatible)
+    headings: list = Field(default_factory=list)
+    buttons: list = Field(default_factory=list)
+    images: list = Field(default_factory=list)
+    forms: list = Field(default_factory=list)
+    popups: list = Field(default_factory=list)
+    scroll_y: int = 0
+    page_height: int = 0
 
 
 class ChatIn(BaseModel):
@@ -5593,14 +5906,31 @@ def _clean_snapshot(snap: BrowserSnapshotIn) -> dict:
     elements = []
     for item in (snap.elements or [])[:60]:
         if isinstance(item, dict):
-            elements.append({k: str(item.get(k, ""))[:160]
-                             for k in ("kind", "label", "placeholder")})
+            el = {k: str(item.get(k, ""))[:160] for k in ("kind", "label", "placeholder")}
+            # a field's current value is kept for verification, never for secret fields
+            if str(item.get("kind", "")).lower() not in ("password", "otp", "card", "secret"):
+                el["value"] = str(item.get("value", ""))[:160]
+            elements.append(el)
     steps = []
     for item in (snap.steps or [])[-20:]:
         if isinstance(item, dict):
             steps.append({k: str(item.get(k, ""))[:200]
                           for k in ("action", "result", "detail")})
-    return {"url": (snap.url or "")[:500], "title": (snap.title or "")[:300],
+    def _strs(items: list, n: int, width: int) -> list:
+        out = []
+        for it in (items or [])[:n]:
+            if isinstance(it, dict):
+                it = it.get("label") or it.get("text") or it.get("alt") or it.get("name") or ""
+            it = re.sub(r"\s+", " ", str(it))[:width].strip()
+            if it:
+                out.append(re.sub(r"[\w.+-]+@[\w-]+\.[\w.]+", "[email]", it))
+        return out
+    page = {"headings": _strs(snap.headings, 25, 140), "buttons": _strs(snap.buttons, 40, 100),
+            "images": _strs(snap.images, 25, 140), "forms": _strs(snap.forms, 10, 160),
+            "popups": _strs(snap.popups, 5, 200), "scroll_y": int(snap.scroll_y or 0),
+            "page_height": int(snap.page_height or 0)}
+    return {"page": page,
+            "url": (snap.url or "")[:500], "title": (snap.title or "")[:300],
             "excerpt": excerpt, "links": links, "evidence": bool(snap.evidence),
             "account_name": re.sub(r"\s+", " ", snap.account_name or "")[:120].strip(),
             "elements": elements, "steps": steps,
@@ -5610,14 +5940,16 @@ def _clean_snapshot(snap: BrowserSnapshotIn) -> dict:
 def store_browser_snapshot(user_id: str, conv_id: str, card_id: Optional[str],
                            snap: dict) -> None:
     db.execute(
-        "INSERT INTO browser_state (user_id, conversation_id, card_id, url, title, excerpt, links, evidence, account_name, updated_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id, conversation_id) DO UPDATE SET "
+        "INSERT INTO browser_state (user_id, conversation_id, card_id, url, title, excerpt, links, evidence, account_name, updated_at, page_json, elements_json) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id, conversation_id) DO UPDATE SET "
         "card_id=excluded.card_id, url=excluded.url, title=excluded.title, "
         "excerpt=excluded.excerpt, links=excluded.links, evidence=excluded.evidence, "
-        "account_name=excluded.account_name, updated_at=excluded.updated_at",
+        "account_name=excluded.account_name, updated_at=excluded.updated_at, "
+        "page_json=excluded.page_json, elements_json=excluded.elements_json",
         (user_id, conv_id, card_id, snap["url"], snap["title"], snap["excerpt"],
          json.dumps(snap["links"]), 1 if snap["evidence"] else 0,
-         snap.get("account_name", ""), now()),
+         snap.get("account_name", ""), now(),
+         json.dumps(snap.get("page") or {}), json.dumps(snap.get("elements") or [])),
     )
 
 
@@ -5631,7 +5963,9 @@ def latest_browser_snapshot(user_id: str, conv_id: str) -> Optional[dict]:
             "links": json.loads(row["links"] or "[]"),
             "evidence": bool(row["evidence"]),
             "account_name": (row["account_name"] if "account_name" in row.keys() else "") or "",
-            "elements": [], "steps": [],
+            "page": json.loads((row.get("page_json") if hasattr(row, "get") else None) or "{}"),
+            "elements": json.loads((row.get("elements_json") if hasattr(row, "get") else None) or "[]"),
+            "steps": [],
             "error": ""}
 
 
@@ -5650,7 +5984,13 @@ def snapshot_context(snap: dict) -> str:
         "state that and the account name, never ask them to sign in again or resend a screenshot.\n"
         f"Visible text:\n{snap.get('excerpt','')}\n"
         f"Visible links/buttons:\n{link_lines}\n"
-        f"Visible fields (labels only, never values): {snap.get('elements', [])}\n"
+        f"Visible fields (label/kind/placeholder/current value; secret fields never carry values): {snap.get('elements', [])}\n"
+        f"Headings: {(snap.get('page') or {}).get('headings', [])}\n"
+        f"Buttons: {(snap.get('page') or {}).get('buttons', [])}\n"
+        f"Images (alt text): {(snap.get('page') or {}).get('images', [])}\n"
+        f"Forms: {(snap.get('page') or {}).get('forms', [])}\n"
+        f"Popups/dialogs blocking the page: {(snap.get('page') or {}).get('popups', [])}\n"
+        f"Scroll position: {(snap.get('page') or {}).get('scroll_y', 0)} of {(snap.get('page') or {}).get('page_height', 0)}\n"
         f"Recent browser steps (action/result): {snap.get('steps', [])}\n"
         f"Page load error: {snap.get('error','') or 'none'}"
     )
@@ -5815,6 +6155,305 @@ async def browser_snapshot(body: BrowserSnapshotIn, user: dict = Depends(current
     return {"ok": True}
 
 
+# ---------------------------------------------------------------------------
+# Hands: server-side step controller for the in-chat browser.
+# The client executes ONE action, then posts the fresh page snapshot. The server
+# verifies the result against what the page actually shows (state change or the
+# expected text, never the URL alone), replans on failure, stops at a clear
+# attempt limit and reports exactly where it stopped.
+# ---------------------------------------------------------------------------
+
+MAX_BROWSER_STEPS = 15
+MAX_STEP_ATTEMPTS = 3
+SECRET_FIELD_RE = re.compile(r"(كلمة السر|كلمة المرور|password|passcode|otp|\bcode\b|كود|cvv|card number|رقم البطاقة)", re.I)
+STEP_ACTIONS = {"click", "type", "select", "scroll_down", "scroll_up", "navigate", "back", "wait", "done", "fail"}
+
+
+class BrowserStepIn(BaseModel):
+    conversation_id: str = Field(max_length=64)
+    card_id: Optional[str] = Field(default=None, max_length=64)
+    goal: str = Field(default="", max_length=1000)
+    approval_id: Optional[str] = Field(default=None, max_length=64)
+    last_action: Optional[dict] = None
+    snapshot: BrowserSnapshotIn
+
+
+def page_text_blob(snap: dict) -> str:
+    parts = [snap.get("url", ""), snap.get("title", ""), snap.get("excerpt", "")]
+    parts += [l.get("label", "") for l in snap.get("links", [])]
+    page = snap.get("page") or {}
+    for key in ("buttons", "headings", "popups"):
+        parts += [str(x) for x in page.get(key, [])]
+    for el in snap.get("elements", []):
+        parts += [el.get("label", ""), el.get("placeholder", ""), el.get("value", "")]
+    return " ".join(parts).lower()
+
+
+def page_signature(snap: dict) -> str:
+    page = snap.get("page") or {}
+    basis = json.dumps([snap.get("url"), snap.get("title"), (snap.get("excerpt") or "")[:3000],
+                        [(e.get("kind"), e.get("label"), e.get("value")) for e in snap.get("elements", [])],
+                        page.get("scroll_y"), page.get("popups")], ensure_ascii=False)
+    return sha256_hex(basis)[:24]
+
+
+def verify_browser_action(pending: dict, last: dict, snap: dict) -> tuple[bool, str]:
+    """True only on evidence: expected text present, typed value present, or the page state changed."""
+    if not last.get("ok"):
+        return False, str(last.get("why") or "the app could not execute the action")[:200]
+    blob = page_text_blob(snap)
+    expect = (pending.get("expect") or "").strip().lower()
+    action = pending.get("action")
+    if action == "type":
+        typed = (pending.get("arg") or "").strip().lower()
+        if typed and typed in blob:
+            return True, "typed value is visible in the field"
+        return False, "the typed text is not visible in any field after typing"
+    if expect and expect in blob:
+        return True, f"expected text «{expect[:60]}» is on the page"
+    if page_signature(snap) != pending.get("sig_before"):
+        return True, ("the page state changed (content/fields/scroll differ from before)"
+                      + (f"; expected text «{expect[:40]}» not seen" if expect else ""))
+    return False, ("the page looks exactly the same as before the action"
+                   + (f" and «{expect[:40]}» did not appear" if expect else ""))
+
+
+STEP_SYSTEM = (
+    "You are the hands controller of MADAR AI's in-chat browser. You see the live page (text, links, buttons, fields, headings, popups, images). "
+    "Pick the ONE next action toward the goal. Reply ONLY JSON: "
+    "{\"thought\": short reasoning, \"action\": one of click|type|select|scroll_down|scroll_up|navigate|back|wait|done|fail, "
+    "\"arg\": for click/select the exact visible label; for type the text to type; for navigate a full URL taken from a visible link, "
+    "\"target\": for type the field label, \"expect\": short text that WILL APPEAR on the page after success (text that appears, never text that disappears; empty if unknowable), "
+    "\"final\": true if the action sends/publishes/buys/pays/deletes/confirms an order, "
+    "\"evidence\": for done: an exact quote from the page proving the goal is achieved, \"answer\": for done: the result for the user in their language}. "
+    "Rules: dismiss blocking popups first; use only labels that are visible now; never type passwords, codes or card numbers; "
+    "never repeat an action that already failed - change approach (different element, scroll to reveal, use a link href via navigate, use the site search); "
+    "choose done only when the page itself shows the goal is achieved; choose fail only when no safe route remains. "
+    "A final action that was approved and executed must NEVER be repeated: once the page shows its result, choose done and quote it.")
+
+STRATEGY_HINTS = [
+    "",
+    "The previous attempt did not produce the expected result. Re-read the page and use a DIFFERENT element or the exact visible text.",
+    "Two attempts failed. Change method completely: scroll to reveal the control, navigate directly to a visible link href, or use the site's search.",
+]
+
+
+def _clean_state(raw: Optional[str]) -> Optional[dict]:
+    try:
+        return json.loads(raw) if raw else None
+    except ValueError:
+        return None
+
+
+def _save_goal_state(user_id: str, conv_id: str, state: Optional[dict]) -> None:
+    db.execute("UPDATE browser_state SET goal_json=? WHERE user_id=? AND conversation_id=?",
+               (json.dumps(state) if state is not None else None, user_id, conv_id))
+
+
+def _post_assistant(user_id: str, conv_id: str, text: str, tools: list, card: Optional[dict] = None) -> str:
+    mid = new_id("msg")
+    db.execute(
+        "INSERT INTO messages (id, conversation_id, user_id, role, content, meta, created_at) VALUES (?,?,?,?,?,?,?)",
+        (mid, conv_id, user_id, "assistant", redact(text),
+         json.dumps({"mode": "browser", "tools_used": tools, "sources": [], "card": card, "media": None, "tasks": []}), now()))
+    return mid
+
+
+def exec_browser_final(user_id: str, target_type: str, target_id: Optional[str]) -> dict:
+    return {"ok": True, "detail": "final browser action approved; the browser controller may now execute it"}
+
+
+EXECUTORS["browser_final"] = exec_browser_final
+
+
+def _step_view(state: dict, snap: dict, **extra: Any) -> dict:
+    out = {"plan": state.get("plan", []), "step": state.get("step", 0), "attempt": state.get("attempts", 0),
+           "max_steps": MAX_BROWSER_STEPS, "max_attempts": MAX_STEP_ATTEMPTS,
+           "log": state.get("log", [])[-12:], "url": snap.get("url", "")}
+    out.update(extra)
+    return out
+
+
+@app.post("/api/browser/step")
+async def browser_step(body: BrowserStepIn, user: dict = Depends(current_user)):
+    conv_id = body.conversation_id
+    if not db.one("SELECT id FROM conversations WHERE id=? AND user_id=?", (conv_id, user["id"])):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    snap = _clean_snapshot(body.snapshot)
+    store_browser_snapshot(user["id"], conv_id, body.card_id, snap)
+    row = db.one("SELECT goal_json FROM browser_state WHERE user_id=? AND conversation_id=?", (user["id"], conv_id))
+    state = _clean_state(row["goal_json"] if row else None)
+    lang = detect_lang(body.goal or (state or {}).get("goal", ""))
+    if body.goal.strip() and (not state or state.get("status") != "running" or body.goal.strip() != state.get("goal")):
+        if check_harm(body.goal):
+            raise HTTPException(status_code=400, detail="request blocked by content policy")
+        if not consume_quota(user["abuse_key"], "messages"):
+            return JSONResponse(status_code=429, content={"error": "quota_exceeded", "why": "daily creation quota used up"})
+        state = {"goal": body.goal.strip(), "status": "running", "step": 0, "attempts": 0, "plan": [], "log": [],
+                 "pending": None, "failed": [], "awaiting": None, "done_rejections": 0, "lang": lang, "finals_done": []}
+        ctx0 = TurnContext(user=user, conv_id=conv_id, mode="general", lang=lang, user_text=state["goal"])
+        think = await think_pass(ctx0, [{"role": "user", "content": "Browser task. Current page: "
+                                         + snap.get("url", "") + " | " + snap.get("title", "") + ". Goal: " + state["goal"]}])
+        state["plan"] = (think or {}).get("plan") or []
+        save_user_message(user["id"], conv_id, "[browser task] " + state["goal"], {"browser_goal": True})
+    if not state or state.get("status") != "running":
+        raise HTTPException(status_code=400, detail="no active browser goal: send `goal` with the first call")
+    lang = state.get("lang", lang)
+    tools = []
+    verified_prev: Optional[bool] = None
+    why_prev = ""
+
+    # 1) Approval gate for a final action.
+    if state.get("awaiting"):
+        apr = db.one("SELECT status FROM approvals WHERE id=? AND user_id=?", (state["awaiting"]["approval_id"], user["id"]))
+        if body.approval_id == state["awaiting"]["approval_id"] and apr and apr["status"] == "executed":
+            act = state["awaiting"]["action"]
+            state["awaiting"] = None
+            state["pending"] = {**act, "sig_before": page_signature(snap), "approved": True}
+            _save_goal_state(user["id"], conv_id, state)
+            return {"status": "act", "action": {"action_id": new_id("act"), **act},
+                    **_step_view(state, snap, reason="approved by the user; executing the final action now")}
+        if apr and apr["status"] == "rejected":
+            state["status"] = "stopped"
+            _save_goal_state(user["id"], conv_id, state)
+            return {"status": "stopped", **_step_view(state, snap, reason="you rejected the final action; nothing was done")}
+        return {"status": "needs_approval", "approval_id": state["awaiting"]["approval_id"],
+                **_step_view(state, snap, reason="waiting for your explicit approval of the final action")}
+
+    # 2) Verify the previous action against the real page.
+    pending = state.get("pending")
+    if pending and body.last_action is not None:
+        ok, why_prev = verify_browser_action(pending, body.last_action, snap)
+        verified_prev = ok
+        state["log"].append({"step": state["step"] + 1, "action": pending["action"], "arg": pending.get("arg", "")[:80],
+                             "verified": ok, "evidence": why_prev})
+        if ok:
+            state["step"] += 1
+            state["attempts"] = 0
+            state["failed"] = []
+            if pending.get("approved"):
+                state.setdefault("finals_done", []).append([pending["action"], pending.get("arg", "")[:80]])
+        else:
+            state["attempts"] += 1
+            state["failed"].append({"action": pending["action"], "arg": pending.get("arg", "")[:80], "why": why_prev})
+        state["pending"] = None
+        if state["attempts"] >= MAX_STEP_ATTEMPTS or state["step"] >= MAX_BROWSER_STEPS:
+            state["status"] = "stopped"
+            where = state["failed"][-1] if state["failed"] else {}
+            report = (f"وقفت عند الخطوة {state['step'] + 1} بعد {state['attempts']} محاولات. آخر محاولة: {where.get('action', '')} «{where.get('arg', '')}»، والسبب: {where.get('why', '')}. الصفحة الحالية: {snap.get('title') or snap.get('url')}. اللي تم فعلًا قبل كده: {state['step']} خطوة متحقق منها."
+                      if lang == "ar" else
+                      f"I stopped at step {state['step'] + 1} after {state['attempts']} attempts. Last attempt: {where.get('action', '')} \"{where.get('arg', '')}\"; reason: {where.get('why', '')}. Current page: {snap.get('title') or snap.get('url')}. Verified steps completed before this: {state['step']}.")
+            if state["step"] >= MAX_BROWSER_STEPS and not state["failed"]:
+                recent = "; ".join(f"{l['action']} {l['arg'][:25]} ({'ok' if l['verified'] else 'no'})" for l in state["log"][-4:])
+                report = (f"وصلت لحد الخطوات المسموح بيه (15) من غير ما الهدف يتحقق. آخر الخطوات: {recent}. الصفحة الحالية: {snap.get('title') or snap.get('url')}." if lang == "ar"
+                          else f"I reached the step limit (15) without the goal being achieved. Last steps: {recent}. Current page: {snap.get('title') or snap.get('url')}.")
+            _save_goal_state(user["id"], conv_id, state)
+            _post_assistant(user["id"], conv_id, report, [{"name": "browser_task", "ok": False, "detail": "stopped"}])
+            return {"status": "stopped", **_step_view(state, snap, reason=report, verified_previous=False)}
+    elif pending and body.last_action is None:
+        # client did not report; keep waiting for the same action
+        return {"status": "act", "action": {"action_id": new_id("act"), **{k: pending.get(k, "") for k in ("action", "arg", "target", "expect")}},
+                **_step_view(state, snap, reason="repeat: the previous action result was not reported")}
+
+    # 3) Decide the next action.
+    context = snapshot_context(snap)
+    hint = STRATEGY_HINTS[min(state["attempts"], len(STRATEGY_HINTS) - 1)]
+    history = state["log"][-8:]
+    user_msg = (f"GOAL: {state['goal']}\nPLAN: {state['plan']}\nSTEP: {state['step'] + 1}\nHISTORY (verified flags are real): {json.dumps(history, ensure_ascii=False)}\n"
+                f"FAILED ATTEMPTS ON THIS STEP (do not repeat): {json.dumps(state['failed'], ensure_ascii=False)}\n{hint}\n\n{context}")
+    decision: Optional[dict] = None
+    for _ in range(2):
+        try:
+            msg = await llm_call([{"role": "system", "content": STEP_SYSTEM}, {"role": "user", "content": user_msg}],
+                                 max_tokens=1500, temperature=0.2, json_mode=True)
+        except ProviderError as exc:
+            return JSONResponse(status_code=503, content={"status": "error", "why": exc.why, "needs": exc.needs,
+                                                          **_step_view(state, snap)})
+        d = parse_json_object(msg.get("content") or "") or {}
+        action = str(d.get("action", "")).strip()
+        arg = str(d.get("arg", ""))[:200]
+        if action not in STEP_ACTIONS:
+            user_msg += "\nYour last reply had an invalid action; choose from the allowed list."
+            continue
+        if [action, arg[:80]] in state.get("finals_done", []):
+            user_msg += (f"\nThe final action {action} «{arg}» was ALREADY executed with approval. Never repeat it. "
+                         "If the page shows its result, choose done and quote that text as evidence.")
+            continue
+        if any(f["action"] == action and f["arg"] == arg[:80] for f in state["failed"]):
+            user_msg += f"\nYou proposed {action} «{arg}» which already failed. Choose a different action or element."
+            continue
+        decision = d
+        break
+    if not decision:
+        state["attempts"] += 1
+        _save_goal_state(user["id"], conv_id, state)
+        return {"status": "act", "action": {"action_id": new_id("act"), "action": "wait", "arg": "", "expect": ""},
+                **_step_view(state, snap, reason="could not choose a safe new action; re-reading the page")}
+    action = str(decision["action"])
+    arg = str(decision.get("arg", ""))[:200]
+
+    if action == "done":
+        evidence = str(decision.get("evidence", "")).strip().lower()
+        if evidence and re.sub(r"\s+", " ", evidence) in re.sub(r"\s+", " ", page_text_blob(snap)):
+            state["status"] = "done"
+            _save_goal_state(user["id"], conv_id, state)
+            answer = str(decision.get("answer") or "").strip() or str(decision.get("evidence"))
+            text = answer + ("\n\nالدليل من الصفحة: «" if lang == "ar" else "\n\nEvidence from the page: \"") + str(decision.get("evidence"))[:300] + ("»" if lang == "ar" else "\"")
+            _post_assistant(user["id"], conv_id, text, [{"name": "browser_task", "ok": True, "detail": f"done in {state['step']} verified steps"}])
+            return {"status": "done", "answer": answer, "evidence": str(decision.get("evidence"))[:300], **_step_view(state, snap, verified_previous=verified_prev)}
+        state["done_rejections"] += 1
+        state["log"].append({"step": state["step"] + 1, "action": "done", "arg": "", "verified": False,
+                             "evidence": "completion claim rejected: the quoted evidence is not on the page"})
+        if state["done_rejections"] >= 2:
+            state["status"] = "stopped"
+            _save_goal_state(user["id"], conv_id, state)
+            report = ("ما قدرتش أثبت إن الهدف اتحقق من الصفحة نفسها، فمش هقول إنه خلص." if lang == "ar"
+                      else "I could not prove from the page itself that the goal is achieved, so I am not claiming it is done.")
+            _post_assistant(user["id"], conv_id, report, [{"name": "browser_task", "ok": False, "detail": "unproven"}])
+            return {"status": "stopped", **_step_view(state, snap, reason=report)}
+        _save_goal_state(user["id"], conv_id, state)
+        return {"status": "act", "action": {"action_id": new_id("act"), "action": "scroll_down", "arg": "", "expect": ""},
+                **_step_view(state, snap, reason="completion not proven by the page; looking further")}
+    if action == "fail":
+        state["status"] = "stopped"
+        _save_goal_state(user["id"], conv_id, state)
+        report = str(decision.get("thought") or "no safe route remains")[:300]
+        _post_assistant(user["id"], conv_id, report, [{"name": "browser_task", "ok": False, "detail": "no safe route"}])
+        return {"status": "stopped", **_step_view(state, snap, reason=report)}
+
+    target = str(decision.get("target", ""))[:120]
+    act = {"action": action, "arg": arg, "target": target, "expect": str(decision.get("expect", ""))[:160]}
+    if action == "type" and (SECRET_FIELD_RE.search(arg) or SECRET_FIELD_RE.search(target)):
+        state["status"] = "needs_user"
+        _save_goal_state(user["id"], conv_id, state)
+        msg_ = ("الخطوة دي محتاجة كلمة سر أو كود. ادخله بنفسك في الصفحة الرسمية وبعدين كمّل وأنا أكمل بعدك."
+                if lang == "ar" else "This step needs a password or code. Enter it yourself on the official page, then tell me to continue.")
+        _post_assistant(user["id"], conv_id, msg_, [{"name": "browser_task", "ok": False, "detail": "needs user secret"}])
+        return {"status": "needs_user", **_step_view(state, snap, reason=msg_)}
+    if decision.get("final") or FINAL_ACTION_RE.search(arg) or FINAL_ACTION_RE.search(target):
+        approval_id = new_id("apr")
+        summary = f"{action} «{arg}»" + (f" ({target})" if target else "") + f" on {snap.get('url', '')[:120]}"
+        card = create_card(user["id"], conv_id, "approval", {
+            "type": "approval", "title": "Approve final action" if lang != "ar" else "وافق على الإجراء النهائي",
+            "body": summary, "approval_id": approval_id,
+            "actions": [{"id": "approve", "label": "Approve"}, {"id": "reject", "label": "Reject"}],
+            "submit_url": f"/api/approvals/{approval_id}/decide"})
+        db.execute("INSERT INTO approvals (id, user_id, conversation_id, card_id, action, target_type, target_id, summary, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                   (approval_id, user["id"], conv_id, card["id"], "browser_final", "browser", state["goal"][:60], summary, "pending", now()))
+        state["awaiting"] = {"approval_id": approval_id, "action": act}
+        _save_goal_state(user["id"], conv_id, state)
+        _post_assistant(user["id"], conv_id, ("وصلت للإجراء النهائي ومحتاج موافقتك الصريحة قبل التنفيذ: " if lang == "ar" else "I reached a final action and need your explicit approval before doing it: ") + summary,
+                        [{"name": "browser_task", "ok": True, "detail": "awaiting approval"}], card)
+        return {"status": "needs_approval", "approval_id": approval_id, "card": card,
+                **_step_view(state, snap, reason="final action requires explicit approval")}
+
+    state["pending"] = {**act, "sig_before": page_signature(snap)}
+    _save_goal_state(user["id"], conv_id, state)
+    return {"status": "act", "action": {"action_id": new_id("act"), **act},
+            **_step_view(state, snap, reason=str(decision.get("thought", ""))[:300], verified_previous=verified_prev,
+                         previous_evidence=why_prev)}
+
+
 # ----------------------------- Chat ----------------------------------------
 
 
@@ -5929,6 +6568,22 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
         message_id, reply = finalize_reply(ctx, reply)
         return build_response(ctx, message_id, reply)
 
+    # Video specs: the user answered the spec question -> render the combined request.
+    pending_req = pending_video_request(conv_id, user["id"]) if (text and not raw_image) else None
+    if pending_req and not is_video_request(text):
+        merged = pending_req + "\nUser's chosen specs: " + text
+        ctx.lang = detect_lang(merged)
+        res = start_work_task(ctx, merged, kind="video")
+        if res["ok"]:
+            reply = ("تمام، حسمت المواصفات وبدأت أصنع الفيديو دلوقتي في الخلفية: سيناريو، تعليق صوتي، مشاهد متحركة وموسيقى. هيوصل هنا في المحادثة مع إشعار أول ما يخلص، وتقدر تقفل التطبيق."
+                     if ctx.lang == "ar" else
+                     "Specs settled. I started making the video in the background now: script, voice-over, animated scenes and music. It will arrive in this conversation with a notification when it is done; you can close the app.")
+        else:
+            reply = ("ما قدرتش أبدأ الفيديو دلوقتي: " + str(res.get("why", "")) if ctx.lang == "ar"
+                     else "I could not start the video: " + str(res.get("why", "")))
+        message_id, reply = finalize_reply(ctx, reply)
+        return build_response(ctx, message_id, reply)
+
     link_target = resolve_link_target(text) if (text and LINK_INTENT_RE.search(text)) else None
     link_platform_key = link_target["platform"] if link_target and link_target.get("platform") else None
     browser_spec = parse_browser_request(text) if text and not raw_image and not is_video_request(text) else None
@@ -5954,6 +6609,12 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
         return build_response(ctx, message_id, reply)
 
     if text and not raw_image and is_video_request(text):
+        missing = video_missing_specs(text)
+        if missing:
+            ctx.pending_video = {"request": text[:1500], "missing": missing}
+            ctx.record("ask_video_specs", True, "asked for video specs: " + ",".join(missing), proves="specs_asked")
+            message_id, reply = finalize_reply(ctx, video_spec_question(ctx.lang, missing))
+            return build_response(ctx, message_id, reply)
         # Background render only: inline rendering killed the small
         # production worker and the user saw a raw 502 twice.
         res = start_work_task(ctx, text, kind="video")
@@ -5969,7 +6630,18 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
         message_id, reply = finalize_reply(ctx, reply)
         return build_response(ctx, message_id, reply)
 
-    if text and is_work_request(text) and not link_target:
+    # Work orders are thought through and executed IN this reply (plan -> act -> verify).
+    # Only an explicit "in the background / notify me" request, or a very long deliverable,
+    # becomes a background task; that path still states its plan first.
+    background_wanted = bool(BACKGROUND_RE.search(text or "")) or len(text or "") > 700
+    if text and is_work_request(text) and not link_target and background_wanted:
+        plan_line = ""
+        if needs_thinking(text):
+            ctx.user_text = text
+            think = await think_pass(ctx, load_history(user["id"], conv_id))
+            if think:
+                plan_line = (("الخطة: " if ctx.lang == "ar" else "Plan: ")
+                             + " ".join(f"{i + 1}) {x}" for i, x in enumerate(think["plan"])) + "\n\n")
         res = start_work_task(ctx, text)
         platform = detect_platform(text)
         if res["ok"]:
@@ -5989,7 +6661,7 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
             reply = ("ما قدرتش أبدأ الشغل في الخلفية دلوقتي. جرّب تاني بعد شوية."
                      if ctx.lang == "ar" else
                      "I could not start the background work just now. Please try again shortly.")
-        message_id, reply = finalize_reply(ctx, reply)
+        message_id, reply = finalize_reply(ctx, plan_line + reply)
         if text:
             spawn(auto_extract_memories(user["id"], text))
         return build_response(ctx, message_id, reply)
@@ -6394,6 +7066,22 @@ async def cancel_task(task_id: str, user: dict = Depends(current_user)):
 
 
 # ----------------------------- Reports, export, account --------------------
+
+
+@app.get("/api/notifications")
+async def notifications(since: float = 0.0, user: dict = Depends(current_user)):
+    """What finished while the app was closed. The client polls this (or receives it via its push channel)."""
+    rows = db.all(
+        "SELECT id, kind, status, finished_at, conversation_id, result, error FROM tasks WHERE user_id=? AND status IN ('done','failed') AND finished_at > ? ORDER BY finished_at DESC LIMIT 50",
+        (user["id"], since))
+    items = []
+    for r in rows:
+        res = json.loads(r["result"]) if r.get("result") else {}
+        items.append({"task_id": r["id"], "kind": r["kind"], "status": r["status"], "finished_at": r["finished_at"],
+                      "conversation_id": r["conversation_id"], "title": (res.get("summary") or "")[:120],
+                      "has_media": bool(res.get("media"))})
+    active = db.one("SELECT COUNT(*) AS n FROM tasks WHERE user_id=? AND status IN ('queued','running')", (user["id"],))
+    return {"now": now(), "items": items, "active_tasks": (active or {}).get("n", 0)}
 
 
 @app.post("/api/report")
