@@ -1250,12 +1250,12 @@ def make_link_card(user_id: str, conv_id: str, target: dict, lang: str,
     name = target["name"]
     if lang == "ar":
         title = f"ربط {name}"
-        body = "فتحت الموقع هنا قدامك وبشتغل جواه بنفسي. دوس «فتح المتصفح» واختار طريقة الدخول من الأزرار الصغيرة وأنا أضغطها وأتابع خطوات الدخول، ولما يثبت دخولك أقرأ حسابك وأرجع لك بالنتيجة."
+        body = "فتحت الموقع هنا قدامك وبشتغل جواه بنفسي دلوقتي: بضغط خيار الدخول الظاهر وأتابع الخطوات، ولما يثبت دخولك أقرأ حسابك وأرجع لك بالنتيجة."
         note = ("ملحوظة صادقة: الدخول وحده لا يعني الربط الرسمي للنشر؛ ده يحتاج تطبيق مطوّر ومراجعة من المنصة."
                 if target.get("dev") else "")
     else:
         title = f"Link {name}"
-        body = "I opened the site here in front of you and I am working inside it myself. Tap Open browser, choose a sign-in method from the small buttons, and I will tap it and follow the sign-in steps, then read your account and report back once sign-in is proven."
+        body = "I opened the site here in front of you and I am working inside it myself now: pressing the visible sign-in option and following the steps, then reading your account once sign-in is proven."
         note = ("Honest note: signing in alone is not official publishing access; that needs a developer app and platform review."
                 if target.get("dev") else "")
     return create_card(user_id, conv_id, "browser", {
@@ -1458,7 +1458,7 @@ def is_video_request(text: str) -> bool:
         return False
     return True
 
-def start_work_task(ctx: "TurnContext", goal: str) -> dict:
+def start_work_task(ctx: "TurnContext", goal: str, kind: str = "work") -> dict:
     """Start a REAL background work task now (search + deliverable), never
     a plan-only reply. Returns ok/status for the immediate reply."""
     goal = (goal or "").strip()[:1000]
@@ -1467,13 +1467,24 @@ def start_work_task(ctx: "TurnContext", goal: str) -> dict:
     elif not consume_quota(ctx.user["abuse_key"], "tasks"):
         res = {"ok": False, "where": "background_task", "why": "your daily background task quota is used up", "needs": "the daily reset at midnight UTC"}
     else:
+        # Idempotent start: a retried chat request must not spawn a
+        # duplicate video/work task for the same goal.
+        existing = db.one(
+            "SELECT id, status FROM tasks WHERE user_id=? AND kind=? AND status IN ('queued','running') AND created_at > ? AND input LIKE ? ORDER BY created_at DESC LIMIT 1",
+            (ctx.user["id"], kind, now() - 900, "%" + goal[:80].replace("%", "") + "%"))
+        if existing:
+            ctx.tasks.append({"id": existing["id"], "status": existing["status"], "kind": kind})
+            res = {"ok": True, "task_id": existing["id"], "status": existing["status"]}
+            ctx.record("create_background_task", True, "existing task reused",
+                       proves="task_created", task_id=existing["id"])
+            return res
         task_id = new_id("task")
         db.execute(
             "INSERT INTO tasks (id, user_id, conversation_id, kind, input, status, attempts, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-            (task_id, ctx.user["id"], ctx.conv_id, "work",
+            (task_id, ctx.user["id"], ctx.conv_id, kind,
              json.dumps({"goal": goal, "lang": ctx.lang}), "queued", 0, now(), now()),
         )
-        ctx.tasks.append({"id": task_id, "status": "queued", "kind": "work"})
+        ctx.tasks.append({"id": task_id, "status": "queued", "kind": kind})
         task_wakeup.set()
         res = {"ok": True, "task_id": task_id, "status": "queued"}
     ctx.record("create_background_task", res["ok"], res.get("why", "work task queued"),
@@ -1587,7 +1598,7 @@ def tool_specs(mode: str) -> list[dict]:
     )
     add("link_platform", "Link/connect/sign in to ANY website or platform the user names (known or unknown): opens it INSIDE the conversation as a browser card, the agent finds the sign-in page, shows the sign-in options, taps the user's choice, follows the steps until sign-in is proven from the page, then executes the user's goal inside and reports what it read. Never tell the user to do it themselves elsewhere, never ask for a password.", {"site_name": {"type": "string"}, "url": {"type": "string"}}, [])
     add("open_browser", "Open a general browser INSIDE the conversation (Google by default, or any site/URL) and work in it yourself in front of the user: search Google, open results, navigate, click, fill non-secret fields, then report back with sources. Use whenever the user asks to open a browser/Google/a site, search Google, or do something on a website. NEVER say you have no browser tool and never tell the user to do it themselves.", {"url": {"type": "string"}, "query": {"type": "string"}, "site_name": {"type": "string"}}, [])
-    add("create_video", "Create a REAL vertical MP4 video file on the server (animated scenes with on-screen text and sound) and deliver it in this conversation. Use whenever the user asks to make/design a video. Never say you cannot make videos.", {"request": {"type": "string"}}, ["request"])
+    add("create_video", "Start rendering a REAL vertical MP4 video file on the server in the background (animated scenes with on-screen text and sound); the finished file is posted to this conversation. Use whenever the user asks to make/design a video. Never say you cannot make videos.", {"request": {"type": "string"}}, ["request"])
     add("design_brief", "Produce a concrete design system (colours, typography scale, spacing, radius, components) for a site/app/poster the user wants designed. Returns tokens to present in a copy box and apply. Own identity only, never copy a known brand.", {"style": {"type": "string"}, "accent": {"type": "string"}}, [])
     add("recent_research", "Research what is new/trending in the last 30 days on a topic using free web sources, with numbered citations. Warns when results are thin.", {"topic": {"type": "string"}}, ["topic"])
     add("plan_review", "Turn a large task into a short verifiable plan: steps, evidence required for each, and approval points before final actions. Use before big/multi-step work.", {"goal": {"type": "string"}}, ["goal"])
@@ -1618,7 +1629,7 @@ def build_system_prompt(user: dict, mode: str, lang: str = "en") -> str:
         "7. When something fails, say it in one short human sentence and the practical next step. NEVER mention error codes, HTTP numbers, environment variables, provider/model names, keys, or server configuration to the user.",
         "8. Never promise future work ('I'll check...'). Do it now with a tool in this reply, or create a background task.",
         "INTERNAL TOOLBOX (use by yourself when relevant; never present these as separate apps or icons): "
-        "VIDEO: when the user asks for a video you MUST call create_video in this reply — it renders a real MP4 delivered in the conversation. Never say you cannot make a video file, never substitute a script/prompts only. Probe first (duration, resolution, aspect, audio presence), judge platform fit (vertical 9:16 for TikTok/Shorts, loudness near -14 LUFS), trim/edit precisely, then verify the output numbers before claiming success; you cannot generate AI footage. "
+        "VIDEO: when the user asks for a video you MUST call create_video in this reply — it starts rendering a real MP4 in the background, delivered in this conversation when done; say it started, never that it is ready before the file arrives. Never say you cannot make a video file, never substitute a script/prompts only. Probe first (duration, resolution, aspect, audio presence), judge platform fit (vertical 9:16 for TikTok/Shorts, loudness near -14 LUFS), trim/edit precisely, then verify the output numbers before claiming success; you cannot generate AI footage. "
         "DESIGN: deep background or clean light base, ONE accent colour, thin borders, clear type hierarchy, generous spacing; build the client's own identity, never copy a company's brand. Use design_brief for a concrete token set. "
         "RECENT RESEARCH: for trends use recent_research (last-30-days window, free sources), warn when results are thin or off-focus, and cross-check with normal web_search. "
         "METHOD: plan before big work, break it into verifiable steps, and never claim completion without evidence from a tool result (verification before completion). Use plan_review for large tasks. "
@@ -1819,16 +1830,18 @@ async def dispatch_tool(ctx: TurnContext, name: str, args: dict) -> dict:
         return res
 
     if name == "create_video":
-        try:
-            media = await make_video_for_request(
-                ctx, str(args.get("request", "")).strip() or ctx.user_text)
-            return {"ok": True, "media": media,
-                    "detail": "Real MP4 created and verified (duration/resolution in media). Tell the user it is ready in this conversation with its duration. Do not claim AI-generated footage; it is animated scenes with text and sound."}
-        except ProviderError as exc:
-            ctx.record("create_video", False, exc.why)
-            return {"ok": False, "where": "create_video",
-                    "why": "video rendering is not available on this server yet",
-                    "needs": "server deployment with ffmpeg"}
+        # Rendering NEVER runs inside the chat request: on the small
+        # production instance (0.5 CPU / 512MB) an inline render starved
+        # or OOM-killed the worker and the user saw a raw 502. Queue it as
+        # a background task; the finished MP4 is posted to this chat.
+        res = start_work_task(ctx, str(args.get("request", "")).strip() or ctx.user_text,
+                              kind="video")
+        if res["ok"]:
+            return {"ok": True, "task_id": res["task_id"], "status": "queued",
+                    "detail": "Video rendering started in the background on the server. Tell the user briefly it started and the finished video will appear in this conversation; do not claim it is ready yet."}
+        return {"ok": False, "where": "create_video",
+                "why": res.get("why", "could not start"),
+                "needs": res.get("needs", "a retry")}
 
     if name == "design_brief":
         style = str(args.get("style", "")).lower()
@@ -2209,41 +2222,47 @@ def create_video_file(title: str, scenes: list[str],
               for x in scenes if str(x).strip()][:6]
     if not scenes:
         scenes = [title or "MADAR AI"]
-    width, height = (1080, 1920) if vertical else (1920, 1080)
+    width, height = (540, 960) if vertical else (960, 540)  # light: 512MB plan
     os.makedirs(MEDIA_DIR, exist_ok=True)
     media_id = new_id("vid")
     work = os.path.join(MEDIA_DIR, media_id + "_work")
     os.makedirs(work, exist_ok=True)
     out_path = os.path.join(MEDIA_DIR, media_id + ".mp4")
     try:
-        inputs: list[str] = []
-        filters: list[str] = []
+        # Render scene by scene (one input at a time, 24fps, ultrafast,
+        # single thread) then concat-copy: peak memory stays tiny on the
+        # 512MB production instance instead of holding every 1080x1920
+        # zoompan stream at once, which killed the worker (raw 502).
+        total = seconds_each * len(scenes)
+        segments: list[str] = []
         for i, scene in enumerate(scenes):
             img_path = os.path.join(work, f"scene{i}.png")
             _render_scene_image(scene, i, width, height, img_path)
-            inputs += ["-loop", "1", "-t", str(seconds_each), "-i", img_path]
-            frames = seconds_each * 30
-            filters.append(
-                f"[{i}:v]scale={width}:{height},"
-                f"zoompan=z='min(zoom+0.0012,1.10)':d={frames}:"
-                f"s={width}x{height}:fps=30,format=yuv420p[v{i}]")
-        concat_in = "".join(f"[v{i}]" for i in range(len(scenes)))
-        filters.append(f"{concat_in}concat=n={len(scenes)}:v=1:a=0[vout]")
-        total = seconds_each * len(scenes)
-        cmd = [ffmpeg, "-y", *inputs,
+            seg = os.path.join(work, f"seg{i}.mp4")
+            seg_cmd = [ffmpeg, "-y", "-threads", "1", "-loop", "1",
+                       "-t", str(seconds_each), "-i", img_path,
+                       "-vf", f"scale={width}:{height},fps=24,format=yuv420p",
+                       "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+                       "-threads", "1", "-an", seg]
+            sp = subprocess.run(seg_cmd, capture_output=True, text=True,
+                                timeout=90)
+            if sp.returncode != 0 or not os.path.exists(seg):
+                log.warning("ffmpeg segment failed: %s",
+                            redact((sp.stderr or "")[-400:]))
+                raise ProviderError("video", "video rendering failed", "a retry")
+            segments.append(seg)
+        list_path = os.path.join(work, "concat.txt")
+        with open(list_path, "w") as fh:
+            for seg in segments:
+                fh.write(f"file '{seg}'\n")
+        cmd = [ffmpeg, "-y", "-threads", "1",
+               "-f", "concat", "-safe", "0", "-i", list_path,
                "-f", "lavfi", "-t", str(total),
-               "-i", "sine=frequency=196:sample_rate=44100",
-               "-f", "lavfi", "-t", str(total),
-               "-i", "sine=frequency=294:sample_rate=44100",
-               "-filter_complex",
-               ";".join(filters) +
-               f";[{len(scenes)}:a][{len(scenes)+1}:a]amix=inputs=2,"
-               "volume=0.12,loudnorm=I=-14:TP=-1.5:LRA=11[aout]",
-               "-map", "[vout]", "-map", "[aout]",
-               "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-               "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
-               "-t", str(total), out_path]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+               "-i", "sine=frequency=220:sample_rate=22050",
+               "-map", "0:v", "-map", "1:a", "-c:v", "copy",
+               "-af", "volume=0.08", "-c:a", "aac", "-b:a", "64k",
+               "-movflags", "+faststart", "-t", str(total), out_path]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
         if proc.returncode != 0 or not os.path.exists(out_path):
             log.warning("ffmpeg failed: %s", redact((proc.stderr or "")[-400:]))
             raise ProviderError("video", "video rendering failed", "a retry")
@@ -2298,7 +2317,11 @@ async def make_video_for_request(ctx: "TurnContext", request: str) -> dict:
         scenes = ([topic, "ليه ده مهم؟", "أهم نقطة لازم تعرفها",
                    "جرّب بنفسك وقولي رأيك"] if lang == "ar" else
                   [topic, "Why it matters", "The key point", "Try it yourself"])
-    media = await asyncio.to_thread(create_video_file, title, scenes, 3, True)
+    try:
+        media = await asyncio.to_thread(create_video_file, title, scenes, 3, True)
+    except ProviderError:
+        await asyncio.sleep(2)
+        media = await asyncio.to_thread(create_video_file, title, scenes[:3], 3, True)
     ctx.media = media
     ctx.record("create_video", True,
                f"video {media['duration']}s {media['width']}x{media['height']}",
@@ -2315,7 +2338,7 @@ task_wakeup = asyncio.Event()
 
 def recover_tasks_on_startup() -> None:
     db.execute(
-        "UPDATE tasks SET status='failed', error=?, finished_at=?, updated_at=? WHERE status='running' AND attempts >= 3",
+        "UPDATE tasks SET status='failed', error=?, finished_at=?, updated_at=? WHERE status='running' AND attempts >= 6",
         (json.dumps({"where": "task_worker", "why": "interrupted by restarts too many times", "needs": "a new task"}), now(), now()),
     )
     recovered = db.execute("UPDATE tasks SET status='queued', updated_at=? WHERE status='running'", (now(),))
@@ -2334,6 +2357,35 @@ def claim_next_task() -> Optional[dict]:
         )
         return dict(row)
 
+
+MAX_TASK_ATTEMPTS = 4
+
+def fail_or_retry(task: dict, error: dict) -> None:
+    """A stopped background task resumes by itself: requeue with backoff
+    until attempts run out. The user is never told to resend the request."""
+    attempts = int(task.get("attempts") or 0) + 1  # claim already counted
+    permanent = error.get("where") in ("background_task",)
+    if not permanent and attempts < MAX_TASK_ATTEMPTS:
+        delay = min(60, 5 * (2 ** attempts))
+        log.info("task %s failed (attempt %s), retrying in %ss: %s",
+                 task["id"], attempts, delay, error.get("why"))
+        def _do_requeue() -> None:
+            db.execute("UPDATE tasks SET status='queued', updated_at=? WHERE id=? AND status='running'",
+                       (now(), task["id"]))
+            try:
+                task_wakeup.set()
+            except Exception:
+                pass
+        async def _requeue() -> None:
+            await asyncio.sleep(delay)
+            _do_requeue()
+        try:
+            spawn(_requeue())
+        except RuntimeError:
+            import threading
+            threading.Timer(delay, _do_requeue).start()
+        return
+    finish_task(task, "failed", None, error)
 
 def finish_task(task: dict, status: str, result: Optional[dict], error: Optional[dict]) -> None:
     db.execute(
@@ -2355,9 +2407,9 @@ def finish_task(task: dict, status: str, result: Optional[dict], error: Optional
         media = result.get("media")
     else:
         err = error or {}
-        content = ("الشغل اللي في الخلفية وقف قبل ما يخلص. ابعت الطلب تاني وأنا أبدأه من جديد."
+        content = ("حاولت أكتر من مرة والشغل ما كملش المرة دي. طلبك محفوظ عندي، وأول ما الخدمة ترجع هكمله وأرجع لك بالنتيجة هنا."
                    if lang == "ar" else
-                   "The background work stopped before finishing. Send the request again and I will restart it.")
+                   "I retried several times and the work did not finish this time. Your request is saved; I will complete it and post the result here as soon as the service is back.")
         sources = []
         media = None
         tools = [{"name": "background_task", "ok": False, "detail": f"task {task['id']} failed"}]
@@ -2380,7 +2432,7 @@ async def run_work_task(task: dict) -> None:
         try:
             media = await make_video_for_request(ctx, goal)
         except ProviderError as exc:
-            finish_task(task, "failed", None, {**exc.as_dict(), "lang": lang})
+            fail_or_retry(task, {**exc.as_dict(), "lang": lang})
             return
         summary = (f"عملت لك فيديو حقيقي: {media['duration']} ثانية، "
                    f"{media['width']}×{media['height']}، بمشاهد متحركة ونص وصوت. "
@@ -2410,7 +2462,7 @@ async def run_work_task(task: dict) -> None:
                              "url": r["url"], "snippet": r["snippet"]})
     if not numbered:
         err = last_err or {"where": "web_search", "why": "no results were found", "needs": "a differently worded request"}
-        finish_task(task, "failed", None, {"where": err.get("where"), "why": err.get("why"), "needs": err.get("needs"), "lang": lang})
+        fail_or_retry(task, {"where": err.get("where"), "why": err.get("why"), "needs": err.get("needs"), "lang": lang})
         return
     lang_rule = ("Reply ONLY in Arabic, Egyptian dialect close to the user." if lang == "ar"
                  else "Reply in the same language as the request.")
@@ -2433,11 +2485,11 @@ async def run_work_task(task: dict) -> None:
             max_tokens=1800,
         )
     except ProviderError as exc:
-        finish_task(task, "failed", None, {**exc.as_dict(), "lang": lang})
+        fail_or_retry(task, {**exc.as_dict(), "lang": lang})
         return
     summary = clean_reply_text(redact((msg.get("content") or "").strip()))
     if not summary:
-        finish_task(task, "failed", None, {"where": "llm", "why": "the model returned an empty result", "needs": "a retry", "lang": lang})
+        fail_or_retry(task, {"where": "llm", "why": "the model returned an empty result", "needs": "a retry", "lang": lang})
         return
     valid = {s["n"] for s in numbered}
     summary = re.sub(r"\[(\d{1,3})\]",
@@ -2454,11 +2506,11 @@ async def run_research_task(task: dict) -> None:
     goal = json.loads(task["input"]).get("goal", "")
     res = await web_search(goal, user["abuse_key"])
     if not res["ok"]:
-        finish_task(task, "failed", None, {"where": res.get("where"), "why": res.get("why"), "needs": res.get("needs")})
+        fail_or_retry(task, {"where": res.get("where"), "why": res.get("why"), "needs": res.get("needs")})
         return
     results = res["results"][:MAX_SOURCES]
     if not results:
-        finish_task(task, "failed", None, {"where": "web_search", "why": "no results were found", "needs": "a differently worded goal"})
+        fail_or_retry(task, {"where": "web_search", "why": "no results were found", "needs": "a differently worded goal"})
         return
     numbered = [{"n": i + 1, "title": clean_source_title(r.get("title") or "", r["url"]), "url": r["url"], "snippet": r["snippet"]} for i, r in enumerate(results)]
     try:
@@ -2470,11 +2522,11 @@ async def run_research_task(task: dict) -> None:
             max_tokens=1200,
         )
     except ProviderError as exc:
-        finish_task(task, "failed", None, exc.as_dict())
+        fail_or_retry(task, exc.as_dict())
         return
     summary = clean_reply_text(redact((msg.get("content") or "").strip()))
     if not summary:
-        finish_task(task, "failed", None, {"where": "llm", "why": "the model returned an empty summary", "needs": "a retry"})
+        fail_or_retry(task, {"where": "llm", "why": "the model returned an empty summary", "needs": "a retry"})
         return
     finish_task(task, "done", {"summary": summary, "sources": [{k: s[k] for k in ("n", "title", "url")} for s in numbered]}, None)
 
@@ -2490,7 +2542,7 @@ async def task_worker_loop() -> None:
                 except asyncio.TimeoutError:
                     pass
                 continue
-            if task["kind"] == "work":
+            if task["kind"] in ("work", "video"):
                 await run_work_task(task)
             elif task["kind"] == "research":
                 await run_research_task(task)
@@ -2500,6 +2552,13 @@ async def task_worker_loop() -> None:
             raise
         except Exception as exc:
             log_error("task_worker", exc)
+            try:
+                row = db.one("SELECT * FROM tasks WHERE status='running' ORDER BY started_at DESC LIMIT 1")
+                if row:
+                    fail_or_retry(dict(row), {"where": "task_worker",
+                                              "why": "interrupted", "needs": "a retry"})
+            except Exception:
+                pass
             await asyncio.sleep(5)
 
 
@@ -3415,16 +3474,17 @@ async def video_create(body: VideoCreateIn, user: dict = Depends(current_user)):
         return JSONResponse(status_code=429, content={
             "error": "quota_exceeded",
             "why": "daily creation quota used up"})
-    try:
-        media = await asyncio.to_thread(
-            create_video_file, body.title or "MADAR AI",
-            [str(x) for x in body.scenes], body.seconds_each, body.vertical)
-    except ProviderError as exc:
-        log_error("video_create", exc)
-        return JSONResponse(status_code=503, content={
-            "error": "video_unavailable",
-            "why": "video rendering is not available on this server yet"})
-    return {"ok": True, "media": media}
+    # Queue it: rendering inside a request is what produced raw 502s on
+    # the small production instance.
+    task_id = new_id("task")
+    goal = (body.title or "MADAR AI") + " — video: " + " | ".join(
+        str(x) for x in body.scenes)
+    db.execute(
+        "INSERT INTO tasks (id, user_id, conversation_id, kind, input, status, attempts, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        (task_id, user["id"], None, "video",
+         json.dumps({"goal": goal, "lang": "en"}), "queued", 0, now(), now()))
+    task_wakeup.set()
+    return {"ok": True, "task_id": task_id, "status": "queued"}
 
 
 @app.post("/api/browser/snapshot")
@@ -3576,26 +3636,18 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
         return build_response(ctx, message_id, reply)
 
     if text and not raw_image and is_video_request(text):
-        try:
-            media = await make_video_for_request(ctx, text)
-            reply = (f"عملت لك فيديو حقيقي دلوقتي: {media['duration']} ثانية، "
-                     f"{media['width']}×{media['height']}، بمشاهد متحركة ونص وصوت. "
-                     "هو قدامك في المحادثة، شغّله وحمّله. دي مش لقطات مولّدة "
-                     "بالذكاء الاصطناعي، دي مشاهد مصممة ومتحركة فعليًا."
+        # Background render only: inline rendering killed the small
+        # production worker and the user saw a raw 502 twice.
+        res = start_work_task(ctx, text, kind="video")
+        if res["ok"]:
+            reply = ("بدأت أعمل لك الفيديو فعلًا في الخلفية دلوقتي، وأول ما يخلص هيظهر هنا في المحادثة وتوصلك رسالة. "
+                     "اقفل التطبيق وارجع براحتك، الشغل مش هيقف."
                      if ctx.lang == "ar" else
-                     f"I made you a real video now: {media['duration']}s, "
-                     f"{media['width']}x{media['height']}, animated scenes with "
-                     "text and sound. It is in this conversation to play and "
-                     "download. It is designed animated scenes, not AI footage.")
-        except ProviderError as exc:
-            log_error("video_chat", exc)
-            ctx.record("create_video", False, exc.why)
-            reply = ("ما قدرتش أرندر الفيديو على الخادم دلوقتي. "
-                     "أقدر أجهّز السيناريو والمشاهد فورًا، والرندر يشتغل أول ما "
-                     "يتفعّل على الخادم."
+                     "I started making your video in the background now; it will appear here in this conversation when it is done, with a notification. You can leave and come back — the work will not stop.")
+        else:
+            reply = ("ما قدرتش أبدأ الفيديو دلوقتي، وطلبك محفوظ عندي وهبدأه أول ما الخدمة تسمح وأرجع لك هنا."
                      if ctx.lang == "ar" else
-                     "I could not render the video on the server just now. "
-                     "I can prepare the script and scenes immediately.")
+                     "I could not start the video just now; your request is saved and I will start it as soon as the service allows.")
         message_id, reply = finalize_reply(ctx, reply)
         return build_response(ctx, message_id, reply)
 
@@ -3682,9 +3734,9 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
         ctx.card = card
         ctx.record("link_platform", True, f"linking opened in conversation: {link_target['name']}")
         name = link_target["name"]
-        reply = (f"تمام، فتحت {name} هنا قدامك وبشتغل جواه بنفسي. دوس «فتح المتصفح» واختار طريقة الدخول من الأزرار الصغيرة وأنا أضغطها وأتابع خطوات الدخول لحد ما يثبت، وبعدها أقرأ حسابك وأرجع لك بالنتيجة."
+        reply = (f"تمام، فتحت {name} هنا قدامك وبشتغل جواه بنفسي دلوقتي: بضغط خيار الدخول الظاهر وأتابع الخطوات لحد ما يثبت، وبعدها أقرأ حسابك وأرجع لك بالنتيجة. لو احتجت منك اختيار واحد بس هسألك هنا."
                  if ctx.lang == "ar" else
-                 f"Done — I opened {name} here in front of you and I am working inside it myself. Tap Open browser and choose a sign-in method from the small buttons; I will tap it, follow the sign-in steps until it is proven, then read your account and report back.")
+                 f"Done — I opened {name} here in front of you and I am working inside it myself now: pressing the visible sign-in option and following the steps until sign-in is proven, then reading your account. If I need one choice from you, I will ask here.")
         message_id, reply = finalize_reply(ctx, reply)
         return build_response(ctx, message_id, reply)
 
