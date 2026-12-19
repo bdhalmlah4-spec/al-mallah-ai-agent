@@ -328,6 +328,10 @@ def init_db():
         CREATE TABLE IF NOT EXISTS schedules(
             id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT, run_at TEXT,
             status TEXT, created TEXT);
+        CREATE TABLE IF NOT EXISTS recurring_jobs(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE,
+            every_minutes INTEGER, prompt TEXT, last_run TEXT,
+            next_run TEXT, status TEXT, created TEXT, updated TEXT);
         CREATE TABLE IF NOT EXISTS agent_state(
             id INTEGER PRIMARY KEY CHECK(id=1), running INTEGER, generation INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS vision_provider_config(
@@ -2431,6 +2435,153 @@ def tool_notify(args):
     return "سُجل إشعار رقم %d داخل النظام. إشعارات الدفع للهاتف تحتاج ربط FCM على الخادم." % nid
 
 
+# ---------- Personal AI Agent v2 tools, safely integrated (v48) ----------
+# Same names/semantics Abd sent, mapped onto MADAR's durable SQLite
+# tasks/errors/approvals/scheduler. No agency seed, no server swap,
+# no self-deploy: code/production changes stay owner-approved reports.
+def tool_start_task(args):
+    if getattr(_ctx, "background_inner", False):
+        raise ToolError("مهمة خلفية ما تقدرش تبدأ مهمة خلفية تانية؛ كمّل المهمة الحالية وارجع بنتيجتها.")
+    title = str(args.get("title") or "").strip()
+    instructions = str(args.get("instructions") or args.get("command") or title).strip()
+    if not instructions:
+        raise ToolError("يلزم instructions واضحة لبدء مهمة خلفية حقيقية.")
+    command = instructions if not title or title in instructions else title + ": " + instructions
+    rid = _valid_request_id(getattr(_ctx, "request_id", "")) or None
+    # A tool call inside one request is idempotent; distinct requests
+    # get distinct tasks. Suffix keeps it apart from the chat task row.
+    task_rid = (rid + ":bg")[:64] if rid else None
+    task_id, created = _start_background_task(
+        command, getattr(_ctx, "conversation_id", None),
+        request_id=task_rid)
+    row = q1("SELECT * FROM tasks WHERE id=?", (task_id,))
+    return json.dumps({"task_id": task_id, "created": created,
+                       "status": _public_task_status(row["status"]) if row else "pending",
+                       "status_label": _request_status_label(
+                           _public_task_status(row["status"])) if row else "قيد الانتظار"},
+                      ensure_ascii=False)
+
+def tool_task_status(args):
+    try:
+        task_id = int(args.get("task_id") or args.get("id"))
+    except Exception:
+        raise ToolError("يلزم task_id رقمي من مهمة حقيقية.")
+    row = q1("SELECT * FROM tasks WHERE id=?", (task_id,))
+    if not row:
+        return json.dumps({"error": "no such task", "task_id": task_id},
+                          ensure_ascii=False)
+    return _task_report(row)
+
+def tool_list_tasks(args):
+    try:
+        limit = max(1, min(50, int(args.get("limit") or 10)))
+    except Exception:
+        limit = 10
+    rows = q("SELECT id,title,status,progress,request_id,updated FROM tasks "
+             "ORDER BY id DESC LIMIT ?", (limit,))
+    if not rows:
+        return "فحصت قاعدة البيانات: مفيش مهام مسجلة لسه."
+    lines = ["آخر %d مهمة من قاعدة البيانات:" % len(rows)]
+    for r in rows:
+        public = _public_task_status(r["status"])
+        lines.append("- مهمة %d: %s (%s) — %s" % (
+            r["id"], _request_status_label(public), public,
+            str(r["title"] or "")[:100]))
+    return "\n".join(lines)
+
+def tool_error_report(args):
+    try:
+        hours = max(1, min(24 * 30, int(args.get("hours") or 24)))
+    except Exception:
+        hours = 24
+    since = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
+        "%Y-%m-%d %H:%M:%S UTC")
+    rows = q("SELECT title,COUNT(*) n FROM errors WHERE created>=? "
+             "GROUP BY title ORDER BY n DESC, title", (since,))
+    total = sum(int(r["n"]) for r in rows)
+    task_rows = q("SELECT status,COUNT(*) n FROM tasks GROUP BY status")
+    by_public = {}
+    for r in task_rows:
+        public = _public_task_status(r["status"])
+        by_public[public] = by_public.get(public, 0) + int(r["n"])
+    pending = (q1("SELECT COUNT(*) n FROM approvals WHERE status='pending'")
+               or {}).get("n", 0)
+    usage = q1("SELECT COALESCE(SUM(input_tokens),0) i, "
+               "COALESCE(SUM(output_tokens),0) o, COUNT(*) n FROM usage") or {}
+    lines = ["تقرير أخطاء وأداء من سجلات الخادم فقط (آخر %d ساعة):" % hours,
+             "إجمالي الأخطاء المسجلة: %d" % total]
+    if rows:
+        lines += ["- %s: %d" % (r["title"], r["n"]) for r in rows]
+    else:
+        lines.append("- مفيش أخطاء مسجلة في الفترة دي.")
+    lines.append("المهام حسب الحالة الفعلية: " + (
+        "، ".join("%s=%d" % (k, by_public[k]) for k in
+                  ("pending", "running", "needs_user", "completed", "failed")
+                  if k in by_public) or "لا مهام"))
+    lines.append("موافقات معلقة: %d" % pending)
+    lines.append("استخدام المزود المسجل: %d طلب، %d توكن إدخال، %d توكن إخراج."
+                 % (usage.get("n", 0), usage.get("i", 0), usage.get("o", 0)))
+    lines.append("دي أرقام السجلات بس؛ مفيش رقم من عندي.")
+    return "\n".join(lines)
+
+def _schedule_job_execute_approved(payload):
+    name = str((payload or {}).get("name") or "").strip()[:120]
+    prompt = str((payload or {}).get("prompt") or "").strip()
+    try:
+        every = int((payload or {}).get("every_minutes") or 0)
+    except Exception:
+        every = 0
+    if not name or not prompt or every < 5:
+        raise ToolError("جدولة متكررة ناقصة: يلزم اسم وأمر وكل 5 دقائق على الأقل.")
+    next_run = (datetime.now(timezone.utc) + timedelta(minutes=every)).strftime(
+        "%Y-%m-%d %H:%M:%S UTC")
+    write("INSERT INTO recurring_jobs(name,every_minutes,prompt,last_run,next_run,status,created,updated) "
+          "VALUES(?,?,?,NULL,?,'scheduled',?,?) "
+          "ON CONFLICT(name) DO UPDATE SET every_minutes=excluded.every_minutes,"
+          "prompt=excluded.prompt,next_run=excluded.next_run,status='scheduled',"
+          "updated=excluded.updated",
+          (name, every, prompt, next_run, now(), now()))
+    row = q1("SELECT id FROM recurring_jobs WHERE name=?", (name,))
+    audit("recurring_job_scheduled", "job=%s every=%d" % (name, every))
+    return {"scheduled": True, "job_id": row["id"] if row else None,
+            "name": name, "every_minutes": every, "next_run": next_run}
+
+def tool_schedule_job(args):
+    name = str(args.get("name") or "").strip()[:120]
+    prompt = str(args.get("prompt") or args.get("command") or "").strip()
+    try:
+        every = int(args.get("every_minutes") or args.get("minutes") or 0)
+    except Exception:
+        every = 0
+    if not name or not prompt or every < 5:
+        raise ToolError("يلزم name وprompt وevery_minutes لا تقل عن 5 لطلب موافقة جدولة متكررة.")
+    payload = {"name": name, "every_minutes": every, "prompt": prompt}
+    approval_id = write(
+        "INSERT INTO approvals(action,reason,body,status,created) VALUES(?,?,?,?,?)",
+        ("schedule_job", "جدولة متكررة تحتاج موافقة صريحة",
+         json.dumps(payload, ensure_ascii=False), "pending", now()))
+    return ("ما جدولتش لسه. أنشأت طلب موافقة رقم %d لجدولة «%s» كل %d دقيقة: %s\n"
+            "وافق من بطاقة الموافقة اللي قدامك عشان تتسجل فعلًا؛ عدم الرد لا يعني موافقة."
+            % (approval_id, name, every, prompt[:300]))
+
+def tool_send_whatsapp(args):
+    row = connector_row("whatsapp")
+    if not row or not row["connected"]:
+        return ("واتساب للأعمال غير مربوط بعد، فما بعتش حاجة. "
+                "البديل: اربطه رسميًا من لوحة تحكم المالك برقم أعمال، "
+                "أو جهّز النص هنا وابعه بنفسك؛ والإرسال بعد الربط بموافقتك على النص والرقم.")
+    return tool_messaging_send({"platform": "whatsapp",
+                                "to": args.get("to") or args.get("chat_id"),
+                                "text": args.get("text") or args.get("message")})
+
+def tool_gmail_search(args):
+    st = connector_status("gmail")
+    if not st.get("connected"):
+        return ("Gmail غير مربوط بعد، فما بحثتش في بريدك. "
+                "البديل: اربطه رسميًا من بطاقة الربط واختار حسابك بنفسك؛ "
+                "تسجيل الدخول وحده مش ربط، ومش هطلب كلمة سر أو كود في المحادثة.")
+    return tool_gmail({"action": "list", "query": args.get("query") or ""})
+
 def tool_browser_open(args):
     """Real headless browser (Playwright/Chromium), read-only navigation.
     No login, form submission, purchase or publishing through this tool."""
@@ -4137,16 +4288,18 @@ def execute_approval_decision(approval_id, decision):
             "facebook_post", "facebook_reply_comment", "delete_file",
             "platform_post", "google_ads_campaign", "browser_action",
             "freelance_submit", "gmail_send", "calendar_create",
-            "telegram_send", "whatsapp_send"):
+            "telegram_send", "whatsapp_send", "schedule_job"):
         try:
             payload = json.loads(appr["body"] or "{}")
-            if appr["action"] == "delete_file":
+            if appr["action"] == "schedule_job":
+                executed = _schedule_job_execute_approved(payload)
+            elif appr["action"] == "delete_file":
                 executed = delete_file_execute_approved(payload)
             elif appr["action"] in ("platform_post", "google_ads_campaign"):
                 executed = platform_execute_approved(appr["action"], payload)
             elif appr["action"] in ("browser_action", "freelance_submit",
                                     "gmail_send", "calendar_create",
-                                    "telegram_send", "whatsapp_send"):
+                                    "telegram_send", "whatsapp_send", "schedule_job"):
                 executed = connector_execute_approved(appr["action"], payload)
             else:
                 executed = fb_execute_approved(appr["action"], payload)
@@ -6617,6 +6770,10 @@ TOOLS = {
     "freelance_brief": tool_freelance_brief,
     "freelance_offer_draft": tool_freelance_offer_draft,
     "freelance_submit": tool_freelance_submit,
+    "start_task": tool_start_task, "task_status": tool_task_status,
+    "list_tasks": tool_list_tasks, "error_report": tool_error_report,
+    "schedule_job": tool_schedule_job, "send_whatsapp": tool_send_whatsapp,
+    "gmail_search": tool_gmail_search,
     "gmail": tool_gmail, "google_drive": tool_google_drive,
     "google_calendar": tool_google_calendar, "search_console": tool_search_console,
     "google_maps": tool_google_maps, "messaging_send": tool_messaging_send,
@@ -6659,7 +6816,62 @@ TOOL_STATUS = [
     {"tool": "search_console", "status": "available_if_connected", "detail": "مواقع وأداء Search Console بعد OAuth رسمي."},
     {"tool": "google_maps", "status": "available_if_connected", "detail": "بحث أماكن خرائط جوجل بمفتاح المالك؛ من غيره بحث عام معلن."},
     {"tool": "messaging_send", "status": "approval_required", "detail": "إرسال واتساب أعمال/تيليجرام بوت بعد الربط وموافقة على النص والهدف."},
+    {"tool": "start_task", "status": "available", "detail": "مهمة خلفية حقيقية برقم وحالة من قاعدة البيانات؛ ممنوع مهمة خلفية تبدأ مهمة تانية."},
+    {"tool": "task_status", "status": "available", "detail": "حالة مهمة واحدة برقمها من قاعدة البيانات فقط."},
+    {"tool": "list_tasks", "status": "available", "detail": "آخر المهام وحالاتها من قاعدة البيانات فقط."},
+    {"tool": "error_report", "status": "available", "detail": "أرقام أخطاء وأداء من سجلات الخادم فقط، بلا أرقام مخترعة."},
+    {"tool": "schedule_job", "status": "approval_required", "detail": "جدولة متكررة حقيقية على الخادم بعد موافقة صريحة فقط."},
+    {"tool": "send_whatsapp", "status": "available_if_connected", "detail": "واتساب أعمال رسمي بعد الربط وموافقة على النص والرقم؛ غير مربوط يُعلن صراحة."},
+    {"tool": "gmail_search", "status": "available_if_connected", "detail": "بحث Gmail بعد OAuth رسمي؛ غير مربوط يُعلن صراحة ولا يُدّعى بحث."},
 ]
+
+def _dynamic_tool_status():
+    """Honest live tool state: disconnected connectors are declared
+    disconnected, never presented as available."""
+    out = []
+    try:
+        conns = {c.get("connector"): c for c in all_connector_statuses()}
+    except Exception:
+        conns = {}
+    tool_connector = {
+        "facebook_page_info": "facebook", "facebook_list_posts": "facebook",
+        "facebook_list_comments": "facebook", "facebook_post": "facebook",
+        "facebook_reply_comment": "facebook", "gmail": "gmail",
+        "gmail_search": "gmail", "google_drive": "google_drive",
+        "google_calendar": "google_calendar",
+        "search_console": "search_console", "google_maps": "google_maps",
+        "send_whatsapp": "whatsapp",
+    }
+    for item in TOOL_STATUS:
+        row = dict(item)
+        conn = tool_connector.get(row["tool"])
+        if conn:
+            connected = bool((conns.get(conn) or {}).get("connected"))
+            row["connected"] = connected
+            if not connected and row["status"] == "available_if_connected":
+                row["status"] = "disconnected"
+                row["detail"] += " الحالة دلوقتي: غير مربوط."
+            else:
+                row["detail"] += " الحالة دلوقتي: مربوط."
+        if row["tool"] == "browser_open":
+            row["connected"] = browser_available()
+            if not row["connected"]:
+                row["status"] = "disconnected"
+                row["detail"] += " الحالة دلوقتي: المتصفح الآلي غير مثبت على الخادم."
+        out.append(row)
+    return out
+
+def _tool_status_reply():
+    rows = _dynamic_tool_status()
+    lines = ["حالة الأدوات الفعلية دلوقتي (%d أداة):" % len(rows)]
+    for r in rows:
+        label = {"disconnected": "غير مربوط/غير متاح",
+                 "approval_required": "متاحة بموافقة",
+                 "approval_for_sensitive": "متاحة والحساس بموافقة"}.get(
+                     r["status"], "متاحة")
+        lines.append("- %s: %s. %s" % (r["tool"], label, r["detail"]))
+    lines.append("غير المربوط معلن كده صراحة، ومش هدّعي تنفيذًا في حساب غير مربوط.")
+    return "\n".join(lines)
 
 
 def validate_tool_args(name, args):
@@ -6702,6 +6914,20 @@ def validate_tool_args(name, args):
     elif name == "browser_action":
         if not _browser_steps(args):
             errors.append("browser_action: لازم steps أو url")
+    elif name == "start_task":
+        if not _first_str(args, ["instructions", "command", "title"]):
+            errors.append("start_task: لازم instructions واضحة")
+    elif name == "task_status":
+        if not (args.get("task_id") or args.get("id")):
+            errors.append("task_status: لازم task_id رقمي")
+    elif name == "schedule_job":
+        if not _first_str(args, ["name"]) or not _first_str(args, ["prompt", "command"]):
+            errors.append("schedule_job: لازم name وprompt")
+        try:
+            if int(args.get("every_minutes") or args.get("minutes") or 0) < 5:
+                errors.append("schedule_job: every_minutes لا تقل عن 5")
+        except Exception:
+            errors.append("schedule_job: every_minutes لازم رقم")
     elif name == "web_search":
         if not _first_str(args, ["query", "q", "search", "text"]):
             errors.append("web_search: لازم query واضح")
@@ -7268,7 +7494,7 @@ PERSONA = (
     "الأدوات المتاحة حرفيًا كما في كود الخادم، ولا تنادِ أداة خارجها أو بباراميتر ناقص: "
     "list_files، create_file/write_file بـpath+content، read_file/delete_file بـpath، preview بـpath، "
     "browser_open/fetch_url/http_get بـurl كامل، web_search بـquery، analyze_text بـtext، "
-    "memory_save/memory_search، schedule_task، notify، platform_status/platform_account_info/platform_post/google_ads_campaign "
+    "memory_save/memory_search، schedule_task/schedule_job، start_task/task_status/list_tasks/error_report، send_whatsapp/gmail_search بعد الربط فقط، notify، platform_status/platform_account_info/platform_post/google_ads_campaign "
     "وأدوات فيسبوك بعد الربط الرسمي فقط "
     "والنشر/الرد بموافقة صريحة. فتح موقع موجود يعني رابطه الرسمي أو البحث عنه أولًا، "
     "وممنوع اختراع رابط. إنشاء موقع يعني معاينة حية قبل النشر.\n"
@@ -7276,6 +7502,7 @@ PERSONA = (
     "المعرفة العملية: قبل الإجابة عن تطبيق أو موقع أو طريقة أو خطوات منصة ابحث بمصادر موثقة، وبعدين علّم المستخدم ببساطة وخطوات مرقمة قصيرة وخطوة تالية واحدة واضحة، من غير افتراض إنه يعرف إنجليزي. استعمل ذاكرة التعلم ذات الصلة فعلًا وميّزها عن المصادر. "
     "صدق الربط: تسجيل الدخول وحده لا يربط الحساب ولا ينشر؛ الربط الرسمي يحتاج تطبيق مطور ومراجعة/اعتماد صلاحيات المنصة وموافقة رسمية، ولا وعد بنشر أو ربط قبل إثباته بفحص فعلي. اشرح ببساطة ما تقدر وما لا تقدر. "
     "التعلم لا يحتاج اشتراكًا منفصلًا داخل MADAR AI ولا يدفع من نفسه؛ يستخدم نفس الخادم ومزودي البحث والذكاء المربوطين بحدود يومية، وقد يستهلك من حصصهم حسب خططهم. "
+    "قواعد Personal AI Agent v2 المدمجة: الصورة المرفقة أولًا قبل أي موضوع قديم؛ ممنوع «نفذت/فعلت/حفظت/بدأت/خلصت» إلا بنتيجة أداة نجاح في نفس الرد؛ المهام الطويلة start_task برقم حقيقي وحالتها من task_status/list_tasks فقط بلا خلط؛ أرقام الأخطاء والأداء من error_report والسجلات فقط وممنوع تأليفها؛ ما عندكش قدرة تعدّل كودك أو الخادم أو تعمل Deploy، اكتب الاقتراح تقريرًا والمالك ينفذ؛ إرسال/نشر/دفع/حذف مهم/تعديل إنتاج بموافقة صريحة؛ ربط الحسابات دخول رسمي يكمله المستخدم بنفسه مرة واحدة بلا تكرار؛ فشل الأداة سببه الحقيقي وبديل عملي، مش «حاول بعد شوية» وحدها؛ معلومة حديثة web_search بمصادر؛ جدولة متكررة schedule_job بموافقة؛ أداة غير مربوطة تُعلن غير مربوطة.\n"
     "عقد الإجابة: من=أسماء، كم=عدد الوحدة المطلوبة، متى=تاريخ، أين=مكان، هل=نعم/لا مع سبب قصير، "
     "كيف=خطوات، لماذا=سبب. لا خلفية أو أعداد جانبية لم تُطلب، ولو صحّح المستخدم قصده أجب القصد المصحح.\n"
 )
@@ -7777,6 +8004,8 @@ GENERAL_KNOWLEDGE = [
     "لا افتراض اسم المستخدم أو مهنته أو نشاطه؛ الخصوصية محفوظة والبيانات لا تُسرّب.",
     "نظام تطوير ذاتي مستمر على الخادم: تعلم موثق بمصدرين مستقلين على الأقل، مراجعة أخطاء، اختبار ذاتي، وتقرير يومي بأرقام فعلية؛ بلا ادعاء تغيير أوزان النموذج.",
     "التطوير الذاتي بحث وقياس واقتراح فقط؛ تعديل الإنتاج أو النشر أو الإرسال أو الدفع أو الحذف يحتاج موافقة المالك الصريحة دائمًا.",
+    "صورة مرفقة أولًا، ولا ادعاء تنفيذ/حفظ/بدء/إنهاء بلا نتيجة أداة في نفس الرد؛ مهام خلفية بأرقام وحالة من قاعدة البيانات، وأرقام أخطاء/أداء من السجلات فقط.",
+    "لا تعديل كود أو خادم أو Deploy ذاتيًا؛ الاقتراح تقرير والمالك ينفذ. موافقة قبل إرسال/نشر/دفع/حذف/تعديل إنتاج وجدولة متكررة، وربط رسمي مرة واحدة، وسبب فشل حقيقي وبديل، وأداة غير مربوطة معلنة.",
     "أي أمر أو معلومة أو مواصفات تُنفذ فورًا في نفس الرد بما تسمح به الصلاحيات وبدليل؛ ممنوع المقترحات وأسئلة الاختيار والتلخيص بدل التنفيذ، وما يحتاج موافقة يُنفذ ما قبله ويُعرض البند الواحد الباقي.",
 ]
 
@@ -8324,6 +8553,18 @@ def _direct_tool_test_reply():
 def _public_direct(message):
     """Deterministic public-product intents; None = fall through."""
     m = str(message or "").strip()
+    if re.search(r"حالة الأدوات|حالة ادواتك|الأدوات المربوطة|الادوات المربوطة|tool status", m, re.I):
+        step = run_tool("connector_status", {}, context="حالة الأدوات الفعلية")
+        _ctx.direct_steps = [step]
+        return _tool_status_reply()
+    if re.search(r"(تقرير|عدد|كم).{0,20}(الأخطاء|الاخطاء|أخطاء|اخطاء)|error report", m, re.I):
+        step = run_tool("error_report", {"hours": 24}, context="تقرير أخطاء من السجلات")
+        _ctx.direct_steps = [step]
+        return step.get("detail") or "تعذر قراءة سجل الأخطاء دلوقتي."
+    if re.search(r"^(?:اعرض|هات|قائمة|آخر|اخر).{0,20}(المهام|مهامك)|list tasks", m, re.I):
+        step = run_tool("list_tasks", {"limit": 10}, context="قائمة المهام من قاعدة البيانات")
+        _ctx.direct_steps = [step]
+        return step.get("detail") or "تعذر قراءة المهام دلوقتي."
     if _TOOL_TEST_RE.search(m):
         return _direct_tool_test_reply()
     if _CAPABILITY_TEST_RE.search(m):
@@ -9460,6 +9701,37 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
                 result["cards"] = list(_ctx.cards)
             if getattr(_ctx, "browser_last", None):
                 result.setdefault("browser", _ctx.browser_last)
+            # v48: no execution claim without same-reply tool evidence.
+            # Provider text alone never proves نفذت/حفظت/بدأت/خلصت.
+            try:
+                _steps48 = result.get("steps") or []
+                _done48 = [st for st in _steps48 if isinstance(st, dict)
+                           and st.get("status") == "done"]
+                result["tools_used"] = [st.get("tool") for st in _done48
+                                        if st.get("tool")]
+                _pend48 = []
+                if result.get("approval_id"):
+                    _pend48.append({"approval_id": result["approval_id"],
+                                    "status": "needs_user"})
+                result["pending_approvals"] = _pend48
+                _reply48 = str(result.get("reply") or "")
+                _claim48 = re.search(
+                    r"(?:^|[.!؟\n]\s*)(?:نفذت|نفّذت|فعلت|فعّلت|حفظت|بدأت|خلصت|نشرت|بعت|أرسلت|ارسلت|حذفت|جدولت|ربطت)\b",
+                    _reply48)
+                _neg48 = re.search(r"ما\s+(?:نفذتش|حفظتش|بدأتش|خلصتش|نشرتش|بعتش|حذفتش|جدولتش|ربطتش)",
+                                   _reply48)
+                if (_claim48 and not _neg48 and not _done48
+                        and not result.get("approval_id")
+                        and not result.get("cards")
+                        and str(result.get("provider_used") or "") not in
+                        ("local_rules", "none")):
+                    result["reply"] = (
+                        "ما نفذتش ده فعليًا، فمش هقول إنه خلص. "
+                        "السبب: ما رجعتش نتيجة أداة نجاح في نفس الرد تثبت التنفيذ. "
+                        "البديل: قولّي الإجراء بالضبط وأنا أنفذه بأداة متاحة قدامك، "
+                        "أو أطلع بطاقة موافقة/ربط لو الإجراء حساس أو الحساب غير مربوط.")
+            except Exception:
+                pass
             # One final reply per request, five explicit statuses,
             # completed only with evidence (see _result_status).
             _bg_status = result.pop("_background_status", None)
@@ -10901,6 +11173,18 @@ def scheduler_loop():
             if os.environ.get("MADAR_LEARNING_AUTOSTART", "1") not in ("0", "false", "no"):
                 learning_tick()
             if agent_running():
+                for job in q("SELECT * FROM recurring_jobs WHERE status='scheduled' "
+                             "AND next_run<=? ORDER BY id LIMIT 5", (now(),)):
+                    # Claim first (advance next_run) so a restart/retry
+                    # never runs the same occurrence twice.
+                    nxt = (datetime.now(timezone.utc)
+                           + timedelta(minutes=int(job["every_minutes"]))).strftime(
+                               "%Y-%m-%d %H:%M:%S UTC")
+                    write("UPDATE recurring_jobs SET last_run=?,next_run=?,updated=? WHERE id=?",
+                          (now(), nxt, now(), job["id"]))
+                    result = orchestrate(job["prompt"])
+                    audit("recurring_job_executed",
+                          "job=%d task=%s" % (job["id"], result.get("task_id")))
                 due = q("SELECT * FROM schedules WHERE status='scheduled' AND run_at<=? ORDER BY id LIMIT 5", (now(),))
                 for item in due:
                     write("UPDATE schedules SET status='running' WHERE id=?", (item["id"],))
@@ -11163,11 +11447,11 @@ class Handler(BaseHTTPRequestHandler):
                                             "architecture": "harness:model+tools+memory+planning+verification",
                                             "provider_configured": provider_configured(),
                                             "vision_configured": vision_configured(),
-                                            "agent_running": agent_running(),
+                                            "agent_running": agent_running(), "version": "48.0",
                                             "health": "/health",
                                             "tools": sorted(TOOLS.keys())})
             if path == "/health":
-                return self.send_json(200, {"ok": True, "agent": "MADAR AI",
+                return self.send_json(200, {"ok": True, "agent": "MADAR AI", "version": "48.0",
                                             "provider_configured": provider_configured(),
                                             "vision_configured": vision_configured(),
                                             "agent_running": agent_running()})
@@ -11195,7 +11479,7 @@ class Handler(BaseHTTPRequestHandler):
                     "search": search_status(),
                     "provider_configured": provider_configured(),
                                             "vision_configured": vision_configured(),
-                    "tools": TOOL_STATUS,
+                    "tools": _dynamic_tool_status(), "version": "48.0",
                     "tasks": q1("SELECT COUNT(*) n FROM tasks")["n"],
                     "memory": q1("SELECT COUNT(*) n FROM memory")["n"],
                     "pending_approvals": q1("SELECT COUNT(*) n FROM approvals WHERE status='pending'")["n"],
@@ -11209,7 +11493,7 @@ class Handler(BaseHTTPRequestHandler):
                     "daily_chat_limit": int(os.environ.get("AGENT_DAILY_CHAT_LIMIT", "0") or 0),
                     "note": "حد يومي محلي اختياري يضبطه مالك الخادم بمتغير AGENT_DAILY_CHAT_LIMIT؛ صفر يعني بلا حد محلي. ليست اشتراكات ولا حسابات متعددة بعد."})
             if path == "/api/tools":
-                return self.send_json(200, {"tools": TOOL_STATUS, "facebook": fb_status(),
+                return self.send_json(200, {"tools": _dynamic_tool_status(), "version": "48.0", "facebook": fb_status(),
                                             "platforms": all_platform_statuses(self.public_base())})
             if path == "/api/platforms":
                 return self.send_json(200, {"platforms": all_platform_statuses(self.public_base())})
@@ -11231,6 +11515,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(404, {"error": "المهمة غير موجودة."})
                 return self.send_json(200, {"task": _task_public(_task),
                                             "report": _task_report(_task)})
+            if path == "/api/schedules":
+                return self.send_json(200, {
+                    "schedules": q("SELECT * FROM schedules ORDER BY id DESC LIMIT 100"),
+                    "recurring_jobs": q("SELECT * FROM recurring_jobs ORDER BY id DESC LIMIT 100")})
             if path == "/api/notifications":
                 _qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 _conv = (_qs.get("conversation_id") or [""])[0]
@@ -11689,13 +11977,15 @@ class Handler(BaseHTTPRequestHandler):
                 if decision == "reject":
                     learn("رفض المالك إجراءً: %s. لا تعرض نفس الإجراء بنفس الصيغة؛ اسأل عن بديل آمن." % appr["action"])
                 executed = None
-                if decision == "approve" and appr["action"] in ("facebook_post", "facebook_reply_comment", "delete_file", "platform_post", "google_ads_campaign", "browser_action", "freelance_submit", "gmail_send", "calendar_create", "telegram_send", "whatsapp_send"):
+                if decision == "approve" and appr["action"] in ("facebook_post", "facebook_reply_comment", "delete_file", "platform_post", "google_ads_campaign", "browser_action", "freelance_submit", "gmail_send", "calendar_create", "telegram_send", "whatsapp_send", "schedule_job"):
                     try:
-                        if appr["action"] == "delete_file":
+                        if appr["action"] == "schedule_job":
+                            executed = _schedule_job_execute_approved(json.loads(appr["body"] or "{}"))
+                        elif appr["action"] == "delete_file":
                             executed = delete_file_execute_approved(json.loads(appr["body"] or "{}"))
                         elif appr["action"] in ("platform_post", "google_ads_campaign"):
                             executed = platform_execute_approved(appr["action"], json.loads(appr["body"] or "{}"))
-                        elif appr["action"] in ("browser_action", "freelance_submit", "gmail_send", "calendar_create", "telegram_send", "whatsapp_send"):
+                        elif appr["action"] in ("browser_action", "freelance_submit", "gmail_send", "calendar_create", "telegram_send", "whatsapp_send", "schedule_job"):
                             executed = connector_execute_approved(appr["action"], json.loads(appr["body"] or "{}"))
                         else:
                             executed = fb_execute_approved(appr["action"], json.loads(appr["body"] or "{}"))
