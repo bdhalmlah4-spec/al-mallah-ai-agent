@@ -66,3 +66,10 @@ curl -X POST https://your-server/api/provider/config \
 - متصفح آلي وحسابات فيسبوك/Google وغيرها غير مربوطة؛ تحتاج ربطًا رسميًا وصلاحيات مالك الحساب، ولا يُدّعى التحكم فيها.
 - إشعارات الدفع للهاتف تحتاج FCM؛ الحالي تسجيل إشعارات داخل النظام.
 - اختبار مزود حقيقي يحتاج مفتاح المالك واشتراكه؛ الاختبارات هنا استخدمت مزودًا وهميًا محليًا.
+
+## Brain upgrade
+- Thinking core: plan, act, verify, replan for non-trivial requests.
+- `POST /api/browser/step`: the client sends a snapshot (page, headings, buttons, images, forms, popups, elements) and the result of its last action; the server verifies it and returns the next action, `needs_approval`, `needs_user`, `done` or `stopped`.
+- `GET /api/notifications?since=`: finished background tasks.
+- Video: asks for duration/format/voice/style first, then renders scenes with espeak-ng voice and music (needs ffmpeg and espeak-ng; both in the Dockerfile).
+See docs/TESTS.md.
