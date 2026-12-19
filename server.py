@@ -2206,6 +2206,47 @@ def _render_scene_image(text: str, index: int, width: int, height: int,
     img.save(out_path, "PNG")
 
 
+def _synth_music_wav(path: str, total_seconds: int) -> None:
+    """Cheerful generated music (melody + bass + soft chords) as a WAV.
+
+    The old single 220Hz sine at volume 0.08 was effectively inaudible on
+    a phone speaker while the reply claimed sound. This synthesizes a
+    real audible track with the stdlib only (light on the 512MB plan).
+    """
+    import math
+    import struct
+    import wave
+    sr = 22050
+    n = sr * total_seconds
+    # C major pentatonic melody, one note per 0.5s, looping progression
+    melody = [523.25, 587.33, 659.25, 783.99, 659.25, 587.33,
+              523.25, 440.00, 523.25, 587.33, 659.25, 587.33,
+              523.25, 587.33, 783.99, 880.00, 783.99, 659.25,
+              587.33, 523.25, 440.00, 392.00, 440.00, 523.25]
+    bass = [130.81, 98.00, 110.00, 87.31]  # C2 G2 A2 F2, one per 3s scene
+    frames = bytearray()
+    note_len = sr // 2
+    for i in range(n):
+        t = i / sr
+        idx = (i // note_len) % len(melody)
+        local = (i % note_len) / note_len
+        env = min(1.0, local * 12) * (1.0 - 0.55 * local)
+        f = melody[idx]
+        v = 0.42 * env * (math.sin(2 * math.pi * f * t)
+                          + 0.35 * math.sin(2 * math.pi * f * 2 * t))
+        bf = bass[min(int(t // 3), len(bass) - 1)]
+        v += 0.30 * math.sin(2 * math.pi * bf * t)
+        v += 0.12 * math.sin(2 * math.pi * bf * 3 * t)
+        fade = min(1.0, t / 0.3, max(0.0, (total_seconds - t) / 0.8))
+        s = int(max(-0.92, min(0.92, v * fade)) * 32767)
+        frames += struct.pack("<h", s)
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(bytes(frames))
+
+
 def create_video_file(title: str, scenes: list[str],
                       seconds_each: int = 3, vertical: bool = True) -> dict:
     try:
@@ -2255,12 +2296,13 @@ def create_video_file(title: str, scenes: list[str],
         with open(list_path, "w") as fh:
             for seg in segments:
                 fh.write(f"file '{seg}'\n")
+        music_path = os.path.join(work, "music.wav")
+        _synth_music_wav(music_path, total)
         cmd = [ffmpeg, "-y", "-threads", "1",
                "-f", "concat", "-safe", "0", "-i", list_path,
-               "-f", "lavfi", "-t", str(total),
-               "-i", "sine=frequency=220:sample_rate=22050",
+               "-i", music_path,
                "-map", "0:v", "-map", "1:a", "-c:v", "copy",
-               "-af", "volume=0.08", "-c:a", "aac", "-b:a", "64k",
+               "-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "2",
                "-movflags", "+faststart", "-t", str(total), out_path]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
         if proc.returncode != 0 or not os.path.exists(out_path):
@@ -2281,6 +2323,26 @@ def create_video_file(title: str, scenes: list[str],
         if duration < total - 1.5:
             raise ProviderError("video", "rendered video is shorter than planned",
                                 "a retry")
+        # Prove the audio is really audible before claiming sound:
+        # an audio stream must exist and volumedetect must show a
+        # non-silent mean/max level.
+        astream = next((x for x in probe.get("streams", [])
+                        if x.get("codec_type") == "audio"), None)
+        mean_db = max_db = None
+        vd = subprocess.run(
+            [ffmpeg, "-i", out_path, "-map", "0:a", "-af", "volumedetect",
+             "-f", "null", "-"], capture_output=True, text=True, timeout=60)
+        m = re.search(r"mean_volume:\s*(-?[\d.]+) dB", vd.stderr or "")
+        x = re.search(r"max_volume:\s*(-?[\d.]+) dB", vd.stderr or "")
+        if m:
+            mean_db = float(m.group(1))
+        if x:
+            max_db = float(x.group(1))
+        if not astream or mean_db is None or mean_db < -45 or (max_db or -99) < -20:
+            log.warning("video audio silent: stream=%s mean=%s max=%s",
+                        bool(astream), mean_db, max_db)
+            raise ProviderError("video", "rendered video audio is silent",
+                                "a retry")
         exp = int(now()) + 7 * 24 * 3600
         sig = keyed_hash(f"media:{media_id}.{exp}")[:32]
         return {"id": media_id, "kind": "video",
@@ -2288,6 +2350,8 @@ def create_video_file(title: str, scenes: list[str],
                 "title": title, "duration": round(duration, 1),
                 "width": vstream.get("width", width),
                 "height": vstream.get("height", height),
+                "audio": True, "audio_mean_db": mean_db,
+                "audio_max_db": max_db,
                 "size": os.path.getsize(out_path)}
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -3354,6 +3418,7 @@ BROWSER_COMMANDS = [
     ("scroll_up", re.compile(r"^\s*(مرّ?ر لفوق|اطلع لفوق|scroll up)\b", re.I)),
 ]
 CLICK_RE = re.compile(r"^\s*(?:اضغط|دوس|افتح|click|press|tap)\s+(?:على\s+)?(.+)$", re.I)
+SELECT_RE = re.compile(r"^\s*(?:اختار|اختر|select|choose)\s+(.+)$", re.I)
 TYPE_RE = re.compile(r"^\s*(?:اكتب|type|write)\s+(.+)$", re.I)
 FINAL_ACTION_RE = re.compile(
     r"(إرسال|ارسال|انشر|نشر|اشتري|شراء|ادفع|دفع|احذف|حذف|تأكيد الطلب|"
@@ -3371,6 +3436,9 @@ def parse_browser_command(text: str) -> Optional[dict]:
     m = CLICK_RE.search(t)
     if m:
         return {"action": "click", "arg": _clean_target(m.group(1))[:120]}
+    m = SELECT_RE.search(t)
+    if m:
+        return {"action": "select", "arg": _clean_target(m.group(1))[:120]}
     m = TYPE_RE.search(t)
     if m:
         return {"action": "type", "arg": m.group(1).strip()[:200]}
@@ -3378,6 +3446,9 @@ def parse_browser_command(text: str) -> Optional[dict]:
 
 
 class BrowserActionResultIn(BaseModel):
+    action_id: str = Field(default="", max_length=64)
+    status: str = Field(default="", max_length=40)
+    verified: bool = False
     conversation_id: str = Field(max_length=64)
     card_id: Optional[str] = Field(default=None, max_length=64)
     action: str = Field(max_length=40)
@@ -3411,6 +3482,7 @@ async def browser_action_result(body: BrowserActionResultIn,
                 f"- {str(item.get('action',''))[:80]}: "
                 f"{str(item.get('result',''))[:80]}"
                 + (f" — {str(item.get('detail',''))[:120]}" if item.get("detail") else ""))
+    body.ok = bool(body.ok and (body.verified or not body.status))
     if body.ok:
         reply = (f"نفّذت وتحقّقت: {body.action}"
                  + (f" «{body.arg}»" if body.arg else "")
@@ -3597,7 +3669,8 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
             message_id, reply = finalize_reply(ctx, reply)
             return build_response(ctx, message_id, reply)
         ctx.card = {"id": (body.browser_snapshot.card_id if body.browser_snapshot else None) or "",
-                    "type": "browser_action", "action": browser_cmd["action"],
+                    "type": "browser_action", "action_id": new_id("act"),
+                    "action": browser_cmd["action"],
                     "arg": arg, "conversation_id": conv_id}
         ctx.record("browser_action", True,
                    f"dispatched {browser_cmd['action']} to open browser card")
