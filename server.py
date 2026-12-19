@@ -1028,12 +1028,12 @@ def make_browser_card(user_id: str, conv_id: str, platform: str, lang: str) -> d
     info = PLATFORMS[platform]
     if lang == "ar":
         title = f"ربط {info['name']}"
-        body = "فتحت لك صفحة الدخول الرسمية هنا. اختار حسابك أو ادخل بنفسك، وبعدها دوس «خلصت الدخول» وأنا أكمل."
+        body = "فتحت لك صفحة الدخول الرسمية هنا وبشتغل معاك خطوة خطوة. اختار طريقة الدخول وأنا أضغطها لك، ولما تدخل هكمل لوحدي."
         note = ("ملحوظة صادقة: الدخول وحده لا يعني الربط الرسمي للنشر؛ ده يحتاج تطبيق مطوّر ومراجعة من المنصة."
                 if info["dev"] else "")
     else:
         title = f"Link {info['name']}"
-        body = "I opened the official sign-in page here. Choose your account or sign in yourself, then tap Done and I will continue."
+        body = "I opened the official sign-in page here and I am working with you step by step. Choose how to sign in and I will tap it for you; once you are in, I continue on my own."
         note = ("Honest note: signing in alone is not official publishing access; that needs a developer app and platform review."
                 if info["dev"] else "")
     return create_card(user_id, conv_id, "browser", {
@@ -2444,6 +2444,7 @@ async def submit_card(card_id: str, body: CardSubmitIn, user: dict = Depends(cur
         except ValueError:
             reported = {}
         reached_url = str(reported.get("url", ""))[:300]
+        auto_detected = bool(reported.get("auto"))
         db.execute("UPDATE cards SET status='submitted', resolved_at=? WHERE id=? AND user_id=?", (now(), card_id, user["id"]))
         save_user_message(user["id"], card["conversation_id"],
                           f"[Signed in on the official {payload.get('platform_name','platform')} page inside MADAR. Page reached: {reached_url}]",
@@ -2453,11 +2454,11 @@ async def submit_card(card_id: str, body: CardSubmitIn, user: dict = Depends(cur
         ctx.record("browser_sign_in", True, f"{payload.get('platform')} sign-in page completed by user")
         name = payload.get("platform_name", "المنصة")
         if payload.get("needs_developer_app"):
-            reply = (f"تمام، شفت إنك خلصت الدخول على {name}. بصدق: الدخول وحده مش ربط رسمي للنشر — الربط الكامل يحتاج تطبيق مطوّر باسمك ومراجعة من {name}، وده اللي هنعمله الخطوة الجاية. قولي عايز تعمل إيه بالحساب وأنا أجهزه."
+            reply = (f"{'شفتك دخلت على' if auto_detected else 'تمام، شفت إنك خلصت الدخول على'} {name} وكملت معاك. بصدق: الدخول وحده مش ربط رسمي للنشر — الربط الكامل يحتاج تطبيق مطوّر باسمك ومراجعة من {name}، وده اللي هنعمله الخطوة الجاية. قولي عايز تعمل إيه بالحساب وأنا أجهزه."
                      if lang == "ar" else
                      f"Got it — you finished signing in to {name}. Honestly: sign-in alone is not official publishing access. Full linking needs a developer app in your name plus {name} review; that is the next step. Tell me what you want to do with the account and I will prepare it.")
         else:
-            reply = (f"تمام، خلصت الدخول على {name}. قولي عايز تعمل إيه وأنا أكمل معاك خطوة بخطوة."
+            reply = (f"{'شفتك دخلت على' if auto_detected else 'تمام، خلصت الدخول على'} {name}. قولي عايز تعمل إيه وأنا أكمل معاك خطوة بخطوة."
                      if lang == "ar" else
                      f"Done — you signed in to {name}. Tell me what you want to do and I will continue with you.")
         message_id, reply = finalize_reply(ctx, reply)
