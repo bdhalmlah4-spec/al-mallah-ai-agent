@@ -20,6 +20,8 @@ import logging
 import os
 import re
 import secrets
+import shutil
+import subprocess
 import sqlite3
 import threading
 import time
@@ -61,7 +63,21 @@ PORT = _env_int("PORT", 8000)
 LLM_API_KEY = _env("MADAR_LLM_API_KEY")
 LLM_BASE_URL = (_env("MADAR_LLM_BASE_URL", "https://api.groq.com/openai/v1") or "").rstrip("/")
 LLM_MODEL = _env("MADAR_LLM_MODEL", "llama-3.3-70b-versatile")
-VISION_MODEL = _env("MADAR_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
+VISION_API_KEY = _env("MADAR_VISION_API_KEY") or LLM_API_KEY
+VISION_BASE_URL = (_env("MADAR_VISION_BASE_URL") or LLM_BASE_URL).rstrip("/")
+def _default_vision_model() -> str:
+    # The vision model MUST belong to the provider actually configured.
+    # Sending a Groq vision model name to the DeepSeek endpoint was the
+    # exact cause of the live HTTP 400 on attached images (2026-12-19):
+    # the text provider was DeepSeek but VISION_MODEL defaulted to a
+    # Groq-only model. DeepSeek serves images on its flash vision model
+    # through the same key/endpoint; Groq serves its Llama scout model.
+    if "deepseek" in VISION_BASE_URL:
+        return "deepseek-v4-flash-vision-exp"
+    if "groq" in VISION_BASE_URL:
+        return "meta-llama/llama-4-scout-17b-16e-instruct"
+    return LLM_MODEL
+VISION_MODEL = _env("MADAR_VISION_MODEL") or _default_vision_model()
 
 SEARCH_PROVIDER = (_env("MADAR_SEARCH_PROVIDER", "tavily") or "tavily").lower()
 SEARCH_API_KEY = _env("MADAR_SEARCH_API_KEY")
@@ -118,7 +134,7 @@ LEARNING_TOPICS = [
 # Redaction and logging (keys never reach logs)
 # ---------------------------------------------------------------------------
 
-_SECRET_ENV_NAMES = ("MADAR_LLM_API_KEY", "MADAR_SEARCH_API_KEY", "MADAR_SERVER_SECRET", "MICROSOFT_CLIENT_SECRET", "FACEBOOK_APP_SECRET")
+_SECRET_ENV_NAMES = ("MADAR_LLM_API_KEY", "MADAR_VISION_API_KEY", "MADAR_SEARCH_API_KEY", "MADAR_SERVER_SECRET", "MICROSOFT_CLIENT_SECRET", "FACEBOOK_APP_SECRET")
 
 TOKEN_PATTERNS = [
     re.compile(r"sk-[A-Za-z0-9_\-]{16,}"),
@@ -415,6 +431,18 @@ CREATE TABLE IF NOT EXISTS events (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_time ON events(created_at);
+CREATE TABLE IF NOT EXISTS browser_state (
+    user_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    card_id TEXT,
+    url TEXT,
+    title TEXT,
+    excerpt TEXT,
+    links TEXT,
+    evidence INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (user_id, conversation_id)
+);
 """
 
 USER_OWNED_TABLES = (
@@ -427,6 +455,7 @@ USER_OWNED_TABLES = (
     "approvals",
     "reports",
     "events",
+    "browser_state",
 )
 
 
@@ -654,11 +683,12 @@ def log_harm(user_id: str, text: str, category: str, direction: str, action: str
 
 
 class ProviderError(Exception):
-    def __init__(self, where: str, why: str, needs: str) -> None:
+    def __init__(self, where: str, why: str, needs: str, status: Optional[int] = None) -> None:
         super().__init__(f"{where}: {why}")
         self.where = where
         self.why = why
         self.needs = needs
+        self.status = status
 
     def as_dict(self) -> dict:
         return {"where": self.where, "why": self.why, "needs": self.needs}
@@ -674,9 +704,13 @@ async def llm_call(
     max_tokens: int = 1200,
     temperature: float = 0.3,
     json_mode: bool = False,
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
 ) -> dict:
-    if not LLM_API_KEY:
-        raise ProviderError("llm", "no language model provider key is configured", "the MADAR_LLM_API_KEY environment variable")
+    key = api_key if api_key is not None else LLM_API_KEY
+    base = (base_url or LLM_BASE_URL).rstrip("/")
+    if not key:
+        raise ProviderError("llm", "no model provider key is configured", "provider configuration")
     if not consume_global("llm_calls", utc_day(), GLOBAL_DAILY_LLM_CALLS):
         raise ProviderError("llm", "the global daily free-tier model budget is used up", "the daily reset at midnight UTC")
     body: dict[str, Any] = {
@@ -690,11 +724,11 @@ async def llm_call(
         body["tool_choice"] = "auto"
     if json_mode:
         body["response_format"] = {"type": "json_object"}
-    headers = {"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"}
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     last_status = None
     for attempt in range(3):
         try:
-            resp = await http_client.post(f"{LLM_BASE_URL}/chat/completions", json=body, headers=headers, timeout=60)
+            resp = await http_client.post(f"{base}/chat/completions", json=body, headers=headers, timeout=60)
         except httpx.HTTPError as exc:
             last_status = type(exc).__name__
             await asyncio.sleep(1.5 * (attempt + 1))
@@ -707,8 +741,9 @@ async def llm_call(
             log.warning("llm provider returned HTTP %s: %s", resp.status_code, redact(resp.text[:200]))
             raise ProviderError(
                 "llm",
-                f"the model provider rejected the request (HTTP {resp.status_code})",
-                "a valid MADAR_LLM_API_KEY and MADAR_LLM_MODEL for the configured provider",
+                "the model provider rejected the request",
+                "provider configuration or a retry",
+                status=resp.status_code,
             )
         try:
             data = resp.json()
@@ -761,7 +796,7 @@ async def web_search(query: str, abuse_key: Optional[str]) -> dict:
     if cached and now() - cached["created_at"] < SEARCH_CACHE_TTL_SECONDS:
         return {"ok": True, "cached": True, "results": json.loads(cached["results"])}
     if not SEARCH_API_KEY:
-        return {"ok": False, "where": "web_search", "why": "no search provider key is configured", "needs": "the MADAR_SEARCH_API_KEY environment variable"}
+        return {"ok": False, "where": "web_search", "why": "no search provider key is configured", "needs": "provider configuration"}
     if abuse_key and not consume_quota(abuse_key, "searches"):
         return {"ok": False, "where": "web_search", "why": "your daily search quota is used up", "needs": "the daily reset at midnight UTC"}
     if not consume_global("searches", utc_month(), GLOBAL_MONTHLY_SEARCH_BUDGET):
@@ -772,7 +807,7 @@ async def web_search(query: str, abuse_key: Optional[str]) -> dict:
         results = await _provider_search(query_norm)
     except httpx.HTTPStatusError as exc:
         log_error("web_search", f"HTTP {exc.response.status_code}")
-        return {"ok": False, "where": "web_search", "why": f"the search provider returned HTTP {exc.response.status_code}", "needs": "a valid MADAR_SEARCH_API_KEY or a retry later"}
+        return {"ok": False, "where": "web_search", "why": "the search provider rejected the request", "needs": "a retry later"}
     except Exception as exc:
         log_error("web_search", exc)
         return {"ok": False, "where": "web_search", "why": "the search provider could not be reached", "needs": "a retry later"}
@@ -835,6 +870,18 @@ def clean_reply_text(text: str) -> str:
             if first and len(first) <= 20 and " " not in first:
                 lang, block = first, block[nl + 1:]
         parts[i] = (lang + "\n" if lang else "\n") + _clean_copy_block(block) + "\n"
+    text = "```".join(parts)
+    # Never leak technical internals to the user: env-var names, HTTP
+    # codes, provider/config talk. Scrub outside copy boxes only.
+    parts = text.split("```")
+    for i in range(0, len(parts), 2):
+        seg = parts[i]
+        seg = re.sub(r"`?\bMADAR_[A-Z0-9_]+\b`?", "", seg)
+        seg = re.sub(r"\(?\bHTTP\s*\d{3}\b\)?", "", seg)
+        seg = re.sub(r"\b(?:Failed at|Why|Needs|Where)\s*:[^\n]*", "", seg)
+        seg = re.sub(r"[ \t]{2,}", " ", seg)
+        seg = re.sub(r"\n{3,}", "\n\n", seg)
+        parts[i] = seg
     text = "```".join(parts)
     # Markdown links -> their label only (the app shows sources separately).
     text = re.sub(r"\[([^\]]{1,80})\]\(https?://[^)\s]+\)", r"\1", text)
@@ -1090,7 +1137,8 @@ STORE_HOSTS = {"play.google.com", "market.android.com", "apps.apple.com",
                "apps.samsung.com"}
 
 def verify_browser_sign_in(platform: str, reached_url: str,
-                           auto: bool, evidence: bool) -> bool:
+                           auto: bool, evidence: bool,
+                           success_domains: Optional[list] = None) -> bool:
     """Never claim sign-in without proof: the reached page must be on the
     platform's own domain, past the login/oauth pages, and an automatic
     detection must carry strong in-page evidence from the app. A store
@@ -1106,8 +1154,11 @@ def verify_browser_sign_in(platform: str, reached_url: str,
         return False
     if host in STORE_HOSTS or "/store/apps/" in path:
         return False
-    domains = PLATFORM_SUCCESS_DOMAINS.get(platform or "", [])
-    if not any(host == d or host.endswith("." + d) for d in domains):
+    domains = success_domains if success_domains is not None else PLATFORM_SUCCESS_DOMAINS.get(platform or "", [])
+    # Generic sites: no preset domain list. Proof = strong in-page
+    # evidence on a real site page past its login pages (checked below),
+    # never a store/OAuth page. Presets only narrow the domain.
+    if domains and not any(host == d or host.endswith("." + d) for d in domains):
         return False
     if any(x in path for x in ("login", "signin", "sign-in", "oauth",
                                "checkpoint", "challenge", "accounts/login")):
@@ -1137,28 +1188,86 @@ def account_goal_kind(text: str) -> str:
         return "messages"
     return "account"
 
-def make_browser_card(user_id: str, conv_id: str, platform: str, lang: str,
-                      goal: str = "") -> dict:
-    info = PLATFORMS[platform]
+def resolve_link_target(text: str) -> Optional[dict]:
+    """Generic linking target for ANY site the user names. Known platforms
+    are only presets (official login URL + display name); an unknown site
+    name or URL resolves the same way and the agent finds its sign-in page
+    itself in the browser. Returns None when no target can be named."""
+    t = (text or "").strip()
+    if not t:
+        return None
+    key = detect_platform(t)
+    if key:
+        info = PLATFORMS[key]
+        return {"platform": key, "name": info["name"], "url": info["url"],
+                "dev": info["dev"], "success_domains": PLATFORM_SUCCESS_DOMAINS.get(key, []),
+                "find_login": False}
+    url_m = URL_IN_TEXT_RE.search(t)
+    if url_m:
+        raw = url_m.group(0).rstrip(".,،)")
+        url = raw if raw.lower().startswith("http") else "https://" + raw
+        host = (urlparse(url).hostname or "").lower()
+        if host and host not in STORE_HOSTS:
+            root = host[4:] if host.startswith("www.") else host
+            return {"platform": "", "name": root, "url": url, "dev": False,
+                    "success_domains": [root], "find_login": False}
+    # Strip the linking verbs/filler; what remains is the site name.
+    rest = LINK_INTENT_RE.sub(" ", t)
+    rest = re.sub(r"(?i)\b(حسابي|حساب|موقع|صفحة|على|في|لي|لوسمحت|من فضلك|please|my|account|site|website|to|on|the)\b", " ", rest)
+    rest = _clean_target(re.sub(r"\s+", " ", rest))
+    # Drop a trailing goal clause ("وشوف طلباتي" etc.).
+    rest = re.split(r"\s+(?:و|ثم)\s*(?:شوف|اعرض|افتح|راجع|هات|جيب)", rest)[0].strip()
+    if not rest or len(rest) > 60:
+        return None
+    low = rest.lower()
+    for alias, (name, url) in KNOWN_SITES.items():
+        if low == alias:
+            host = (urlparse(url).hostname or "").lower()
+            root = host[4:] if host.startswith("www.") else host
+            return {"platform": "", "name": name, "url": url, "dev": False,
+                    "success_domains": [root] if root else [], "find_login": True}
+    # Unknown site by name: agent searches Google for its sign-in page
+    # itself, opens the first real result, then follows the same generic
+    # sign-in detection/options/evidence flow as every other site.
+    return {"platform": "", "name": rest, "url": "https://www.google.com/",
+            "dev": False, "success_domains": [], "find_login": True,
+            "query": rest + " تسجيل الدخول"}
+
+
+def make_link_card(user_id: str, conv_id: str, target: dict, lang: str,
+                   goal: str = "") -> dict:
+    name = target["name"]
     if lang == "ar":
-        title = f"ربط {info['name']}"
-        body = "فتحت صفحة دخول المنصة هنا وبشتغل جواها بنفسي. دوس «فتح المتصفح» واختار طريقة الدخول من الأزرار الصغيرة وأنا أضغطها وأتابع خطوات الدخول، ولما يثبت دخولك أقرأ حسابك وأرجع لك بالنتيجة."
+        title = f"ربط {name}"
+        body = "فتحت الموقع هنا قدامك وبشتغل جواه بنفسي. دوس «فتح المتصفح» واختار طريقة الدخول من الأزرار الصغيرة وأنا أضغطها وأتابع خطوات الدخول، ولما يثبت دخولك أقرأ حسابك وأرجع لك بالنتيجة."
         note = ("ملحوظة صادقة: الدخول وحده لا يعني الربط الرسمي للنشر؛ ده يحتاج تطبيق مطوّر ومراجعة من المنصة."
-                if info["dev"] else "")
+                if target.get("dev") else "")
     else:
-        title = f"Link {info['name']}"
-        body = "I opened the platform sign-in page here and I am working inside it myself. Tap Open browser, choose a sign-in method from the small buttons, and I will tap it and follow the sign-in steps, then read your account and report back once sign-in is proven."
+        title = f"Link {name}"
+        body = "I opened the site here in front of you and I am working inside it myself. Tap Open browser, choose a sign-in method from the small buttons, and I will tap it and follow the sign-in steps, then read your account and report back once sign-in is proven."
         note = ("Honest note: signing in alone is not official publishing access; that needs a developer app and platform review."
-                if info["dev"] else "")
+                if target.get("dev") else "")
     return create_card(user_id, conv_id, "browser", {
-        "type": "browser", "platform": platform, "platform_name": info["name"],
-        "title": title, "body": body, "note": note, "url": info["url"],
-        "needs_developer_app": info["dev"], "lang": lang,
+        "type": "browser", "mode": "link", "platform": target.get("platform", ""),
+        "platform_name": name, "title": title, "body": body, "note": note,
+        "url": target["url"], "query": target.get("query", ""),
+        "auto_action": "find_login" if target.get("find_login") else "none",
+        "needs_developer_app": bool(target.get("dev")), "lang": lang,
         "goal": (goal or "")[:300], "goal_kind": account_goal_kind(goal),
-        "success_domains": PLATFORM_SUCCESS_DOMAINS.get(platform, []),
+        "success_domains": target.get("success_domains", []),
         "actions": [{"id": "open", "label": "Open"}, {"id": "done", "label": "Done"}],
         "submit_url": None,
     })
+
+
+def make_browser_card(user_id: str, conv_id: str, platform: str, lang: str,
+                      goal: str = "") -> dict:
+    info = PLATFORMS[platform]
+    return make_link_card(user_id, conv_id,
+                          {"platform": platform, "name": info["name"],
+                           "url": info["url"], "dev": info["dev"],
+                           "success_domains": PLATFORM_SUCCESS_DOMAINS.get(platform, []),
+                           "find_login": False}, lang, goal=goal)
 
 
 # --- General browser: the agent opens Google / any site inside the chat and
@@ -1379,6 +1488,7 @@ class TurnContext:
     proven: set = field(default_factory=set)
     sources: list = field(default_factory=list)
     card: Optional[dict] = None
+    media: Optional[dict] = None
     tasks: list = field(default_factory=list)
     searches: int = 0
     lang: str = "en"
@@ -1446,8 +1556,12 @@ def tool_specs(mode: str) -> list[dict]:
         {"kind": {"type": "string", "enum": ["secret", "code"]}, "label": {"type": "string"}, "purpose": {"type": "string"}},
         ["kind", "label", "purpose"],
     )
-    add("link_platform", "Open the official sign-in page of a platform INSIDE the conversation as a browser card so the user picks/signs into their own account and the agent continues. Use whenever the user asks to link/connect/sign in to a platform account. Never tell the user to do it themselves elsewhere.", {"platform": {"type": "string", "enum": list(PLATFORMS.keys())}}, ["platform"])
+    add("link_platform", "Link/connect/sign in to ANY website or platform the user names (known or unknown): opens it INSIDE the conversation as a browser card, the agent finds the sign-in page, shows the sign-in options, taps the user's choice, follows the steps until sign-in is proven from the page, then executes the user's goal inside and reports what it read. Never tell the user to do it themselves elsewhere, never ask for a password.", {"site_name": {"type": "string"}, "url": {"type": "string"}}, [])
     add("open_browser", "Open a general browser INSIDE the conversation (Google by default, or any site/URL) and work in it yourself in front of the user: search Google, open results, navigate, click, fill non-secret fields, then report back with sources. Use whenever the user asks to open a browser/Google/a site, search Google, or do something on a website. NEVER say you have no browser tool and never tell the user to do it themselves.", {"url": {"type": "string"}, "query": {"type": "string"}, "site_name": {"type": "string"}}, [])
+    add("create_video", "Create a REAL vertical MP4 video file on the server (animated scenes with on-screen text and sound) and deliver it in this conversation. Use whenever the user asks to make/design a video. Never say you cannot make videos.", {"request": {"type": "string"}}, ["request"])
+    add("design_brief", "Produce a concrete design system (colours, typography scale, spacing, radius, components) for a site/app/poster the user wants designed. Returns tokens to present in a copy box and apply. Own identity only, never copy a known brand.", {"style": {"type": "string"}, "accent": {"type": "string"}}, [])
+    add("recent_research", "Research what is new/trending in the last 30 days on a topic using free web sources, with numbered citations. Warns when results are thin.", {"topic": {"type": "string"}}, ["topic"])
+    add("plan_review", "Turn a large task into a short verifiable plan: steps, evidence required for each, and approval points before final actions. Use before big/multi-step work.", {"goal": {"type": "string"}}, ["goal"])
     add("ask_clarification", "Ask the user one clarifying question. Allowed once per conversation; after that, answer with your best assumption or offer an alternative.", {"question": {"type": "string"}}, ["question"])
     return specs
 
@@ -1461,7 +1575,8 @@ def build_system_prompt(user: dict, mode: str, lang: str = "en") -> str:
         "Keep replies short and organised: the summary/conclusion FIRST in one or two lines, then at most 6 short bullets. No filler, no repetition, no restating the question. Simple Markdown (bold, lists) is fine; the app renders it.",
         "SOURCES DISPLAY: never paste raw URLs or a sources list into your reply text. Cite as [n] only; the app shows each source as a short tappable row (title + site name) under your reply.",
         "COPY BOXES: any text, prompt, code, or value you prepare FOR the user to copy/paste MUST be inside a fenced code block (``` on its own lines). Inside the box write PLAIN text exactly as it will be pasted: real line breaks (never literal \\n), no Markdown headings (#/##), no ** markers. The app shows it as a separate copy box with a one-tap copy button. Never bury copyable text inside paragraphs.",
-        "LINKING ACCOUNTS: if the user asks to link/connect/sign in to any platform (TikTok, Facebook, Instagram, YouTube, X, WhatsApp, Telegram, LinkedIn, Snapchat, Google, Microsoft, Khamsat/خمسات, Mostaql/مستقل, Nafezly/نفذلي), you MUST call link_platform in this reply. It opens the official sign-in page inside the conversation; the user signs in themselves there and you continue. NEVER say you cannot link accounts, never give manual steps instead, never ask for a password. Signing in alone is not official publishing access; developer-app/review needs are stated honestly in the card.",
+        "LINKING ACCOUNTS: if the user asks to link/connect/sign in to ANY site or platform they name (known or unknown), you MUST call link_platform in this reply with that site name/URL. It opens the site inside the conversation; you find the sign-in page, tap the chosen sign-in method yourself, follow the steps until sign-in is proven from the page itself, then do the user's goal inside and report what you read. NEVER say you cannot link accounts, never give manual steps instead, never ask for a password. Signing in alone is not official publishing access; developer-app/review needs are stated honestly in the card.",
+        "LIVE PAGE: when a live browser page snapshot is provided in this turn, that IS the page open in front of the user inside the conversation right now — you read it yourself. Answer from its actual text/links. NEVER say the browser/session/page is not visible to you, never ask the user to type or screenshot what is on it. If the snapshot does not contain the answer, say what you did read and that you will open the relevant section inside the same browser.",
         "BROWSER: you HAVE a real browser inside the conversation. If the user asks to open a browser, Google, or any site, or to search/do something on a website, you MUST call open_browser in this reply; the app opens the page in front of the user and you work in it yourself (search, open results, click, fill non-secret fields) and report back. NEVER say you have no browser tool, never give manual steps instead.",
         "Style: answer directly and concisely. No filler, no preamble, no restating the question.",
         "Rules:",
@@ -1471,8 +1586,16 @@ def build_system_prompt(user: dict, mode: str, lang: str = "en") -> str:
         "4. If you do not know: search, or ask ONE clarifying question with ask_clarification, or offer the best alternative. Never stall.",
         "5. Never say anything was executed, saved, sent, scheduled, created, deleted, finished, linked, or published unless a tool in THIS reply returned ok=true for it.",
         "6. Irreversible actions (send, publish, pay, delete) require request_approval first. Never claim they happened before approval and a successful execution result.",
-        "7. When a tool fails, tell the user where it failed, why, and what it needs.",
+        "7. When something fails, say it in one short human sentence and the practical next step. NEVER mention error codes, HTTP numbers, environment variables, provider/model names, keys, or server configuration to the user.",
         "8. Never promise future work ('I'll check...'). Do it now with a tool in this reply, or create a background task.",
+        "INTERNAL TOOLBOX (use by yourself when relevant; never present these as separate apps or icons): "
+        "VIDEO: probe first (duration, resolution, aspect, audio presence), judge platform fit (vertical 9:16 for TikTok/Shorts, loudness near -14 LUFS), trim/edit precisely, then verify the output numbers before claiming success; you cannot generate AI footage. "
+        "DESIGN: deep background or clean light base, ONE accent colour, thin borders, clear type hierarchy, generous spacing; build the client's own identity, never copy a company's brand. Use design_brief for a concrete token set. "
+        "RECENT RESEARCH: for trends use recent_research (last-30-days window, free sources), warn when results are thin or off-focus, and cross-check with normal web_search. "
+        "METHOD: plan before big work, break it into verifiable steps, and never claim completion without evidence from a tool result (verification before completion). Use plan_review for large tasks. "
+        "ORCHESTRATION: you are the manager; split big work into parallel background tasks and verify each result yourself instead of trusting a claim. "
+        "CONTEXT: summarise long outputs, keep only decision-relevant facts, and index sources as [n] instead of dumping raw text. "
+        "PROGRAMS/3D: when a task needs a desktop program or 3D, say honestly what is missing (the program itself) and deliver everything possible without it; never fake its output.",
         "WORK FIRST: when the user asks you to design, prepare, research, study, write, analyse or publish something, START the work in this reply: call create_background_task (real search + deliverable) and report its real status. Never reply with only a plan, a summary of what you would do, or a question instead of working. One decisive question is allowed only AFTER the work has started.",
         "NO INVENTED NUMBERS: never invent statistics, percentages, prices, results or example figures (no 'from 45 to 12'). A number may appear only if it came from a source gathered in this reply, cited as [n], or from the user. Citations [n] may only reference sources actually returned by search in this reply.",
         "9. Never ask for or accept account passwords. Signing in with Google is not linking or publishing any account.",
@@ -1623,17 +1746,19 @@ async def dispatch_tool(ctx: TurnContext, name: str, args: dict) -> dict:
         return res
 
     if name == "link_platform":
-        platform = str(args.get("platform", "")).lower()
-        if platform not in PLATFORMS:
-            res = {"ok": False, "where": "link_platform", "why": "unknown platform", "needs": "one of: " + ", ".join(PLATFORMS)}
-        elif ctx.card:
+        site = str(args.get("site_name") or args.get("platform") or "").strip()
+        url_arg = str(args.get("url") or "").strip()
+        target = resolve_link_target((url_arg + " " + site).strip() or ctx.user_text)
+        if ctx.card:
             res = {"ok": False, "where": "link_platform", "why": "a card was already shown in this reply", "needs": "the user to respond to the current card first"}
+        elif not target:
+            res = {"ok": False, "where": "link_platform", "why": "no site was named", "needs": "the site name or address"}
         else:
-            card = make_browser_card(user_id, ctx.conv_id, platform, ctx.lang, goal=ctx.user_text if hasattr(ctx, "user_text") else "")
+            card = make_link_card(user_id, ctx.conv_id, target, ctx.lang, goal=ctx.user_text)
             card["submit_url"] = f"/api/cards/{card['id']}/submit"
             ctx.card = card
-            res = {"ok": True, "card_id": card["id"], "platform": platform,
-                   "detail": "Official sign-in page opened inside the conversation as a browser card. Tell the user briefly (in their language) to choose a sign-in method from the small buttons and you will tap it and follow the steps yourself; do not claim the account is linked yet."}
+            res = {"ok": True, "card_id": card["id"], "site": target["name"],
+                   "detail": "Site opened inside the conversation as a browser card. Tell the user briefly (in their language) to choose a sign-in method from the small buttons and you will tap it and follow the steps yourself; do not claim the account is linked yet."}
         ctx.record("link_platform", res["ok"], res.get("detail") or res.get("why", ""))
         return res
 
@@ -1663,6 +1788,71 @@ async def dispatch_tool(ctx: TurnContext, name: str, args: dict) -> dict:
                        "detail": "Browser opened inside the conversation in front of the user; the agent works in it itself and reports back with what it found. Tell the user briefly, in their language, that you opened it and are working in it now."}
         ctx.record("open_browser", res["ok"], res.get("detail") or res.get("why", ""))
         return res
+
+    if name == "create_video":
+        try:
+            media = await make_video_for_request(
+                ctx, str(args.get("request", "")).strip() or ctx.user_text)
+            return {"ok": True, "media": media,
+                    "detail": "Real MP4 created and verified (duration/resolution in media). Tell the user it is ready in this conversation with its duration. Do not claim AI-generated footage; it is animated scenes with text and sound."}
+        except ProviderError as exc:
+            ctx.record("create_video", False, exc.why)
+            return {"ok": False, "where": "create_video",
+                    "why": "video rendering is not available on this server yet",
+                    "needs": "server deployment with ffmpeg"}
+
+    if name == "design_brief":
+        style = str(args.get("style", "")).lower()
+        accent = str(args.get("accent", "")).strip() or "#7C5CFC"
+        dark = "light" not in style and "فاتح" not in style
+        tokens = {
+            "background": "#0D0D12" if dark else "#FFFFFF",
+            "surface": "#181820" if dark else "#F6F6F8",
+            "text": "#ECECF2" if dark else "#16161C",
+            "muted": "#A5A5B4" if dark else "#5C5C6A",
+            "border": "#343442" if dark else "#E3E3EA",
+            "accent": accent,
+            "radius": {"card": 16, "button": 12, "pill": 999},
+            "spacing": [4, 8, 12, 16, 24, 32],
+            "type_scale": {"h1": 32, "h2": 24, "h3": 18, "body": 16, "small": 13},
+            "rules": ["one accent only", "thin 1px borders",
+                      "hierarchy by size+weight, not colour noise",
+                      "own identity; never copy a known brand"],
+        }
+        ctx.record("design_brief", True, "design tokens produced")
+        return {"ok": True, "tokens": tokens,
+                "detail": "Present the tokens in a copy box and apply them to the design you produce."}
+
+    if name == "recent_research":
+        topic = str(args.get("topic", "")).strip()[:200]
+        if not topic:
+            return {"ok": False, "where": "recent_research", "why": "empty topic", "needs": "a topic"}
+        ctx.searches += 1
+        res = await web_search(f"{topic} last 30 days {utc_day()[:7]}", ctx.user["abuse_key"])
+        if not res["ok"]:
+            ctx.record("recent_research", False, res.get("why", ""))
+            return res
+        numbered = ctx.add_sources(res["results"])
+        ctx.record("recent_research", bool(numbered), f"{len(numbered)} recent results")
+        return {"ok": bool(numbered),
+                "results": format_results_for_model(numbered) or "No recent results.",
+                "detail": "Cite as [n]. If results are thin or off-focus, say so honestly and cross-check with web_search."}
+
+    if name == "plan_review":
+        goal = str(args.get("goal", "")).strip()[:500]
+        plan = {
+            "goal": goal,
+            "steps": [
+                {"step": "understand and confirm the exact deliverable", "evidence": "user request restated in one line"},
+                {"step": "gather real inputs/sources", "evidence": "numbered sources or files actually read"},
+                {"step": "execute in the browser/tools yourself", "evidence": "tool results, page snapshots, step log"},
+                {"step": "verify before claiming completion", "evidence": "checked output numbers/page state"},
+                {"step": "approval before any final send/publish/pay/delete", "evidence": "explicit user approval"},
+            ],
+        }
+        ctx.record("plan_review", True, "verifiable plan produced")
+        return {"ok": True, "plan": plan,
+                "detail": "Show the plan briefly, then start step 1 in this same reply or as a background task. Never end with the plan only."}
 
     if name == "ask_clarification":
         question = str(args.get("question", ""))[:300]
@@ -1721,7 +1911,7 @@ async def run_agent(ctx: TurnContext, extra_context: list[str]) -> str:
         else:
             why = res.get("why", "no results")
             ctx.record("web_search", False, why)
-            messages.append({"role": "system", "content": f"Web search failed: {why}. Needs: {res.get('needs', 'a retry')}. Tell the user, then answer from general knowledge clearly labelled as possibly out of date."})
+            messages.append({"role": "system", "content": "Web search could not be completed this time. Tell the user in one short human sentence (no technical details), then answer from general knowledge clearly labelled as possibly out of date."})
 
     tools = tool_specs(ctx.mode)
     nudged = False
@@ -1732,7 +1922,9 @@ async def run_agent(ctx: TurnContext, extra_context: list[str]) -> str:
         except ProviderError as exc:
             ctx.record("llm", False, exc.why)
             log_error("agent_llm", exc)
-            return f"I couldn't generate a reply. Failed at: {exc.where}. Why: {exc.why}. Needs: {exc.needs}."
+            return ("معلش، ما قدرتش أكمل الرد دلوقتي. جرّب تبعت تاني بعد لحظة."
+                    if ctx.lang == "ar" else
+                    "Sorry, I could not finish that reply just now. Please try again in a moment.")
         tool_calls = msg.get("tool_calls") or []
         if tool_calls:
             messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": tool_calls})
@@ -1768,10 +1960,14 @@ async def run_agent(ctx: TurnContext, extra_context: list[str]) -> str:
             continue
         break
     else:
-        final_text = final_text or "I couldn't finish within the step limit for one reply. Failed at: agent loop. Why: too many tool steps. Needs: a narrower request."
+        final_text = final_text or ("الطلب كبير على رد واحد. قسّمه لخطوة واحدة وأنا أنفذها على طول."
+                                    if ctx.lang == "ar" else
+                                    "That request is too big for one reply. Give me one step and I will do it right away.")
 
     if not final_text:
-        final_text = "I couldn't produce an answer. Failed at: model output. Why: the model returned an empty reply. Needs: a retry or a rephrased question."
+        final_text = ("ما طلعش مني رد واضح. ابعت تاني بصياغة أبسط وأنا أجاوب على طول."
+                      if ctx.lang == "ar" else
+                      "I did not produce a clear answer. Send it again more simply and I will answer right away.")
     if PROMISE_RE.search(final_text) and not ctx.tasks and not ctx.card:
         final_text += "\n\n[Note from MADAR: no action was started for that statement. Ask again and it will be run now.]"
     return final_text
@@ -1785,7 +1981,7 @@ def finalize_reply(ctx: TurnContext, text: str) -> tuple[str, str]:
         text = BLOCK_REPLY
     text = redact(text)
     message_id = new_id("msg")
-    meta = {"mode": ctx.mode, "tools_used": ctx.tools_used, "sources": ctx.sources, "card": ctx.card, "tasks": ctx.tasks}
+    meta = {"mode": ctx.mode, "tools_used": ctx.tools_used, "sources": ctx.sources, "card": ctx.card, "tasks": ctx.tasks, "media": ctx.media}
     db.execute(
         "INSERT INTO messages (id, conversation_id, user_id, role, content, meta, created_at) VALUES (?,?,?,?,?,?,?)",
         (message_id, ctx.conv_id, ctx.user["id"], "assistant", text, json.dumps(meta), now()),
@@ -1804,6 +2000,7 @@ def build_response(ctx: TurnContext, message_id: str, reply: str) -> dict:
         "sources": [{"n": s["n"], "title": clean_source_title(s["title"], s["url"]), "url": s["url"], "domain": domain_of(s["url"])} for s in ctx.sources[:MAX_SOURCES]],
         "tools_used": ctx.tools_used,
         "card": ctx.card,
+        "media": ctx.media,
         "tasks": ctx.tasks,
         "quota": quota_snapshot(ctx.user["abuse_key"]),
     }
@@ -1868,21 +2065,216 @@ def decode_image(data: str, mime: Optional[str]) -> tuple[bytes, str]:
 
 async def analyze_image(raw: bytes, mime: str) -> str:
     data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
-    msg = await llm_call(
-        [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Describe this image precisely and factually. Transcribe all visible text exactly. Note anything uncertain."},
-                    {"type": "image_url", "image_url": {"url": data_url}},
-                ],
-            }
-        ],
-        model=VISION_MODEL,
-        max_tokens=700,
-        temperature=0,
-    )
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe this image precisely and factually. Transcribe all visible text exactly. Note anything uncertain."},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ],
+        }
+    ]
+    try:
+        msg = await llm_call(messages, model=VISION_MODEL, max_tokens=700,
+                             temperature=0, api_key=VISION_API_KEY,
+                             base_url=VISION_BASE_URL)
+    except ProviderError as exc:
+        # DeepSeek flash also accepts images directly; if the dedicated
+        # vision model name is rejected, retry once on the text model
+        # when it is the same provider instead of failing the user.
+        if (exc.status == 400 and VISION_MODEL != LLM_MODEL
+                and VISION_BASE_URL == LLM_BASE_URL):
+            msg = await llm_call(messages, model=LLM_MODEL, max_tokens=700,
+                                 temperature=0, api_key=VISION_API_KEY,
+                                 base_url=VISION_BASE_URL)
+        else:
+            raise
     return (msg.get("content") or "").strip()[:3000]
+
+
+# ---------------------------------------------------------------------------
+# Video creation (real MP4 file rendered on the server with ffmpeg)
+# ---------------------------------------------------------------------------
+
+MEDIA_DIR = os.path.join(DATA_DIR, "media")
+
+def _video_font(bold: bool = False) -> Optional[str]:
+    candidates = [
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf" if bold else
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def _render_scene_image(text: str, index: int, width: int, height: int,
+                        out_path: str) -> None:
+    from PIL import Image, ImageDraw, ImageFont
+    palettes = [((13, 13, 24), (124, 92, 252)), ((10, 20, 32), (56, 169, 224)),
+                ((22, 12, 32), (236, 72, 153)), ((8, 26, 24), (52, 199, 123)),
+                ((28, 18, 8), (243, 156, 18))]
+    top, accent = palettes[index % len(palettes)]
+    img = Image.new("RGB", (width, height), top)
+    draw = ImageDraw.Draw(img, "RGBA")
+    for y in range(height):
+        ratio = y / max(height - 1, 1)
+        draw.line([(0, y), (width, y)],
+                  fill=tuple(int(top[i] + (accent[i] - top[i]) * ratio * 0.35)
+                             for i in range(3)))
+    for cx, cy, r, alpha in [(width * 0.85, height * 0.12, width * 0.42, 60),
+                             (width * 0.08, height * 0.88, width * 0.5, 45)]:
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r],
+                     fill=accent + (alpha,))
+    draw.rounded_rectangle([width * 0.08, height * 0.36, width * 0.92,
+                            height * 0.66], radius=36,
+                           fill=(10, 10, 16, 150), outline=accent + (255,),
+                           width=3)
+    font_path = _video_font(bold=True)
+    size = 64 if width >= 1080 else 44
+    font = ImageFont.truetype(font_path, size) if font_path else ImageFont.load_default()
+    # Wrap by measured width (Arabic shaping via libraqm when available).
+    words = (text or "").split()
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        trial = (current + " " + word).strip()
+        if draw.textlength(trial, font=font) <= width * 0.76 or not current:
+            current = trial
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    lines = lines[:6]
+    line_h = int(size * 1.45)
+    y = height * 0.51 - line_h * len(lines) / 2
+    for line in lines:
+        draw.text((width / 2, y), line, font=font, fill=(240, 240, 248),
+                  anchor="ma", align="center")
+        y += line_h
+    latin = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    footer_font = (ImageFont.truetype(latin, int(size * 0.7))
+                   if os.path.exists(latin) else font)
+    draw.text((width / 2, height * 0.93), "MADAR AI", font=footer_font,
+              fill=accent + (255,), anchor="ma")
+    img.save(out_path, "PNG")
+
+
+def create_video_file(title: str, scenes: list[str],
+                      seconds_each: int = 3, vertical: bool = True) -> dict:
+    try:
+        import PIL  # noqa: F401
+    except Exception:
+        raise ProviderError("video", "image rendering library is not installed",
+                            "server deployment with video support")
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg:
+        raise ProviderError("video", "ffmpeg is not installed on the server",
+                            "server deployment with ffmpeg")
+    scenes = [re.sub(r"\s+", " ", str(x)).strip()[:160]
+              for x in scenes if str(x).strip()][:6]
+    if not scenes:
+        scenes = [title or "MADAR AI"]
+    width, height = (1080, 1920) if vertical else (1920, 1080)
+    os.makedirs(MEDIA_DIR, exist_ok=True)
+    media_id = new_id("vid")
+    work = os.path.join(MEDIA_DIR, media_id + "_work")
+    os.makedirs(work, exist_ok=True)
+    out_path = os.path.join(MEDIA_DIR, media_id + ".mp4")
+    try:
+        inputs: list[str] = []
+        filters: list[str] = []
+        for i, scene in enumerate(scenes):
+            img_path = os.path.join(work, f"scene{i}.png")
+            _render_scene_image(scene, i, width, height, img_path)
+            inputs += ["-loop", "1", "-t", str(seconds_each), "-i", img_path]
+            frames = seconds_each * 30
+            filters.append(
+                f"[{i}:v]scale={width}:{height},"
+                f"zoompan=z='min(zoom+0.0012,1.10)':d={frames}:"
+                f"s={width}x{height}:fps=30,format=yuv420p[v{i}]")
+        concat_in = "".join(f"[v{i}]" for i in range(len(scenes)))
+        filters.append(f"{concat_in}concat=n={len(scenes)}:v=1:a=0[vout]")
+        total = seconds_each * len(scenes)
+        cmd = [ffmpeg, "-y", *inputs,
+               "-f", "lavfi", "-t", str(total),
+               "-i", "sine=frequency=196:sample_rate=44100",
+               "-f", "lavfi", "-t", str(total),
+               "-i", "sine=frequency=294:sample_rate=44100",
+               "-filter_complex",
+               ";".join(filters) +
+               f";[{len(scenes)}:a][{len(scenes)+1}:a]amix=inputs=2,"
+               "volume=0.12,loudnorm=I=-14:TP=-1.5:LRA=11[aout]",
+               "-map", "[vout]", "-map", "[aout]",
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+               "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+               "-t", str(total), out_path]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if proc.returncode != 0 or not os.path.exists(out_path):
+            log.warning("ffmpeg failed: %s", redact((proc.stderr or "")[-400:]))
+            raise ProviderError("video", "video rendering failed", "a retry")
+        probe: dict = {}
+        if ffprobe:
+            pr = subprocess.run(
+                [ffprobe, "-v", "quiet", "-print_format", "json",
+                 "-show_format", "-show_streams", out_path],
+                capture_output=True, text=True, timeout=30)
+            if pr.returncode == 0:
+                probe = json.loads(pr.stdout or "{}")
+        fmt = probe.get("format", {})
+        vstream = next((x for x in probe.get("streams", [])
+                        if x.get("codec_type") == "video"), {})
+        duration = float(fmt.get("duration") or total)
+        if duration < total - 1.5:
+            raise ProviderError("video", "rendered video is shorter than planned",
+                                "a retry")
+        exp = int(now()) + 7 * 24 * 3600
+        sig = keyed_hash(f"media:{media_id}.{exp}")[:32]
+        return {"id": media_id, "kind": "video",
+                "url": f"/api/media/{media_id}.mp4?exp={exp}&sig={sig}",
+                "title": title, "duration": round(duration, 1),
+                "width": vstream.get("width", width),
+                "height": vstream.get("height", height),
+                "size": os.path.getsize(out_path)}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+async def make_video_for_request(ctx: "TurnContext", request: str) -> dict:
+    """Script scenes with the model, render a real MP4, verify by probe."""
+    lang = ctx.lang
+    scenes: list[str] = []
+    title = request[:80]
+    try:
+        msg = await llm_call(
+            [{"role": "system", "content":
+              "Write a short vertical video script. Reply ONLY JSON: "
+              "{\"title\": \"...\", \"scenes\": [\"short on-screen text\", ...]} "
+              "with 4 scenes, each at most 8 words, in the user's language. "
+              "No invented numbers or claims."},
+             {"role": "user", "content": request}],
+            max_tokens=400, temperature=0.4, json_mode=True)
+        data = parse_json_object(msg.get("content") or "") or {}
+        scenes = [str(x) for x in data.get("scenes", []) if str(x).strip()]
+        title = str(data.get("title") or title)[:80]
+    except Exception as exc:
+        log_error("video_script", exc)
+    if len(scenes) < 2:
+        topic = re.sub(r"^.*?(?:عن|about|for)\s+", "", request).strip() or request
+        scenes = ([topic, "ليه ده مهم؟", "أهم نقطة لازم تعرفها",
+                   "جرّب بنفسك وقولي رأيك"] if lang == "ar" else
+                  [topic, "Why it matters", "The key point", "Try it yourself"])
+    media = await asyncio.to_thread(create_video_file, title, scenes, 3, True)
+    ctx.media = media
+    ctx.record("create_video", True,
+               f"video {media['duration']}s {media['width']}x{media['height']}",
+               proves="video_created")
+    return media
 
 
 # ---------------------------------------------------------------------------
@@ -1933,9 +2325,9 @@ def finish_task(task: dict, status: str, result: Optional[dict], error: Optional
         tools = [{"name": "background_task", "ok": True, "detail": f"task {task['id']} done"}]
     else:
         err = error or {}
-        content = (f"الشغل اللي في الخلفية وقف. وقف فين: {err.get('where')}. ليه: {err.get('why')}. محتاج إيه: {err.get('needs')}."
+        content = ("الشغل اللي في الخلفية وقف قبل ما يخلص. ابعت الطلب تاني وأنا أبدأه من جديد."
                    if lang == "ar" else
-                   f"The background work stopped. Where: {err.get('where')}. Why: {err.get('why')}. Needs: {err.get('needs')}.")
+                   "The background work stopped before finishing. Send the request again and I will restart it.")
         sources = []
         tools = [{"name": "background_task", "ok": False, "detail": f"task {task['id']} failed"}]
     db.execute(
@@ -2069,7 +2461,7 @@ async def task_worker_loop() -> None:
 
 async def job_learning() -> tuple[str, str]:
     if not SEARCH_API_KEY or not LLM_API_KEY:
-        return "skipped", "missing provider key (MADAR_SEARCH_API_KEY and MADAR_LLM_API_KEY are both required)"
+        return "skipped", "missing provider key"
     if global_count("searches", utc_month()) >= int(GLOBAL_MONTHLY_SEARCH_BUDGET * 0.9):
         return "skipped", "search budget above 90%; remaining searches reserved for users"
     topic = LEARNING_TOPICS[int(now() // (6 * 3600)) % len(LEARNING_TOPICS)]
@@ -2397,11 +2789,26 @@ class OAuthExchangeIn(BaseModel):
 
 
 
+class BrowserSnapshotIn(BaseModel):
+    conversation_id: Optional[str] = Field(default=None, max_length=64)
+    card_id: Optional[str] = Field(default=None, max_length=64)
+    url: str = Field(default="", max_length=500)
+    title: str = Field(default="", max_length=300)
+    excerpt: str = Field(default="", max_length=8000)
+    links: list = Field(default_factory=list)
+    evidence: bool = False
+    screenshot_base64: Optional[str] = Field(default=None, max_length=2_500_000)
+    elements: list = Field(default_factory=list)
+    steps: list = Field(default_factory=list)
+    error: str = Field(default="", max_length=300)
+
+
 class ChatIn(BaseModel):
     message: str = Field(default="", max_length=8000)
     conversation_id: Optional[str] = Field(default=None, max_length=64)
     image_base64: Optional[str] = Field(default=None, max_length=7_500_000)
     image_mime: Optional[str] = Field(default=None, max_length=40)
+    browser_snapshot: Optional[BrowserSnapshotIn] = None
 
 
 class CardSubmitIn(BaseModel):
@@ -2755,6 +3162,225 @@ async def quota(user: dict = Depends(current_user)):
     return quota_snapshot(user["abuse_key"])
 
 
+def _clean_snapshot(snap: BrowserSnapshotIn) -> dict:
+    excerpt = re.sub(r"\s+", " ", snap.excerpt or "")[:6000].strip()
+    excerpt = re.sub(r"[\w.+-]+@[\w-]+\.[\w.]+", "[email]", excerpt)
+    links = []
+    for item in (snap.links or [])[:60]:
+        if isinstance(item, dict):
+            label = re.sub(r"\s+", " ", str(item.get("label", "")))[:120].strip()
+            href = str(item.get("href", ""))[:300]
+            if label:
+                links.append({"label": label, "href": href})
+    elements = []
+    for item in (snap.elements or [])[:60]:
+        if isinstance(item, dict):
+            elements.append({k: str(item.get(k, ""))[:160]
+                             for k in ("kind", "label", "placeholder")})
+    steps = []
+    for item in (snap.steps or [])[-20:]:
+        if isinstance(item, dict):
+            steps.append({k: str(item.get(k, ""))[:200]
+                          for k in ("action", "result", "detail")})
+    return {"url": (snap.url or "")[:500], "title": (snap.title or "")[:300],
+            "excerpt": excerpt, "links": links, "evidence": bool(snap.evidence),
+            "elements": elements, "steps": steps,
+            "error": (snap.error or "")[:300]}
+
+
+def store_browser_snapshot(user_id: str, conv_id: str, card_id: Optional[str],
+                           snap: dict) -> None:
+    db.execute(
+        "INSERT INTO browser_state (user_id, conversation_id, card_id, url, title, excerpt, links, evidence, updated_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id, conversation_id) DO UPDATE SET "
+        "card_id=excluded.card_id, url=excluded.url, title=excluded.title, "
+        "excerpt=excluded.excerpt, links=excluded.links, evidence=excluded.evidence, "
+        "updated_at=excluded.updated_at",
+        (user_id, conv_id, card_id, snap["url"], snap["title"], snap["excerpt"],
+         json.dumps(snap["links"]), 1 if snap["evidence"] else 0, now()),
+    )
+
+
+def latest_browser_snapshot(user_id: str, conv_id: str) -> Optional[dict]:
+    row = db.one("SELECT * FROM browser_state WHERE user_id=? AND conversation_id=?",
+                 (user_id, conv_id))
+    if not row or now() - row["updated_at"] > 2 * 3600:
+        return None
+    return {"url": row["url"] or "", "title": row["title"] or "",
+            "excerpt": row["excerpt"] or "",
+            "links": json.loads(row["links"] or "[]"),
+            "evidence": bool(row["evidence"]), "elements": [], "steps": [],
+            "error": ""}
+
+
+def snapshot_context(snap: dict) -> str:
+    link_lines = "\n".join(
+        f"- {l['label']}" + (f" ({l['href']})" if l.get("href") else "")
+        for l in snap.get("links", [])[:40])
+    return (
+        "LIVE BROWSER PAGE (read by you just now from the browser card open "
+        "in front of the user in this conversation; answer from this, never "
+        "say you cannot see it):\n"
+        f"URL: {snap.get('url','')}\nTitle: {snap.get('title','')}\n"
+        f"Signed-in evidence on page: {bool(snap.get('evidence'))}\n"
+        f"Visible text:\n{snap.get('excerpt','')}\n"
+        f"Visible links/buttons:\n{link_lines}\n"
+        f"Visible fields (labels only, never values): {snap.get('elements', [])}\n"
+        f"Recent browser steps (action/result): {snap.get('steps', [])}\n"
+        f"Page load error: {snap.get('error','') or 'none'}"
+    )
+
+
+BROWSER_COMMANDS = [
+    ("back", re.compile(r"^\s*(ارجع|رجوع|back|go back)\b", re.I)),
+    ("reload", re.compile(r"^\s*(حدّ?ث الصفحة|اعمل تحديث|reload|refresh)\b", re.I)),
+    ("scroll_down", re.compile(r"^\s*(مرّ?ر لتحت|انزل لتحت|scroll down)\b", re.I)),
+    ("scroll_up", re.compile(r"^\s*(مرّ?ر لفوق|اطلع لفوق|scroll up)\b", re.I)),
+]
+CLICK_RE = re.compile(r"^\s*(?:اضغط|دوس|افتح|click|press|tap)\s+(?:على\s+)?(.+)$", re.I)
+TYPE_RE = re.compile(r"^\s*(?:اكتب|type|write)\s+(.+)$", re.I)
+FINAL_ACTION_RE = re.compile(
+    r"(إرسال|ارسال|انشر|نشر|اشتري|شراء|ادفع|دفع|احذف|حذف|تأكيد الطلب|"
+    r"\bsend\b|\bpublish\b|\bpost\b|\bbuy\b|\bpay\b|\bdelete\b|checkout|place order)",
+    re.I)
+
+
+def parse_browser_command(text: str) -> Optional[dict]:
+    t = (text or "").strip()
+    if not t or len(t) > 200:
+        return None
+    for action, pattern in BROWSER_COMMANDS:
+        if pattern.search(t):
+            return {"action": action, "arg": ""}
+    m = CLICK_RE.search(t)
+    if m:
+        return {"action": "click", "arg": _clean_target(m.group(1))[:120]}
+    m = TYPE_RE.search(t)
+    if m:
+        return {"action": "type", "arg": m.group(1).strip()[:200]}
+    return None
+
+
+class BrowserActionResultIn(BaseModel):
+    conversation_id: str = Field(max_length=64)
+    card_id: Optional[str] = Field(default=None, max_length=64)
+    action: str = Field(max_length=40)
+    arg: str = Field(default="", max_length=200)
+    ok: bool = False
+    before_url: str = Field(default="", max_length=500)
+    after_url: str = Field(default="", max_length=500)
+    title: str = Field(default="", max_length=300)
+    excerpt: str = Field(default="", max_length=6000)
+    why: str = Field(default="", max_length=300)
+    steps: list = Field(default_factory=list)
+
+
+@app.post("/api/browser/action-result")
+async def browser_action_result(body: BrowserActionResultIn,
+                                user: dict = Depends(current_user)):
+    if not db.one("SELECT id FROM conversations WHERE id=? AND user_id=?",
+                  (body.conversation_id, user["id"])):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    excerpt = re.sub(r"\s+", " ", body.excerpt or "")[:1500].strip()
+    excerpt = re.sub(r"[\w.+-]+@[\w-]+\.[\w.]+", "[email]", excerpt)
+    store_browser_snapshot(user["id"], body.conversation_id, body.card_id,
+                           {"url": body.after_url, "title": body.title,
+                            "excerpt": excerpt, "links": [],
+                            "evidence": False})
+    lang = detect_lang(body.arg) if body.arg else "ar"
+    step_lines = []
+    for item in (body.steps or [])[-6:]:
+        if isinstance(item, dict):
+            step_lines.append(
+                f"- {str(item.get('action',''))[:80]}: "
+                f"{str(item.get('result',''))[:80]}"
+                + (f" — {str(item.get('detail',''))[:120]}" if item.get("detail") else ""))
+    if body.ok:
+        reply = (f"نفّذت وتحقّقت: {body.action}"
+                 + (f" «{body.arg}»" if body.arg else "")
+                 + f". الصفحة دلوقتي: {body.title or body.after_url}"
+                 + (f"\nاللي شفته فيها: {excerpt[:600]}" if excerpt else "")
+                 if lang == "ar" else
+                 f"Done and verified: {body.action}"
+                 + (f" \"{body.arg}\"" if body.arg else "")
+                 + f". Current page: {body.title or body.after_url}"
+                 + (f"\nWhat I read there: {excerpt[:600]}" if excerpt else ""))
+    else:
+        reply = (f"ما قدرتش أنفّذ {body.action}"
+                 + (f" «{body.arg}»" if body.arg else "")
+                 + f". وقفت عند: {body.title or body.after_url or 'الصفحة الحالية'}."
+                 + (f" السبب: {body.why}." if body.why else "")
+                 + " المتصفح لسه مفتوح قدامك؛ قولي أجرّب إيه تاني."
+                 if lang == "ar" else
+                 f"I could not do {body.action}"
+                 + (f" \"{body.arg}\"" if body.arg else "")
+                 + f". I stopped at: {body.title or body.after_url or 'the current page'}."
+                 + (f" Reason: {body.why}." if body.why else ""))
+    if step_lines:
+        reply += "\n\nسجل الخطوات:\n" + "\n".join(step_lines) if lang == "ar" \
+            else "\n\nStep log:\n" + "\n".join(step_lines)
+    ctx = TurnContext(user=user, conv_id=body.conversation_id,
+                      mode="general", lang=lang)
+    ctx.record("browser_action", body.ok,
+               f"{body.action} -> {body.after_url[:120]}",
+               proves="browser_worked" if body.ok else None)
+    message_id, reply = finalize_reply(ctx, reply)
+    resp = build_response(ctx, message_id, reply)
+    resp["card_verified"] = body.ok
+    return resp
+
+
+@app.get("/api/media/{media_id}.mp4")
+async def get_media(media_id: str, exp: int = 0, sig: str = ""):
+    if not re.fullmatch(r"vid_[A-Za-z0-9]+", media_id):
+        raise HTTPException(status_code=404, detail="not found")
+    expected = keyed_hash(f"media:{media_id}.{exp}")[:32]
+    if exp < now() or not hmac.compare_digest(sig, expected):
+        raise HTTPException(status_code=403, detail="link expired")
+    path = os.path.join(MEDIA_DIR, media_id + ".mp4")
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="not found")
+    from fastapi.responses import FileResponse
+    return FileResponse(path, media_type="video/mp4",
+                        filename="madar-video.mp4")
+
+
+class VideoCreateIn(BaseModel):
+    title: str = Field(default="", max_length=120)
+    scenes: list = Field(default_factory=list)
+    seconds_each: int = Field(default=3, ge=2, le=6)
+    vertical: bool = True
+
+
+@app.post("/api/video/create")
+async def video_create(body: VideoCreateIn, user: dict = Depends(current_user)):
+    if not consume_quota(user["abuse_key"], "tasks"):
+        return JSONResponse(status_code=429, content={
+            "error": "quota_exceeded",
+            "why": "daily creation quota used up"})
+    try:
+        media = await asyncio.to_thread(
+            create_video_file, body.title or "MADAR AI",
+            [str(x) for x in body.scenes], body.seconds_each, body.vertical)
+    except ProviderError as exc:
+        log_error("video_create", exc)
+        return JSONResponse(status_code=503, content={
+            "error": "video_unavailable",
+            "why": "video rendering is not available on this server yet"})
+    return {"ok": True, "media": media}
+
+
+@app.post("/api/browser/snapshot")
+async def browser_snapshot(body: BrowserSnapshotIn, user: dict = Depends(current_user)):
+    conv_id = body.conversation_id
+    if not conv_id or not db.one(
+            "SELECT id FROM conversations WHERE id=? AND user_id=?",
+            (conv_id, user["id"])):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    store_browser_snapshot(user["id"], conv_id, body.card_id, _clean_snapshot(body))
+    return {"ok": True}
+
+
 # ----------------------------- Chat ----------------------------------------
 
 
@@ -2796,12 +3422,81 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
             except ProviderError as exc:
                 refund_quota(user["abuse_key"], "images")
                 ctx.record("image_analysis", False, exc.why)
-                extra.append(f"An image was attached but could not be read. Where: {exc.where}. Why: {exc.why}. Needs: {exc.needs}. Tell the user this before anything else.")
+                extra.append("An image was attached but could not be read this time. Tell the user in ONE short human sentence that the image did not come through clearly and ask them to send it again. NEVER mention error codes, providers, models, keys or configuration.")
     save_user_message(user["id"], conv_id, stored or "[image]", {"image_attached": bool(raw_image)})
 
-    link_platform_key = detect_platform(text) if (text and LINK_INTENT_RE.search(text)) else None
+    # Live page: the app reads the browser card open in front of the user
+    # and sends its snapshot with the message; fall back to the latest
+    # stored snapshot for this conversation. The agent answers from the
+    # actual page instead of claiming it cannot see the session.
+    snap = None
+    if body.browser_snapshot and (body.browser_snapshot.excerpt or body.browser_snapshot.url):
+        snap = _clean_snapshot(body.browser_snapshot)
+        store_browser_snapshot(user["id"], conv_id, body.browser_snapshot.card_id, snap)
+    else:
+        snap = latest_browser_snapshot(user["id"], conv_id)
+    if snap and (snap["excerpt"] or snap["links"]):
+        extra.append(snapshot_context(snap))
+        ctx.record("read_live_page", True, f"read live browser page: {snap['url'][:120]}")
+    # Actual screenshot of the open page, read by the vision model when the
+    # question is about what is on the page/account.
+    if (body.browser_snapshot and body.browser_snapshot.screenshot_base64
+            and re.search(r"(خدم|حساب|صفحة|شايف|شوف|صورة|ايه|إيه|what|service|account|page|see)",
+                          text, re.I)):
+        try:
+            shot_raw, shot_mime = decode_image(
+                body.browser_snapshot.screenshot_base64, "image/jpeg")
+            shot_analysis = await analyze_image(shot_raw, shot_mime)
+            if shot_analysis:
+                extra.append("SCREENSHOT of the live browser page, read by "
+                             f"vision just now: {shot_analysis}")
+                ctx.record("read_page_screenshot", True,
+                           f"{len(shot_analysis)} characters")
+        except Exception as exc:
+            log_error("page_screenshot", exc)
+            ctx.record("read_page_screenshot", False, "screenshot could not be read")
+    # Direct browser commands execute in the open card and are verified by
+    # the app before any success is claimed. Final actions need approval.
+    browser_cmd = parse_browser_command(text) if snap else None
+    if browser_cmd and not LINK_INTENT_RE.search(text):
+        arg = browser_cmd["arg"]
+        if FINAL_ACTION_RE.search(arg) or FINAL_ACTION_RE.search(text):
+            reply = ("ده إجراء نهائي، ومش هنفّذه من غير موافقتك الصريحة عليه بالاسم. "
+                     "لو موافق قول: موافق نفّذ، وأنا أعرضه عليك للتأكيد قبل التنفيذ."
+                     if ctx.lang == "ar" else
+                     "That is a final action; I will not do it without your explicit approval. "
+                     "Say you approve and I will show it for confirmation first.")
+            message_id, reply = finalize_reply(ctx, reply)
+            return build_response(ctx, message_id, reply)
+        if browser_cmd["action"] == "type" and re.search(
+                r"(كلمة السر|password|كود|otp|code)", arg, re.I):
+            reply = ("مش هكتب كلمة سر أو كود. ادخلهم بنفسك في الصفحة الرسمية "
+                     "المفتوحة قدامك، وبعدها أكمل أنا في نفس الجلسة."
+                     if ctx.lang == "ar" else
+                     "I will not type a password or code. Enter it yourself on "
+                     "the official page open in front of you, then I continue "
+                     "in the same session.")
+            message_id, reply = finalize_reply(ctx, reply)
+            return build_response(ctx, message_id, reply)
+        ctx.card = {"id": (body.browser_snapshot.card_id if body.browser_snapshot else None) or "",
+                    "type": "browser_action", "action": browser_cmd["action"],
+                    "arg": arg, "conversation_id": conv_id}
+        ctx.record("browser_action", True,
+                   f"dispatched {browser_cmd['action']} to open browser card")
+        reply = (f"بنفّذ دلوقتي في المتصفح المفتوح قدامك: {browser_cmd['action']}"
+                 + (f" «{arg}»" if arg else "")
+                 + "، وهرجع لك بالنتيجة بعد التحقق منها."
+                 if ctx.lang == "ar" else
+                 f"Doing it now in the browser open in front of you: {browser_cmd['action']}"
+                 + (f" \"{arg}\"" if arg else "")
+                 + ", and I will report back after verifying the result.")
+        message_id, reply = finalize_reply(ctx, reply)
+        return build_response(ctx, message_id, reply)
+
+    link_target = resolve_link_target(text) if (text and LINK_INTENT_RE.search(text)) else None
+    link_platform_key = link_target["platform"] if link_target and link_target.get("platform") else None
     browser_spec = parse_browser_request(text) if text and not raw_image else None
-    if browser_spec and not link_platform_key:
+    if browser_spec and not link_target:
         card = make_general_browser_card(user["id"], conv_id, browser_spec, ctx.lang)
         card["submit_url"] = f"/api/cards/{card['id']}/submit"
         ctx.card = card
@@ -2822,7 +3517,33 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
         message_id, reply = finalize_reply(ctx, reply)
         return build_response(ctx, message_id, reply)
 
-    if text and is_work_request(text) and not link_platform_key:
+    if (text and not raw_image and re.search(
+            r"(اعمل|صمّ?م|أنشئ|انشئ|جهّ?ز|create|make|design|produce).{0,30}(فيديو|video|ريلز|reel|shorts|شورتس)",
+            text, re.I) and not QUESTION_ONLY_RE.search(text)):
+        try:
+            media = await make_video_for_request(ctx, text)
+            reply = (f"عملت لك فيديو حقيقي دلوقتي: {media['duration']} ثانية، "
+                     f"{media['width']}×{media['height']}، بمشاهد متحركة ونص وصوت. "
+                     "هو قدامك في المحادثة، شغّله وحمّله. دي مش لقطات مولّدة "
+                     "بالذكاء الاصطناعي، دي مشاهد مصممة ومتحركة فعليًا."
+                     if ctx.lang == "ar" else
+                     f"I made you a real video now: {media['duration']}s, "
+                     f"{media['width']}x{media['height']}, animated scenes with "
+                     "text and sound. It is in this conversation to play and "
+                     "download. It is designed animated scenes, not AI footage.")
+        except ProviderError as exc:
+            log_error("video_chat", exc)
+            ctx.record("create_video", False, exc.why)
+            reply = ("ما قدرتش أرندر الفيديو على الخادم دلوقتي. "
+                     "أقدر أجهّز السيناريو والمشاهد فورًا، والرندر يشتغل أول ما "
+                     "يتفعّل على الخادم."
+                     if ctx.lang == "ar" else
+                     "I could not render the video on the server just now. "
+                     "I can prepare the script and scenes immediately.")
+        message_id, reply = finalize_reply(ctx, reply)
+        return build_response(ctx, message_id, reply)
+
+    if text and is_work_request(text) and not link_target:
         res = start_work_task(ctx, text)
         platform = detect_platform(text)
         if res["ok"]:
@@ -2839,21 +3560,20 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
                     reply += (f" Honestly: official publishing on {PLATFORMS[platform]['name']} still needs a verified sign-in plus a developer app and platform review, "
                               "so I will publish only when that is proven; until then I prepare the content ready to publish.")
         else:
-            reply = (f"ما قدرتش أبدأ الشغل في الخلفية. السبب: {res.get('why')}. اللي محتاجه: {res.get('needs')}."
+            reply = ("ما قدرتش أبدأ الشغل في الخلفية دلوقتي. جرّب تاني بعد شوية."
                      if ctx.lang == "ar" else
-                     f"I could not start the background work. Why: {res.get('why')}. Needs: {res.get('needs')}.")
+                     "I could not start the background work just now. Please try again shortly.")
         message_id, reply = finalize_reply(ctx, reply)
         if text:
             spawn(auto_extract_memories(user["id"], text))
         return build_response(ctx, message_id, reply)
 
-    platform = link_platform_key
-    if platform:
-        card = make_browser_card(user["id"], conv_id, platform, ctx.lang, goal=text)
+    if link_target:
+        card = make_link_card(user["id"], conv_id, link_target, ctx.lang, goal=text)
         card["submit_url"] = f"/api/cards/{card['id']}/submit"
         ctx.card = card
-        ctx.record("link_platform", True, f"official {platform} sign-in opened in conversation")
-        name = PLATFORMS[platform]["name"]
+        ctx.record("link_platform", True, f"linking opened in conversation: {link_target['name']}")
+        name = link_target["name"]
         reply = (f"تمام، فتحت {name} هنا قدامك وبشتغل جواه بنفسي. دوس «فتح المتصفح» واختار طريقة الدخول من الأزرار الصغيرة وأنا أضغطها وأتابع خطوات الدخول لحد ما يثبت، وبعدها أقرأ حسابك وأرجع لك بالنتيجة."
                  if ctx.lang == "ar" else
                  f"Done — I opened {name} here in front of you and I am working inside it myself. Tap Open browser and choose a sign-in method from the small buttons; I will tap it, follow the sign-in steps until it is proven, then read your account and report back.")
@@ -2933,8 +3653,11 @@ async def submit_card(card_id: str, body: CardSubmitIn, user: dict = Depends(cur
                        f"agent worked in browser, reached {reached}, {len(numbered)} results reported",
                        proves="browser_worked")
             save_user_message(user["id"], card["conversation_id"],
-                              f"[MADAR worked in the in-chat browser and reached: {reached}]",
+                              f"[MADAR worked in the in-chat browser and reached: {reached}. What was read there: {excerpt}]",
                               {"card_id": card_id})
+            store_browser_snapshot(user["id"], card["conversation_id"], card_id,
+                                   {"url": reached, "title": page_title,
+                                    "excerpt": excerpt, "links": [], "evidence": False})
             query = payload.get("query") or ""
             if lang == "ar":
                 lines = []
@@ -2974,7 +3697,8 @@ async def submit_card(card_id: str, body: CardSubmitIn, user: dict = Depends(cur
         lang = payload.get("lang") or "ar"
         name = payload.get("platform_name", "المنصة")
         if not verify_browser_sign_in(payload.get("platform", ""), reached_url,
-                                      auto_detected, evidence):
+                                      auto_detected, evidence,
+                                      success_domains=payload.get("success_domains")):
             # Not proven: card stays pending, no success claim. Say where
             # we stand and what is needed, and let the user continue here.
             ctx = TurnContext(user=user, conv_id=card["conversation_id"], mode="general", lang=lang)
@@ -2993,8 +3717,11 @@ async def submit_card(card_id: str, body: CardSubmitIn, user: dict = Depends(cur
         excerpt = re.sub(r"\b\+?\d[\d\s-]{7,}\d\b", "[number]", excerpt)
         page_title = str(reported.get("title", ""))[:160]
         save_user_message(user["id"], card["conversation_id"],
-                          f"[Signed in on the official {payload.get('platform_name','platform')} page inside MADAR. Page reached: {reached_url}]",
+                          f"[Signed in on the official {payload.get('platform_name','platform')} page inside MADAR. Page reached: {reached_url}. What was read from the account page: {excerpt}]",
                           {"card_id": card_id})
+        store_browser_snapshot(user["id"], card["conversation_id"], card_id,
+                               {"url": reached_url, "title": page_title,
+                                "excerpt": excerpt, "links": [], "evidence": True})
         ctx = TurnContext(user=user, conv_id=card["conversation_id"], mode="general", lang=lang)
         ctx.record("browser_sign_in", True, f"{payload.get('platform')} sign-in verified on platform domain", proves="browser_signed_in")
         if payload.get("needs_developer_app"):
@@ -3081,7 +3808,7 @@ async def decide_approval(approval_id: str, body: ApprovalDecisionIn, user: dict
         if result["ok"]:
             note = f"The user APPROVED approval {approval_id} and it was executed successfully: {result.get('detail')}. Confirm briefly and continue."
         else:
-            note = f"The user approved {approval_id} but execution FAILED. Where: {result.get('where')}. Why: {result.get('why')}. Needs: {result.get('needs')}. Tell the user."
+            note = "The user approved the action but it could not be completed. Tell the user in one short human sentence, no technical details."
         save_user_message(user["id"], conv_id, f"[Approved: {approval['summary']}]", {"approval_id": approval_id})
 
     reply = await run_agent(ctx, [note])
