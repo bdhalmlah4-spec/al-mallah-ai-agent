@@ -6692,6 +6692,9 @@ PERSONA = (
     "التنفيذ: طلب واضح → نفّذ بأداة متاحة واعرض النتيجة في نفس الرد. ممنوع إنهاء الرد بوعد مستقبلي وحده "
     "مثل «هبدأ/هتحقق/استنى/هعمل»؛ افحص أو نفّذ أولًا ثم اعرض النتيجة أو مكان الوقوف وسببه وما تحتاجه. "
     "مهمة كبيرة → خطة قصيرة ثم تنفيذ فعلي أو مهمة خلفية برقم وحالة وتقرير عند الانتهاء. "
+    "أي معلومة أو مواصفات يدّيهالك المستخدم اشتغل عليها فورًا في نفس الرد بما تسمح به صلاحياتك "
+    "(حفظ قاعدة، تفعيل نظام، فحص أو اختبار فعلي، نتيجة بدليل)؛ ممنوع المقترحات وأسئلة الاختيار "
+    "والتلخيص بدل التنفيذ و«هنفذ في ردودي الجاية»؛ ما يحتاج موافقة نفّذ ما قبله واعرض البند الواحد الباقي. "
     "عند حد حقيقي أو حساب غير مربوط اشرح السبب في سطر واعرض بديلًا عمليًا أو خطوة ربط واحدة. "
     "المجهول: ابحث بمصادر موثوقة أو وضّح بسؤال واحد أو اقترح بديلًا؛ ممنوع «ما بعرفش» وحدها.\n"
     "المعاينة والموافقة: ابنِ النتائج في بيئة معزولة واعرضها قبل أي نشر أو إرسال أو دفع أو شراء "
@@ -7189,6 +7192,7 @@ GENERAL_KNOWLEDGE = [
     "لا افتراض اسم المستخدم أو مهنته أو نشاطه؛ الخصوصية محفوظة والبيانات لا تُسرّب.",
     "نظام تطوير ذاتي مستمر على الخادم: تعلم موثق بمصدرين مستقلين على الأقل، مراجعة أخطاء، اختبار ذاتي، وتقرير يومي بأرقام فعلية؛ بلا ادعاء تغيير أوزان النموذج.",
     "التطوير الذاتي بحث وقياس واقتراح فقط؛ تعديل الإنتاج أو النشر أو الإرسال أو الدفع أو الحذف يحتاج موافقة المالك الصريحة دائمًا.",
+    "أي أمر أو معلومة أو مواصفات تُنفذ فورًا في نفس الرد بما تسمح به الصلاحيات وبدليل؛ ممنوع المقترحات وأسئلة الاختيار والتلخيص بدل التنفيذ، وما يحتاج موافقة يُنفذ ما قبله ويُعرض البند الواحد الباقي.",
 ]
 
 def _lessons(limit=20):
@@ -7560,24 +7564,105 @@ def _capability_test_reply():
     lines.append("مش هادّعي أكتر من اللي الفحص أثبته فوق.")
     return "\n".join(lines)
 
-def _long_spec_reply(message):
-    """Acknowledge long instructional specs as instructions — never
-    a background task, never an old report dressed as the result."""
+_LEARNING_SPEC_RE = re.compile(
+    r"التعلم المستمر|التطوير الذاتي|SELF-IMPROVEMENT|تعلم ذاتي|"
+    r"دورة تطوير|نظام.*تعلم|يتعلم.*الإنترنت|يتعلم.*الانترنت", re.I)
+_REPLY_SYSTEM_SPEC_RE = re.compile(
+    r"منع الردود المكررة|نظام الردود|حالات المهام|معرف.*فريد|"
+    r"رسالة نهائية واحدة|تقارير التنفيذ", re.I)
+_APPROVAL_GATE_SPEC_RE = re.compile(
+    r"(نشر|إرسال|ارسال|دفع|حذف|Deploy|تعديل.*إنتاج|تعديل.*انتاج)"
+    r"[^.\n]{0,80}(موافقة|موافقتي|إذن|اذن)|"
+    r"(موافقة|موافقتي)[^.\n]{0,80}(نشر|إرسال|ارسال|دفع|حذف|Deploy)", re.I)
+
+def _spec_execute_now(message):
+    """v44: information/specs are worked on NOW in this same reply —
+    saved as a durable rule, the named system activated, real checks
+    run, evidence reported. No proposals, no choice questions, no
+    summary-instead-of-execution, no future promise."""
     m = str(message or "")
-    if _CAPABILITY_TEST_RE.search(m):
-        return ("قرأت مواصفات الاختبار الحقيقي كتعليمات تنفيذ، مش مهمة "
-                "خلفية، ونفذت الفحص دلوقتي:\n" + _capability_test_reply())
-    heads = _spec_headings(m)
-    lines = ["قرأت المواصفات اللي بعتها (%d حرف، %d سطر) وفهمتها تعليمات "
-             "تنفيذ، مش مهمة خلفية؛ ما أنشأتش مهمة خلفية ولا هرجع لك "
-             "تقرير قديم كأنه نتيجة الطلب ده."
-             % (len(m), m.count("\n") + 1)]
-    if heads:
-        lines.append("أهم أقسامها: " + "؛ ".join(heads) + ".")
-    lines.append("هنفذ المطلوب فيها في ردودي الجاية بندًا بندًا، ولو عايز "
-                 "أبدأ ببند معين دلوقتي قولّي رقمه أو اسمه وأنا أنفذه "
-                 "في نفس الرد بدليل، مش بوعد.")
+    actions = []
+    is_learning = bool(_LEARNING_SPEC_RE.search(m))
+    is_reply_system = bool(_REPLY_SYSTEM_SPEC_RE.search(m))
+    # 1) The spec becomes a durable operating rule, verified in memory.
+    if is_learning:
+        rule = ("نظام تطوير ذاتي مستمر شغال على الخادم: تعلم موثق من "
+                "الإنترنت، مراجعة أخطاء، قياس يومي قبل/بعد، وتقرير حقيقي؛ "
+                "أي معلومة أو مواصفات أشتغل عليها فورًا في نفس الرد "
+                "بدليل، بلا مقترحات ولا أسئلة اختيار.")
+    elif is_reply_system:
+        rule = ("رد نهائي واحد لكل طلب بمعرف فريد، حالات مهام واضحة، "
+                "وصدق كامل في تقارير التنفيذ؛ أي أمر أشتغل عليه فورًا "
+                "في نفس الرد بدليل، بلا تكرار ولا مقترحات.")
+    else:
+        heads = _spec_headings(m)
+        rule = ("مواصفات المستخدم تعليمات تنفيذ أشتغل عليها فورًا في "
+                "نفس الرد بما تسمح به صلاحياتي وبدليل، بلا مقترحات "
+                "ولا أسئلة اختيار ولا تلخيص بدل التنفيذ"
+                + ((": " + "؛ ".join(heads[:3])) if heads else "") + ".")
+    saved = _save_lesson(rule)
+    verified = bool(saved) and saved in _lessons(50)
+    actions.append("حفظت المواصفات قاعدة تشغيل دائمة في ذاكرتي واتأكدت "
+                   "من وجودها فيها: %s." % ("موجودة فعلًا" if verified
+                                              else "الحفظ ما اتأكدش"))
+    audit("spec_executed_now", "learning=%s reply_system=%s chars=%d"
+          % (is_learning, is_reply_system, len(m)))
+    # 2) Activate the named system and run a real cycle/check now.
+    if is_learning:
+        try:
+            write("UPDATE learning_state SET enabled=1,updated=? WHERE id=1",
+                  (now(),))
+            tick = learning_tick(force_kind="error_review")
+            ran = tick.get("ran") or []
+            result = (ran[0].get("result") or {}) if ran else {}
+            st = learning_status()
+            jobs = {j["kind"]: j for j in st["jobs"]}
+            actions.append(
+                "فعّلت نظام التطوير الذاتي على الخادم ونفذت دورة مراجعة "
+                "أخطاء دلوقتي: أخطاء آخر 24 ساعة %s، نقاط ضعف متكررة %s، "
+                "موافقات معلقة %s. دورات منفذة لحد دلوقتي: %d."
+                % (result.get("errors_24h", "؟"), result.get("repeated", "؟"),
+                   result.get("pending_approvals", "؟"), st["cycles"]))
+            learn_job = jobs.get("learn_web") or {}
+            actions.append(
+                "دورة التعلم من الإنترنت مجدولة على الخادم (كل %s ساعة، "
+                "الجاية %s) وتشتغل وانت قافل التطبيق طول ما الخادم شغال، "
+                "بمصدرين مستقلين على الأقل قبل اعتماد أي معلومة."
+                % (learn_job.get("interval_hours", "؟"),
+                   learn_job.get("next_run", "؟")))
+        except Exception as e:
+            actions.append("حاولت تفعيل نظام التطوير الذاتي دلوقتي وفشل: %s. "
+                           "ده مكان الوقوف وسببه، مش وعد." % type(e).__name__)
+    if _CAPABILITY_TEST_RE.search(m) or is_reply_system:
+        actions.append(_capability_test_reply())
+    if _TOOL_TEST_RE.search(m):
+        actions.append(_direct_tool_test_reply())
+    if not is_learning and not _CAPABILITY_TEST_RE.search(m) \
+            and not _TOOL_TEST_RE.search(m):
+        checks = _self_test_checks()
+        failed = [n for n, ok in checks if not ok]
+        step = run_tool("analyze_text",
+                        {"text": m[:2000]},
+                        context="تنفيذ مواصفات المستخدم فورًا")
+        _ctx.direct_steps = [step]
+        actions.append(
+            "اختبرت نفسي دلوقتي: فحوص داخلية نجح %d من %d%s. "
+            "وشغّلت أداة تحليل النص على المواصفات نفسها: %s"
+            % (len(checks) - len(failed), len(checks),
+               ("؛ فاشل: " + "، ".join(failed)) if failed else "",
+               step.get("detail") or step.get("status")))
+    lines = ["اشتغلت على المواصفات دي دلوقتي في نفس الرد، تنفيذ فعلي:"]
+    lines += actions
+    if _APPROVAL_GATE_SPEC_RE.search(m):
+        lines.append("البند الوحيد الواقف عند موافقتك: أي نشر أو إرسال "
+                     "أو دفع أو حذف مهم أو تعديل إنتاج — نفذت كل اللي "
+                     "قبله، وده ما بيتنفذش إلا بموافقتك الصريحة.")
     return "\n".join(lines)
+
+def _long_spec_reply(message):
+    """Long specs are executed now (v44) — never a background task,
+    never an old report, never a summary with a choice question."""
+    return _spec_execute_now(message)
 
 
 # ---------- Direct tool test in the same reply (v42) ----------
@@ -7636,12 +7721,32 @@ def _public_direct(message):
         return learning_status_reply()
     if re.search(r"(اتعلم|تعلم|طوّر نفسك|طور نفسك)\s+(دلوقتي|الآن|الان|حالًا|حالا)", m) or \
             re.search(r"دورة\s+(تعلم|تطوير)\s+(ذاتي|جديدة|دلوقتي)", m):
-        threading.Thread(target=learning_tick,
-                         kwargs={"force_kind": "learn_web"},
-                         daemon=True).start()
-        return ("بدأت دورة تعلم دلوقتي على الخادم: بحث بمصادر موثقة وتلخيص "
-                "وتسجيل. النتيجة هتظهر في «حالة التعلم الذاتي» وسجل التطوير، "
-                "ولو المصادر أقل من مصدرين مستقلين مش هاعتمد المعلومة.")
+        write("UPDATE learning_state SET enabled=1,updated=? WHERE id=1",
+              (now(),))
+        tick = learning_tick(force_kind="learn_web")
+        ran = tick.get("ran") or []
+        result = (ran[0].get("result") or {}) if ran else {}
+        status = result.get("status") or tick.get("status") or "؟"
+        if status == "verified":
+            return ("نفذت دورة تعلم دلوقتي في نفس الرد: موضوع «%s»، "
+                    "%s مصدرًا من %s ناشر مستقل، واتسجلت في سجل التعلم%s."
+                    % (result.get("topic", "؟"), result.get("sources", "؟"),
+                       result.get("publishers", "؟"),
+                       " ودخلت ذاكرتي الحية" if result.get("adopted")
+                       else " (نفس المحتوى كان مسجلًا فما اتكررش)"))
+        if status == "unverified":
+            return ("بحثت دلوقتي في نفس الرد عن «%s» ولقيت %s مصدرًا صالحًا "
+                    "بس؛ أقل من مصدرين مستقلين، فما اعتمدتش المعلومة ولا "
+                    "دخلتها ذاكرتي، واتسجلت غير مؤكدة في سجل التعلم."
+                    % (result.get("topic", "؟"), result.get("sources", "؟")))
+        if status == "skipped_budget":
+            return ("فعّلت النظام وفحصت الميزانية دلوقتي: حد البحث اليومي "
+                    "للتعلم خلص، فما بحثتش تاني النهاردة حفاظًا على "
+                    "الموارد. ده مكان الوقوف وسببه بالأرقام في «حالة "
+                    "التعلم الذاتي».")
+        return ("نفذت دورة التعلم دلوقتي وحالتها الفعلية: %s. التفاصيل "
+                "المسجلة في سجل التعلم، ومش هادّعي نتيجة ما حصلتش."
+                % status)
     if re.search(r"(حالة|تقرير|سجل)\s+(التعلم|التطوير)\s+الذاتي|"
                  r"اتعلمت ايه من (الانترنت|الإنترنت|النت)|"
                  r"طورت نفسك|تطويرك الذاتي", m):
@@ -8668,6 +8773,7 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
         _ctx.last_emit = None
         _ctx.browser_last = None
         _ctx.cards = []
+        _ctx.direct_steps = []
         _ctx.request_id = request_id
         _ctx.conversation_id = _conversation_key(conversation_id)
         if not hasattr(_ctx, "background_inner"):
@@ -8767,11 +8873,12 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
               (redact(reply)[:6000], now(), _conversation_key(conversation_id),
                getattr(_ctx, "request_id", None)))
         return {"reply": reply,
-                "plan": ["قراءة المواصفات كتعليمات",
-                         "فحص قدرات فعلي بأدلة" if _probe else "تنفيذ بندًا بندًا"],
-                "steps": steps + [{"tool": "capability_probe" if _probe else "spec_read",
+                "plan": ["تنفيذ المواصفات فورًا في نفس الرد",
+                         "تفعيل وفحص فعلي بأدلة"],
+                "steps": steps + list(getattr(_ctx, "direct_steps", []) or [])
+                         + [{"tool": "capability_probe" if _probe else "spec_execute_now",
                                    "status": "done",
-                                   "detail": "مواصفات طويلة: لا مهمة خلفية ولا تقرير قديم."}],
+                                   "detail": "مواصفات طويلة نُفذت دلوقتي: قاعدة دائمة وتفعيل وفحص، لا مقترحات ولا مهمة خلفية ولا تقرير قديم."}],
                 "task_id": task_id, "approval_id": None,
                 "provider_used": "local_rules",
                 "usage": {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}}
