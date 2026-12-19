@@ -37,3 +37,6 @@ Run against the local server (same code as deployed) with `tests/`. Model: deeps
 - Bug found and fixed: the per-user rate limit (30/min) blocked the viewer's polling with 429; live endpoints now have their own limit.
 - `/api/agent/lessons` summarises the failure log (suggestions only). Nothing edits production code automatically.
 - Not done: embedding the viewer in the chat UI (app not in this repo), real generated video (no keys), TikTok login/publish, automatic skill self-tests beyond the test files here.
+
+### Round 3 production (commit 97f61ea7)
+- en.wikipedia.org/wiki/Cairo: pause, takeover, real scroll input, hand-back, then the agent re-read the page, acted and verified, and finished with the answer (9,801,536, from the infobox). Viewer page and lessons endpoint return 200; email login still 200.
