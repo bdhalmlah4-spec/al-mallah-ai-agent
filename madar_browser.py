@@ -23,6 +23,7 @@ SNAP_JS = """() => {
     scroll_y: Math.round(scrollY), page_height: document.documentElement.scrollHeight};
 }"""
 
+CAPTCHA_RE = re.compile(r"captcha|are you a (robot|human)|verify (that )?you('| a)re (a )?human|unusual traffic|not a robot|سلوك غير معتاد|لست روبوت|اثبت أنك", re.I)
 LOGOUT_RE = re.compile(r"log ?out|sign ?out|تسجيل الخروج|تسجيل خروج", re.I)
 LOGIN_RE = re.compile(r"log ?in|sign ?in|تسجيل الدخول|دخول", re.I)
 
@@ -101,6 +102,8 @@ class Session:
         self.resume = asyncio.Event()
         self.resume.set()
         self.stop_flag = False
+        self.manual = False
+        self.after_manual = False
         self.shot: Optional[bytes] = None
         self.shot_at = 0.0
         self.opened_at = 0.0
@@ -141,6 +144,44 @@ class Session:
             pass
         return self.shot
 
+    async def user_input(self, kind: str, **kw) -> dict:
+        """Real input into the SAME page the agent uses. Only while the user has taken over.
+        Typed text is never logged: it may be a password or a code."""
+        if not self.manual:
+            return {"ok": False, "why": "take over control first"}
+        if not self.page or self.page.is_closed():
+            return {"ok": False, "why": "no browser page is open"}
+        try:
+            if kind == "click":
+                await self.page.mouse.click(float(kw["x"]), float(kw["y"]))
+            elif kind == "type":
+                await self.page.keyboard.type(str(kw.get("text", ""))[:500], delay=20)
+            elif kind == "key":
+                await self.page.keyboard.press(str(kw.get("key", "Enter"))[:30])
+            elif kind == "scroll":
+                await self.page.mouse.wheel(0, float(kw.get("dy", 400)))
+            else:
+                return {"ok": False, "why": "unknown input"}
+            await self.page.wait_for_timeout(300)
+            self.log("manual", f"you did: {kind}")  # no content
+            await self.screenshot()
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "why": str(exc).splitlines()[0][:120]}
+
+    def takeover(self):
+        self.manual = True
+        self.resume.clear()
+        self.status = "manual"
+        self.log("takeover", "you took control; the agent is paused and keeps the session")
+
+    def handback(self):
+        self.manual = False
+        self.after_manual = True
+        self.resume.set()
+        self.status = "running"
+        self.log("handback", "control returned to the agent; it re-reads the page before continuing")
+
     async def view(self) -> dict:
         """The one status the app shows. Page facts are read live from the real page."""
         live = bool(self.page and not self.page.is_closed())
@@ -153,7 +194,7 @@ class Session:
         return {"session_open": live, "status": self.status, "goal": self.goal, "step": self.step, "url": url, "title": title,
                 "reason": self.reason, "next": self.next_hint, "last_step_verified": self.last_verified,
                 "evidence": self.evidence, "answer": self.answer, "needs_user": self.needs_user,
-                "account": self.account, "events": self.events[-15:], "screenshot_age_s": round(time.time() - self.shot_at, 1) if self.shot_at else None}
+                "account": self.account, "manual": self.manual, "events": self.events[-15:], "screenshot_age_s": round(time.time() - self.shot_at, 1) if self.shot_at else None}
 
     async def close(self):
         self.stop_flag = True
@@ -178,6 +219,7 @@ async def run_goal(sess: Session, step_fn: StepFn, goal: str, start_url: str, co
                    approval_getter: Callable[[], Optional[str]], max_calls: int = 30):
     sess.goal, sess.step, sess.answer, sess.evidence, sess.needs_user = goal, 0, "", "", ""
     sess.stop_flag = False
+    sess.manual = False
     sess.status = "opening"
     try:
         await sess.ensure()
@@ -196,7 +238,25 @@ async def run_goal(sess: Session, step_fn: StepFn, goal: str, start_url: str, co
                 sess.log("stop", "stopped by the user")
                 break
             snap = await sess.page.evaluate(SNAP_JS)
+            prev_acc = sess.account.get("state")
             sess.account = login_evidence(snap)
+            if prev_acc == "logged_in" and sess.account["state"] == "logged_out":
+                sess.log("session_expired", "the page now shows a login form: the login session ended")
+            if CAPTCHA_RE.search((snap.get("excerpt") or "")[:3000] + " " + (snap.get("title") or "")):
+                sess.status = "needs_user"
+                sess.needs_user = "the site shows a human-verification check (CAPTCHA). Take over, solve it yourself, then hand back."
+                sess.log("captcha", sess.needs_user)
+                sess.manual = True
+                sess.resume.clear()
+                await sess.screenshot()
+                await sess.resume.wait()
+                sess.needs_user = ""
+                last = {"ok": False, "why": "a human check was shown and the user handled it; page re-read", "action": (last or {}).get("action", "wait")} if last else None
+                continue
+            if sess.after_manual:
+                sess.after_manual = False
+                if last:
+                    last = {"ok": False, "why": "the user intervened manually; the page was re-read", "action": last.get("action")}
             body = {"conversation_id": conv_id, "card_id": "live_session", "snapshot": snap, "last_action": last}
             if first:
                 body["goal"] = goal
@@ -242,6 +302,19 @@ async def run_goal(sess: Session, step_fn: StepFn, goal: str, start_url: str, co
         else:
             sess.status, sess.reason = "stopped", "call limit reached"
         await sess.save_state()
+        if sess.status in ("stopped", "error", "needs_user"):
+            log_failure(os.path.dirname(sess.state_path), {"kind": "browser", "goal": sess.goal[:200], "status": sess.status,
+                        "reason": sess.reason[:300], "url": sess.page.url[:200] if sess.page else "", "step": sess.step})
     except Exception as exc:
         sess.status, sess.reason = "error", f"{type(exc).__name__}: {str(exc)[:200]}"
         sess.log("error", sess.reason)
+
+
+def log_failure(data_dir: str, entry: dict) -> None:
+    """Append-only failure log used for the lessons report. Never edits code."""
+    import json
+    try:
+        with open(os.path.join(data_dir, "failures.jsonl"), "a") as f:
+            f.write(json.dumps({"t": int(time.time()), **entry}, ensure_ascii=False) + "\n")
+    except Exception:
+        pass

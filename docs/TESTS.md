@@ -31,3 +31,9 @@ Run against the local server (same code as deployed) with `tests/`. Model: deeps
 - Browser on ar.wikipedia.org in the server's own Chromium: done, answer quoted from the page. Weakness seen: one typing step was not verified and the agent spent 8 "wait" re-reads before navigating to the search URL; it then completed correctly.
 - Video request with no keys: honest not-connected reply, no task, no media. "Slides" request: delivered, labelled slides, no voice. Player page, Range 206, attachment download, review gate (409 before approval), publish 501 after approval: all as designed.
 - Background task finished while the client was disconnected for 120 s; listed in /api/notifications.
+
+## Round 3: takeover, viewer, lessons
+- Local, real Chromium: CAPTCHA page detected -> status needs_user; reconnect with a new HTTP client saw the same session; manual real input (keys, and a tap sent from the viewer page at x=53,y=125) changed the real page; hand-back made the agent re-read it and finish with the quoted evidence "Secret report: revenue 42 units"; pause and stop worked. Viewer `/browser-view#<token>` verified in a browser: shows URL, title, status, reason, event log, live screenshot, and the five controls.
+- Bug found and fixed: the per-user rate limit (30/min) blocked the viewer's polling with 429; live endpoints now have their own limit.
+- `/api/agent/lessons` summarises the failure log (suggestions only). Nothing edits production code automatically.
+- Not done: embedding the viewer in the chat UI (app not in this repo), real generated video (no keys), TikTok login/publish, automatic skill self-tests beyond the test files here.

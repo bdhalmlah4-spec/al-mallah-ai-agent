@@ -624,6 +624,7 @@ class RateLimiter:
 
 
 user_limiter = RateLimiter(30, 60)
+live_limiter = RateLimiter(300, 60)
 auth_limiter = RateLimiter(10, 60)
 
 # ---------------------------------------------------------------------------
@@ -5540,7 +5541,7 @@ def client_ip(request: Request) -> str:
     return forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "unknown")
 
 
-async def current_user(authorization: Optional[str] = Header(None)) -> dict:
+async def current_user(request: Request, authorization: Optional[str] = Header(None)) -> dict:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="missing bearer token")
     token = authorization[7:].strip()
@@ -5552,7 +5553,9 @@ async def current_user(authorization: Optional[str] = Header(None)) -> dict:
     )
     if not row or row["session_expires_at"] < now() or row["status"] != "active":
         raise HTTPException(status_code=401, detail="session expired or invalid")
-    if not user_limiter.allow(row["id"]):
+    # The live-browser viewer polls status and screenshots about twice a second; it has its own budget.
+    lim = live_limiter if request.url.path.startswith("/api/browser/live") else user_limiter
+    if not lim.allow(row["id"]):
         raise HTTPException(status_code=429, detail="too many requests; slow down")
     db.execute("UPDATE users SET last_seen_at=? WHERE id=?", (now(), row["id"]))
     return row
@@ -6627,6 +6630,8 @@ LIVE_SESSIONS: dict[str, Any] = {}
 def is_private_url(url: str) -> bool:
     import ipaddress, socket
     from urllib.parse import urlparse
+    if os.environ.get("MADAR_ALLOW_PRIVATE_BROWSER") == "1":  # tests only
+        return False
     host = urlparse(url).hostname or ""
     if not host or host in ("localhost",) or host.endswith((".local", ".internal", ".localhost")):
         return True
@@ -6708,6 +6713,79 @@ async def live_shot(user: dict = Depends(current_user)):
     return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
+BROWSER_VIEW_HTML = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>متصفح MADAR</title><style>
+body{margin:0;background:#0d0d14;color:#fff;font-family:system-ui,sans-serif;font-size:14px}
+#top{padding:8px 10px;background:#17172a}#url{direction:ltr;text-align:left;font-size:12px;color:#9cf;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#st{font-weight:600;margin-top:2px}#wrap{position:relative;margin:0 auto;max-width:412px}img{width:100%;display:block;background:#000}
+.btns{display:flex;flex-wrap:wrap;gap:6px;padding:8px 10px}button{flex:1;background:#2b2b4a;color:#fff;border:0;border-radius:9px;padding:10px 8px}
+.stop{background:#8a2a2a}.go{background:#1b6b45}#log{padding:6px 10px;max-height:28vh;overflow:auto;font-size:12px;color:#cfd}
+#typ{display:none;gap:6px;padding:0 10px 8px}#typ input{flex:3;padding:9px;border-radius:8px;border:0}
+#man{outline:3px solid #f5a623;outline-offset:-3px}
+</style></head><body>
+<div id="top"><div id="url">—</div><div id="st">…</div><div id="why" style="font-size:12px;color:#bbb"></div></div>
+<div id="wrap"><img id="shot" alt="live browser"></div>
+<div id="typ"><input id="txt" placeholder="اكتب هنا (كلمات المرور تكتبها أنت)"><button id="send">أرسل</button><button id="ent">Enter</button></div>
+<div class="btns"><button id="pause">إيقاف مؤقت</button><button id="resume" class="go">استئناف</button><button id="take">تدخل يدوي</button><button id="back" class="go">إعادة التحكم للوكيل</button><button id="stop" class="stop">إيقاف المهمة</button></div>
+<div id="log"></div>
+<script>
+const T=(location.hash||'').slice(1),H={Authorization:'Bearer '+T};let manual=false,busy=false;
+const api=(p,o={})=>fetch('/api/browser/live'+p,{headers:{...H,'content-type':'application/json'},...o});
+const AR={idle:'خامل',opening:'جاري فتح الموقع',running:'جاري التنفيذ',paused:'متوقف مؤقتًا',manual:'أنت متحكم الآن',needs_approval:'ينتظر موافقتك',needs_user:'محتاج تدخلك',done:'تم بنجاح',stopped:'توقفت',error:'فشل'};
+async function poll(){try{const rr=await api('');if(!rr.ok){document.getElementById('st').textContent='الجلسة غير صالحة، افتح الشاشة من التطبيق تاني';return}const v=await rr.json();manual=!!v.manual;
+document.getElementById('url').textContent=(v.title?v.title+' — ':'')+(v.url||(v.session_open?'':'لا توجد صفحة مفتوحة'));
+document.getElementById('st').textContent=(AR[v.status]||v.status)+(v.step?' · خطوة '+v.step:'')+(v.last_step_verified===true?' · آخر خطوة اتأكدت':v.last_step_verified===false?' · آخر خطوة ما اتأكدتش':'');
+document.getElementById('why').textContent=(v.needs_user||v.reason||'')+(v.next?' | التالي: '+v.next:'');
+document.getElementById('wrap').id=manual?'wrap':'wrap';document.getElementById('shot').style.outline=manual?'3px solid #f5a623':'none';
+document.getElementById('typ').style.display=manual?'flex':'none';
+document.getElementById('log').innerHTML=(v.events||[]).slice().reverse().map(e=>'['+e.kind+'] '+e.text.replace(/</g,'&lt;')).join('<br>');
+if(!busy&&v.session_open){busy=true;try{const r=await fetch('/api/browser/live/screenshot?'+Date.now(),{headers:H});if(r.ok){const b=await r.blob();const i=document.getElementById('shot');const old=i.src;i.src=URL.createObjectURL(b);if(old.startsWith('blob'))URL.revokeObjectURL(old)}}finally{busy=false}}}catch(e){document.getElementById('st').textContent='انقطع الاتصال، بحاول تاني... (الجلسة محفوظة على السيرفر)'}}
+setInterval(poll,1200);poll();
+for(const [id,c] of [['pause','pause'],['resume','resume'],['take','takeover'],['back','handback'],['stop','stop']])document.getElementById(id).onclick=()=>api('/'+c,{method:'POST'}).then(poll);
+document.getElementById('shot').onclick=async e=>{if(!manual)return;const r=e.target.getBoundingClientRect();await api('/input',{method:'POST',body:JSON.stringify({kind:'click',x:(e.clientX-r.left)*412/r.width,y:(e.clientY-r.top)*800/r.height})})};
+document.getElementById('send').onclick=async()=>{const t=document.getElementById('txt');await api('/input',{method:'POST',body:JSON.stringify({kind:'type',text:t.value})});t.value=''};
+document.getElementById('ent').onclick=()=>api('/input',{method:'POST',body:JSON.stringify({kind:'key',key:'Enter'})});
+</script></body></html>"""
+
+
+@app.get("/browser-view")
+async def browser_view_page():
+    from fastapi.responses import HTMLResponse
+    return HTMLResponse(BROWSER_VIEW_HTML, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+
+class LiveInputIn(BaseModel):
+    kind: str = Field(pattern="^(click|type|key|scroll)$")
+    x: float = 0
+    y: float = 0
+    text: str = Field(default="", max_length=500)
+    key: str = Field(default="", max_length=30)
+    dy: float = 0
+
+
+@app.post("/api/browser/live/input")
+async def live_input(body: LiveInputIn, user: dict = Depends(current_user)):
+    sess = LIVE_SESSIONS.get(user["id"])
+    if not sess:
+        raise HTTPException(status_code=404, detail="no browser session")
+    res = await sess.user_input(body.kind, x=body.x, y=body.y, text=body.text, key=body.key, dy=body.dy)
+    return res if res["ok"] else JSONResponse(status_code=409, content=res)
+
+
+@app.get("/api/agent/lessons")
+async def agent_lessons(user: dict = Depends(current_user)):
+    """Failure log summary. Suggestions only; nothing changes production code without the owner's approval."""
+    path = os.path.join(DATA_DIR, "browser", "failures.jsonl")
+    rows = []
+    if os.path.exists(path):
+        rows = [json.loads(l) for l in open(path).read().splitlines()[-200:] if l.strip()]
+    by: dict[str, int] = {}
+    for r in rows:
+        by[r.get("reason", "")[:80]] = by.get(r.get("reason", "")[:80], 0) + 1
+    return {"failures": len(rows), "top_reasons": sorted(by.items(), key=lambda x: -x[1])[:5], "recent": rows[-5:],
+            "policy": "suggestions only: changes need tests, a backup and the owner's approval"}
+
+
 @app.post("/api/browser/live/{cmd}")
 async def live_control(cmd: str, user: dict = Depends(current_user)):
     sess = LIVE_SESSIONS.get(user["id"])
@@ -6717,6 +6795,10 @@ async def live_control(cmd: str, user: dict = Depends(current_user)):
         sess.resume.clear(); sess.status = "paused"; sess.log("pause", "paused by the user")
     elif cmd == "resume":
         sess.resume.set(); sess.status = "running"; sess.log("resume", "resumed; the page will be re-read before the next step")
+    elif cmd == "takeover":
+        sess.takeover()
+    elif cmd == "handback":
+        sess.handback()
     elif cmd == "stop":
         sess.stop_flag = True; sess.resume.set()
     elif cmd == "close":
