@@ -7941,6 +7941,9 @@ def local_plan(message, file_text=None):
     elif url_match and any(w in m for w in ["اقرأ", "هات", "لخّص", "لخص", "رابط"]):
         plan = ["جلب نص الرابط العام", "عرض المحتوى"]
         calls = [("fetch_url", {"url": url_match.group(0)})]
+    elif _is_hypothetical_or_planning(m):
+        plan = ["فهم السيناريو الافتراضي", "خطة أولية قابلة للمراجعة"]
+        calls = []
     elif any(w in m for w in ["ابحث", "بحث", "دور على", "دوّر"]) or _needs_current_search(m):
         query = _search_query_for(re.sub(r"^(ابحث|بحث|دور على|دوّر على)[:\s]*", "", m))
         plan = ["بحث عام على الإنترنت", "عرض المصادر"]
@@ -8241,6 +8244,24 @@ _EXPLICIT_SEARCH_WORDS = ["ابحث", "بحث عن", "دور على", "دوّر"
 
 def _wants_explicit_search(message):
     return any(w in str(message or "") for w in _EXPLICIT_SEARCH_WORDS)
+
+
+# Hypothetical / fictional / planning scenarios are answered directly
+# with a plan. They must never become a web search or browser card:
+# live 2026-12-19 a fictional-city scenario was searched and replied
+# «بحثت، لكن لم أجد مصدرًا». Search is only for current/real facts,
+# or when the user explicitly asks to search for a real thing.
+_HYPOTHETICAL_RE = re.compile(
+    r"خيالي|افترض|افتراضي|تخيّ?ل|سيناريو|ماذا\s+لو|لو\s+كنت|فرضًا|فرضا|"
+    r"مدينة\s+خيالية|عالم\s+افتراضي|ملفّ?ات\s+متعارضة|خطة\s+أولية|"
+    r"قدّ?م\s+خطة|حط\s+خطة|اعمل\s+خطة|خطط\s+ل|تخطيط|"
+    r"hypothetical|fictional|imagine|scenario|what\s+if|suppose", re.I)
+_EXPLICIT_REAL_SEARCH_RE = re.compile(
+    r"(ابحث|دوّر|دور|فتش)\s+(لي\s+)?(عن|على)|search\s+for|look\s+up", re.I)
+
+def _is_hypothetical_or_planning(message):
+    m = str(message or "")
+    return bool(_HYPOTHETICAL_RE.search(m)) and not _EXPLICIT_REAL_SEARCH_RE.search(m)
 
 
 # ---------- Pending clarification + topic isolation + current search ----------
@@ -9174,7 +9195,7 @@ def _needs_current_search(message):
     """Smart auto-search: current/numeric/news/price/who-is-now questions
     search even without «ابحث». Stable facts and ordinary chat do not."""
     m = str(message or "").strip()
-    if not m or _is_self_question(m) or \
+    if not m or _is_self_question(m) or _is_hypothetical_or_planning(m) or \
             any(re.search(p, m, re.I) for p in _STABLE_NO_SEARCH):
         return False
     if _wants_explicit_search(m):
@@ -9740,6 +9761,13 @@ def _unknown_fallback(message, deadline=None, conversation_id=None):
                       r"post|article|email|plan|lesson|story|poem", m, re.I):
         return (_content_fallback(m), ["مسودة عملية", "عرض للمراجعة"],
                 [], "content_fallback", 0, 0, 0.0)
+    if _is_hypothetical_or_planning(m):
+        return ("دي خطة أولية للسيناريو الافتراضي:\n"
+                "1) ثبّت الحقائق المعروفة وافصلها عن التخمين.\n"
+                "2) رتّب الأولويات حسب الخطر والوقت والموارد.\n"
+                "3) نفّذ أول خطوة آمنة قابلة للتراجع وراقب النتيجة.\n"
+                "4) حدّد ما الذي قد يغيّر القرار، ولو تعذّر حسم شيء قله بوضوح بدل ملء الفراغ بالتخمين.",
+                ["خطة افتراضية مباشرة"], [], "hypothetical_plan", 0, 0, 0.0)
     if re.search(r"\?|؟|ايه|إيه|شنو|شو|ايش|إيش|مين|شكون|من\s+هم|كم|كام|قداش|متى|امتى|فين|وين|أين|"
                  r"ليه|ليش|علاش|لماذا|ازاي|إزاي|شلون|كيف|هل|اشرح|موضوع|معلومات\s+عن|"
                  r"\b(who|what|when|where|why|how|search|find)\b", m, re.I):
@@ -9893,6 +9921,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
         '{"reply":"رد عربي واضح","plan":["خطوة"],"tools":[{"tool":"web_search","args":{"query":"..."}}]}\n'
         "الأدوات المسموحة فقط: " + ", ".join(sorted(TOOLS.keys())) + "\n"
         "لا تخترع أدوات. لا تنفذ دفعًا أو إرسالًا خارجيًا أو نشرًا أو حذفًا؛ هذه تحتاج موافقة مالكك.\n"
+        "الأسئلة الافتراضية/التخيلية/التخطيطية (مدينة خيالية، سيناريو، ماذا لو، قدّم خطة) تُجاب مباشرة بخطة في reply وtools فارغة تمامًا: ممنوع web_search وممنوع browser_open وممنوع أي بحث. البحث فقط لمعلومة حديثة أو واقعية أو طلب بحث صريح عن شيء حقيقي.\n"
         "وسائط الأدوات الإلزامية، ممنوع باراميتر ناقص وممنوع أداة خارج القائمة أعلاه: "
         "create_file/write_file{path:\"sandbox/index.html\",content كامل}، preview{path:\"sandbox/index.html\"}، "
         "browser_open{url يبدأ بـ http:// أو https:// أو file:///sandbox/index.html}، "
@@ -10023,6 +10052,11 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
                 % (reason, len(str(text2 or "")), redact(str(text2 or ""))[:300]))
         audit("provider_reask_recovered", "simple re-ask parsed after: " + reason[:300])
     reply, plan, calls = parsed
+    if _is_hypothetical_or_planning(message):
+        calls = []  # direct plan only: no search/browser/memory tools
+        if "بحثت" in reply or "لم أجد مصدر" in reply:
+            reply = _unknown_fallback(message, deadline=deadline,
+                                      conversation_id=conversation_id)[0]
     if not calls and not image_base64 and (
             _BARE_REFUSAL_RE.search(str(reply or ""))
             or (_REFUSAL_RE.search(str(reply or ""))
@@ -12131,11 +12165,11 @@ class Handler(BaseHTTPRequestHandler):
                                             "architecture": "harness:model+tools+memory+planning+verification",
                                             "provider_configured": provider_configured(),
                                             "vision_configured": vision_configured(),
-                                            "agent_running": agent_running(), "version": "50.0",
+                                            "agent_running": agent_running(), "version": "51.0",
                                             "health": "/health",
                                             "tools": sorted(TOOLS.keys())})
             if path == "/health":
-                return self.send_json(200, {"ok": True, "agent": "MADAR AI", "version": "50.0",
+                return self.send_json(200, {"ok": True, "agent": "MADAR AI", "version": "51.0",
                                             "provider_configured": provider_configured(),
                                             "vision_configured": vision_configured(),
                                             "agent_running": agent_running()})
@@ -12163,7 +12197,7 @@ class Handler(BaseHTTPRequestHandler):
                     "search": search_status(),
                     "provider_configured": provider_configured(),
                                             "vision_configured": vision_configured(),
-                    "tools": _dynamic_tool_status(), "version": "50.0",
+                    "tools": _dynamic_tool_status(), "version": "51.0",
                     "tasks": q1("SELECT COUNT(*) n FROM tasks")["n"],
                     "memory": q1("SELECT COUNT(*) n FROM memory")["n"],
                     "pending_approvals": q1("SELECT COUNT(*) n FROM approvals WHERE status='pending'")["n"],
@@ -12181,7 +12215,7 @@ class Handler(BaseHTTPRequestHandler):
                     "daily_chat_limit": int(os.environ.get("AGENT_DAILY_CHAT_LIMIT", "0") or 0),
                     "note": "حد يومي محلي اختياري يضبطه مالك الخادم بمتغير AGENT_DAILY_CHAT_LIMIT؛ صفر يعني بلا حد محلي. حسابك وبياناتك معزولة عن غيرك، وتقدر تصدّرها أو تحذف حسابك."})
             if path == "/api/tools":
-                return self.send_json(200, {"tools": _dynamic_tool_status(), "version": "50.0", "facebook": fb_status(),
+                return self.send_json(200, {"tools": _dynamic_tool_status(), "version": "51.0", "facebook": fb_status(),
                                             "platforms": all_platform_statuses(self.public_base())})
             if path == "/api/platforms":
                 return self.send_json(200, {"platforms": all_platform_statuses(self.public_base())})
