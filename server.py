@@ -158,6 +158,36 @@ def _mask_url(url):
                    r"\1••••", u, flags=re.I)
     return u
 
+def _screenshot_raw_ok(raw):
+    """A real, non-blank screenshot only. Blank white/black pages
+    compress to tiny, low-diversity JPEGs; a fake/short/non-image
+    payload is not a page either. Rejecting a borderline mostly-white
+    page is safe: the event then carries the live URL instead."""
+    if not raw or len(raw) < 6000 or len(raw) > 400 * 1024:
+        return False
+    is_jpeg = raw[:3] == b"\xff\xd8\xff" and raw[-2:] == b"\xff\xd9"
+    is_png = raw[:8] == b"\x89PNG\r\n\x1a\n"
+    if not (is_jpeg or is_png):
+        return False
+    if len(set(raw)) < 80:
+        return False
+    # One dominant byte = flat/blank frame, whatever its size.
+    if max(raw.count(b) for b in set(raw)) > 0.35 * len(raw):
+        return False
+    return True
+
+def _clean_screenshot(screenshot):
+    """Base64 screenshot -> itself only if it decodes to a real
+    non-blank image; otherwise "" so it is never shipped as a page."""
+    text = str(screenshot or "").strip()
+    if not text:
+        return ""
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except Exception:
+        return ""
+    return text if _screenshot_raw_ok(raw) else ""
+
 def _emit_browser(kind, title="", url="", status="", screenshot="",
                   open_url="", summary=""):
     """One real live-browser event for the in-chat card. kind is
@@ -171,17 +201,33 @@ def _emit_browser(kind, title="", url="", status="", screenshot="",
     if kind == "browser_done" and re.search(
             r"وقفت|محتاج|تدخل|تسجيل دخول|كابتشا|تحقق", str(status or "")):
         state = "needs_user"
+    live_url = str(open_url or url or "")
+    clean_shot = _clean_screenshot(screenshot)
     event = {"type": kind, "state": state, "locked": state == "working",
              "title": clean_title[:200],
              "url": "" if is_preview else _mask_url(url),
              "display_url": "" if is_preview else _mask_url(url),
-             "open_url": str(open_url or url or ""),
-             "status": str(status or "")[:120]}
+             "open_url": live_url,
+             # App contract: render the screenshot when present, else
+             # open live_url in the app browser; never a blank frame.
+             "live_url": live_url,
+             "has_screenshot": bool(clean_shot),
+             "display_mode": ("screenshot" if clean_shot else
+                              "live_url" if live_url else "status_only"),
+             "status": (str(status or "").strip()
+                        or "المتصفح شغال قدامك…")[:120],
+             # After the user acts in the app browser, the app MUST
+             # report where it landed so the agent continues itself
+             # instead of standing silent (Abd live, TikTok/Facebook).
+             "browser_report_endpoint": "/api/browser/login-report",
+             "browser_report_fields": ["card_id", "service",
+                                       "conversation_id", "current_url",
+                                       "title", "event"]}
     clean_summary = re.sub(r"\s+", " ", str(summary or "")).strip()[:500]
     if clean_summary:
         event["summary"] = clean_summary
-    if screenshot:
-        event["screenshot"] = screenshot
+    if clean_shot:
+        event["screenshot"] = clean_shot
         event["screenshot_mime"] = "image/jpeg"
     _ctx.browser_last = {k: v for k, v in event.items() if k != "type"}
     cb = getattr(_ctx, "progress", None)
@@ -197,11 +243,7 @@ def _page_screenshot(page):
     the reply is never delayed or blocked by the picture."""
     try:
         raw = page.screenshot(type="jpeg", quality=45, full_page=False)
-        if not raw or len(raw) > 400 * 1024:
-            return ""
-        # v41: a blank white/black page compresses to almost nothing
-        # with near-zero byte diversity; never ship it as a screenshot.
-        if len(raw) < 6000 and len(set(raw)) < 60:
+        if not _screenshot_raw_ok(raw):
             return ""
         return base64.b64encode(raw).decode("ascii")
     except Exception as e:
@@ -3147,29 +3189,44 @@ def _card_dedupe_key(kind, service, context=None, explicit=""):
     return _FLOW_DEDUPE_KEY
 
 def _card_actions(card):
-    """Every renderable button + its real endpoint. Zero dead buttons:
-    secure_input has exactly one save action; connect has open (real
-    official URL) + verify (POST submit); choice options, approval
-    decisions and file upload all POST to the same submit endpoint."""
+    """Every renderable button + its real endpoint. Zero dead buttons
+    and, for a link card, exactly ONE button (Abd live: «فتح المتصفح»
+    + «تحقق من الربط وأكمل» side by side meant nothing to him). The
+    single connect button opens the current official step in the app
+    browser; completion is NOT a second button — the app reports the
+    landed URL/title to /api/browser/login-report and the agent
+    continues itself. choice options, approval decisions and file
+    upload all POST to the same submit endpoint."""
     cid = card.get("id")
     submit = "/api/cards/%s/submit" % cid
     kind = card.get("kind")
     actions = []
-    if card.get("action_url"):
-        actions.append({"id": "open_browser",
-                        "label": card.get("action_label") or "فتح المتصفح",
-                        "method": "GET", "url": card["action_url"],
-                        "endpoint": card["action_url"]})
+    if kind == "connect":
+        if card.get("action_url"):
+            actions.append({
+                "id": "open_browser",
+                "label": card.get("action_label") or "افتح وسجّل دخولك",
+                "method": "GET", "url": card["action_url"],
+                "endpoint": card["action_url"],
+                "opens_in": "app_browser",
+                "report_endpoint": "/api/browser/login-report",
+                "report_method": "POST",
+                "report_payload": {
+                    "card_id": cid, "service": card.get("service"),
+                    "conversation_id": card.get("conversation_id") or "",
+                    "current_url": "<current_url>",
+                    "title": "<page_title>", "event": "page_loaded"}})
+        else:
+            actions.append({"id": "verify", "label": "أكمل الربط",
+                            "method": "POST", "endpoint": submit,
+                            "payload": {}})
+        return actions
     if kind == "secure_input":
         actions.append({"id": "submit", "label": "حفظ وأكمل",
                         "method": "POST", "endpoint": submit,
                         "payload": {"values": {
                             f.get("key"): "<%s>" % f.get("type", "text")
                             for f in card.get("fields") or []}}})
-    elif kind == "connect":
-        actions.append({"id": "verify", "label": "تحقق من الربط وأكمل",
-                        "method": "POST", "endpoint": submit,
-                        "payload": {}})
     elif kind == "choice":
         for opt in card.get("options") or []:
             actions.append({"id": "choice:%s" % opt.get("value"),
@@ -3202,7 +3259,22 @@ def _card_public(card):
     out["state_key"] = card.get("state_key") or ""
     out["deduped"] = bool(card.get("deduped"))
     out["submit_url"] = "/api/cards/%s/submit" % card.get("id")
+    out["conversation_id"] = card.get("conversation_id") or ""
     out["actions"] = _card_actions({**card, "dedupe_key": dedupe})
+    # Render ONLY actions[] as buttons. action_url/action_label are
+    # the same single action kept for older app builds; rendering
+    # them as an extra button recreates the two-button confusion.
+    out["render_actions_only"] = True
+    out["single_button"] = len(out["actions"]) == 1
+    out["primary_action"] = out["actions"][0] if out["actions"] else None
+    if card.get("kind") == "connect":
+        out["browser_report"] = {
+            "endpoint": "/api/browser/login-report", "method": "POST",
+            "payload": {"card_id": card.get("id"),
+                        "service": card.get("service"),
+                        "conversation_id": out["conversation_id"],
+                        "current_url": "<current_url>",
+                        "title": "<page_title>", "event": "page_loaded"}}
     return out
 
 def _card_from_row(row):
@@ -3313,7 +3385,8 @@ def create_card(kind, service, title, body="", fields=None, options=None,
              dedupe, state))
         audit("card_created", "card=%d kind=%s service=%s state=%s"
               % (cid, kind, service, state))
-    card = {"id": cid, "kind": kind, "service": service, "title": title,
+    card = {"id": cid, "kind": kind, "service": service,
+            "conversation_id": conv, "title": title,
             "body": body, "fields": fields, "options": options,
             "action_url": action_url, "action_label": action_label,
             "status": "pending", "context": context,
@@ -3576,20 +3649,22 @@ def _login_browser_card(service, conversation_id=None, methods=None):
         "connect", service, "تسجيل دخول %s" % name,
         _no_password_reason(service),
         action_url=_login_url(service),
-        action_label="فتح المتصفح",
+        action_label="افتح %s وسجّل دخولك" % name,
         context={"step": "login_account"},
         state_key="login_official:%s" % service,
         conversation_id=conversation_id)
-    return ("دوس «فتح المتصفح» وادخل %s من صفحتها الرسمية بنفسك، "
-            "وبعدين دوس «تحقق من الربط وأكمل»." % name)
+    return ("دوس الزر الواحد اللي تحت وادخل %s من صفحتها الرسمية "
+            "بنفسك؛ أول ما حسابك يفتح هرجع أكمل لوحدي وأقولك وصلنا "
+            "لفين." % name)
 
 def _connect_card(service, conversation_id=None, public_base=""):
     name = _CARD_SERVICES.get(service, service)
     create_card(
         "connect", service, "اربط %s" % name,
-        "وافق في صفحة %s الرسمية، وبعدين دوس «تحقق من الربط وأكمل»." % name,
+        "دوس الزر الواحد ووافق في صفحة %s الرسمية؛ أول ما الموافقة "
+        "تخلص هرجع أكمل لوحدي وأقولك النتيجة." % name,
         action_url=_oauth_start_url(service, public_base),
-        action_label="فتح المتصفح",
+        action_label="وافق على ربط %s" % name,
         context={"step": "oauth"},
         state_key="oauth:%s" % service,
         conversation_id=conversation_id)
@@ -3643,8 +3718,10 @@ def _browser_login_card(service, conversation_id=None, public_base=""):
     url = BROWSER_CONNECTORS.get(service, {}).get("url", "")
     create_card(
         "connect", service, "افتح %s" % name,
-        "افتح المتصفح وسجّل دخولك في %s بنفسك، وبعدين دوس «تحقق من الربط وأكمل»." % name,
-        action_url=url, action_label="فتح المتصفح",
+        "دوس الزر الواحد وسجّل دخولك في %s بنفسك؛ أول ما حسابك "
+        "يفتح هرجع أكمل لوحدي." % name,
+        action_url=url,
+        action_label="افتح %s وسجّل دخولك" % name,
         context={"step": "browser_login"},
         state_key="browser_login:%s" % service,
         conversation_id=conversation_id)
@@ -4313,13 +4390,24 @@ def _attempt_account_login(service, username, password):
                 else "وقفت عند دخول %s — محتاج تدخلك في البطاقة" % name))
     return {"status": status, "reason": reason}
 
-def _after_account_login(service, conv, public_base="", verified=False):
+def _after_account_login(service, conv, public_base="", verified=False,
+                         reported=False):
     """Continue the flow after the login step. Returns (reply, done):
     done=True when the flow is terminal and the card completes.
     The next step, when there is one, updates the SAME card."""
     name = _CARD_SERVICES.get(service, service)
-    prefix = ("دخلت حساب %s في صفحته الرسمية واتأكدت، وما خزنتش "
-              "كلمة السر. " % name) if verified else ""
+    if reported:
+        # The app browser reported the landed URL/title; the server
+        # never saw the password or the session and does not claim
+        # the OAuth link itself is done.
+        prefix = ("وصلني من متصفح التطبيق إن حساب %s فتح، فكمّلت "
+                  "لوحدي من غير ما أقف. ما خزنتش كلمة السر ولا جلستك "
+                  "عندي. " % name)
+    elif verified:
+        prefix = ("دخلت حساب %s في صفحته الرسمية واتأكدت، وما خزنتش "
+                  "كلمة السر. " % name)
+    else:
+        prefix = ""
     if service in _OAUTH_SERVICES or service == "facebook":
         try:
             st = connector_status(service, public_base)
@@ -4351,6 +4439,387 @@ def _after_account_login(service, conv, public_base="", verified=False):
     return (prefix + "أنا أكمل من هنا: أبحث وأقرأ وأجهز، وأي إرسال "
             "أو نشر هيقف عند بطاقة موافقة بالنص والسعر بالضبط. "
             "جلسة الدخول ما اتخزنتش عندي."), True
+
+# ---------- Browser login report: never stand silent (Abd live) ----
+# Abd typed with the keyboard, his Facebook account really opened
+# inside the MADAR browser while linking TikTok, and the agent said
+# nothing: there was NO way for the app browser to tell the server
+# where it had landed, only a second «تحقق» button he did not
+# understand. Now the app POSTs the current URL/title after every
+# page load in its browser (contract on the card + browser event)
+# and the server classifies it and continues the flow itself:
+# logged-in page -> next step (developer app / OAuth / done),
+# provider page (Facebook opened for TikTok) -> one-button return,
+# login/checkpoint/unknown -> exactly where it stopped and what it
+# needs. The reported URL is never fetched (no SSRF, no session),
+# its query/fragment are never stored or audited, and no password
+# or code is ever accepted here.
+_SERVICE_HOSTS = {
+    "facebook": ("facebook.com", "fb.com"),
+    "instagram": ("instagram.com",),
+    "tiktok": ("tiktok.com",),
+    "x": ("x.com", "twitter.com"),
+    "youtube": ("youtube.com", "accounts.google.com",
+                "myaccount.google.com"),
+    "gmail": ("mail.google.com", "accounts.google.com",
+              "myaccount.google.com"),
+    "google_drive": ("drive.google.com", "accounts.google.com",
+                     "myaccount.google.com"),
+    "google_calendar": ("calendar.google.com", "accounts.google.com",
+                        "myaccount.google.com"),
+    "google_ads": ("ads.google.com", "accounts.google.com",
+                   "myaccount.google.com"),
+    "search_console": ("search.google.com", "accounts.google.com",
+                       "myaccount.google.com"),
+    "google": ("google.com", "accounts.google.com",
+               "myaccount.google.com"),
+    "google_maps": ("google.com", "accounts.google.com",
+                    "myaccount.google.com"),
+    "linkedin": ("linkedin.com",),
+    "mostaql": ("mostaql.com",),
+    "nafezly": ("nafezly.com",),
+    "khamsat": ("khamsat.com",),
+    "whatsapp": ("web.whatsapp.com",),
+    "telegram": ("web.telegram.org",),
+}
+_LOGGED_IN_PATHS = {
+    "facebook": r"^/($|home|profile\.php|me($|/)|friends|watch|groups|"
+                r"settings|notifications|messages|bookmarks|pages/)",
+    "instagram": r"^/($|direct|accounts/edit|explore|reels|stories)",
+    "tiktok": r"^/(@[^/]+|foryou|following|profile|upload|setting|"
+              r"inbox|live|friends)",
+    "x": r"^/(home|notifications|messages|i/|explore|settings)",
+    "youtube": r"^/(feed/(subscriptions|history|you)|account|upload)",
+    "gmail": r"^/mail/u/",
+    "google_drive": r"^/drive/(my-drive|u/|shared-with-me|recent)",
+    "google_calendar": r"^/calendar/u/",
+    "google_ads": r"^/aw/",
+    "search_console": r"^/search-console",
+    "linkedin": r"^/(feed|in/|messaging|notifications|mynetwork)",
+    "mostaql": r"^/(dashboard|account|profile|messages|notifications|my/)",
+    "nafezly": r"^/(dashboard|account|profile|messages|notifications|u/)",
+    "khamsat": r"^/(dashboard|account|profile|messages|notifications|user/)",
+    "whatsapp": r"^/$",
+    "telegram": r"^/(a|k)(/|$)",
+}
+_DEVELOPER_HOSTS = ("developers.facebook.com", "developers.tiktok.com",
+                    "developers.google.com", "console.cloud.google.com",
+                    "business.facebook.com", "studio.youtube.com")
+
+def _host_is(host, domain):
+    return host == domain or host.endswith("." + domain)
+
+def _service_for_host(host):
+    for svc, domains in _SERVICE_HOSTS.items():
+        if any(_host_is(host, d) for d in domains):
+            return svc
+    return ""
+
+def _classify_browser_report(service, url, title="", event=""):
+    """Where did the app browser land? Returns (kind, provider).
+    kind: login_done | provider_login_done | developer | consent |
+    still_login | checkpoint | unknown | invalid."""
+    try:
+        parts = urllib.parse.urlsplit(str(url or "").strip())
+    except Exception:
+        return "invalid", ""
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or not host or parts.username \
+            or parts.password:
+        return "invalid", ""
+    path = parts.path or "/"
+    low = (path + " " + str(title or "")).lower()
+    if any(_host_is(host, d) for d in _DEVELOPER_HOSTS):
+        return "developer", ""
+    if re.search(r"checkpoint|captcha|challenge|two[_-]?factor|"
+                 r"two[_-]?step|verification|recover|accountquality",
+                 low):
+        return "checkpoint", ""
+    if re.search(r"dialog/oauth|/oauth|v2/auth/authorize|/o/oauth2|"
+                 r"/consent|auth/authorize", path, re.I):
+        return "consent", ""
+    if re.search(r"/login|login\.php|accounts/login|i/flow/login|"
+                 r"servicelogin|/signin|sign_in|auth/login|/signup",
+                 path, re.I):
+        return "still_login", ""
+    if host == "accounts.google.com":
+        return "still_login", ""
+    landed = service if service and any(
+        _host_is(host, d) for d in _SERVICE_HOSTS.get(service, ())) \
+        else _service_for_host(host)
+    asserted = str(event or "").lower() in (
+        "login_success", "logged_in", "login_done", "success")
+    # Provider account opened as the login method for another
+    # service (Facebook/Google/Apple for TikTok etc.).
+    provider = ""
+    if _host_is(host, "facebook.com") or _host_is(host, "fb.com"):
+        provider = "facebook"
+    elif host in ("myaccount.google.com", "mail.google.com"):
+        provider = "google"
+    elif _host_is(host, "apple.com"):
+        provider = "apple"
+    if provider and service and provider != service:
+        prov_path_ok = bool(re.search(
+            _LOGGED_IN_PATHS.get(provider, r"^/$"), path)) or asserted
+        if provider == "google":
+            prov_path_ok = True
+        if prov_path_ok:
+            return "provider_login_done", provider
+        return "unknown", provider
+    if service and landed and landed != service \
+            and not (service in ("google", "google_maps")
+                     and landed in ("gmail", "google_drive",
+                                    "google_calendar", "google_ads",
+                                    "search_console", "youtube")):
+        return "unknown", landed
+    svc = service or landed
+    if host == "myaccount.google.com":
+        return "login_done", ""
+    pat = _LOGGED_IN_PATHS.get(svc or "", "")
+    if svc and landed and (asserted or (pat and re.search(pat, path))):
+        return "login_done", ""
+    if svc and landed == svc and path not in ("/", ""):
+        # A real in-service page past the login/consent/checkpoint
+        # gates above: treat as landed, but the reply only claims
+        # the account page opened, never that OAuth is linked.
+        return "login_done", ""
+    return "unknown", landed
+
+def report_browser_login(body, public_base=""):
+    """POST /api/browser/login-report — the app browser tells the
+    server where the user landed; the agent continues itself and
+    always answers in the conversation. Returns (code, obj)."""
+    body = body if isinstance(body, dict) else {}
+    url = str(body.get("current_url") or body.get("url")
+              or body.get("page_url") or "").strip()[:2000]
+    title = str(body.get("title") or body.get("page_title")
+                or "").strip()[:200]
+    event = str(body.get("event") or body.get("type") or "page_loaded")
+    conv = body.get("conversation_id") or ""
+    card_id = body.get("card_id")
+    row = None
+    if str(card_id or "").isdigit():
+        row = q1("SELECT * FROM cards WHERE id=?", (int(card_id),))
+    if row:
+        conv = conv or row["conversation_id"]
+    if not row and conv:
+        row = _pending_flow_card(conv, _FLOW_DEDUPE_KEY, "")
+    service = str(body.get("service") or body.get("platform")
+                  or (row["service"] if row else "")).strip()
+    conv = _conversation_key(conv or "default")
+    prev_state = (row.get("state_key") or "") if row else ""
+    prev_reply = (row.get("reply_text") or "") if row else ""
+    _ctx.cards = []
+    _ctx.browser_last = None
+    _ctx.conversation_id = conv
+    _rid = _new_request_id(body.get("client_request_id")
+                           or body.get("request_id"))
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower()
+    safe_url = ("https://%s%s" % (host, parts.path or "/")) if host else ""
+    kind, provider = _classify_browser_report(service, url, title, event)
+    if not service:
+        service = _service_for_host(host)
+    name = _CARD_SERVICES.get(service, service or "الحساب")
+    audit("browser_login_report",
+          "service=%s kind=%s host=%s path=%s"
+          % (service, kind, host, (parts.path or "/")[:120]))
+
+    def finish(code, reply, state, done=False, next_step=""):
+        cards = list(getattr(_ctx, "cards", []) or [])
+        deduped = bool(prev_state and prev_state == state
+                       and prev_reply == reply)
+        if row and done:
+            write("UPDATE cards SET status='completed',state_key=?,"
+                  "reply_text=?,updated=? WHERE id=?",
+                  (str(state)[:120], redact(reply)[:2000], now(),
+                   int(row["id"])))
+            cards = []
+        elif cards:
+            _set_card_state(cards[0]["id"], state, reply)
+        elif row:
+            _set_card_state(row["id"], state, reply)
+        _emit_browser(
+            "browser_done", title=title or name, url=safe_url,
+            open_url=safe_url, screenshot=body.get("screenshot") or "",
+            status=("حساب %s فتح — كمّلت للخطوة اللي بعدها" % name
+                    if kind in ("login_done", "developer") else
+                    "وقفت هنا ومحتاج خطوة واحدة منك — شوف ردي تحت"))
+        msg_deduped, _append = _record_flow_message(conv, reply)
+        deduped = deduped or msg_deduped
+        if not deduped:
+            try:
+                write("INSERT INTO notifications(title,body,isread,"
+                      "created,conversation_id) VALUES(?,?,0,?,?)",
+                      ("ربط %s" % name, redact(reply)[:4000], now(), conv))
+            except Exception:
+                pass
+        obj = {"ok": code == 200, "reply": reply, "cards": cards,
+               "browser": getattr(_ctx, "browser_last", None),
+               "service": service, "provider": provider,
+               "login_detected": kind in ("login_done", "developer",
+                                          "provider_login_done"),
+               "report_kind": kind, "state": state,
+               "next_step": next_step or state,
+               "reported_url": _mask_url(safe_url),
+               "reported_title": title,
+               "request_id": _rid,
+               "status": "completed" if done else "needs_user",
+               "status_label": _request_status_label(
+                   "completed" if done else "needs_user"),
+               "final": True, "request_deduped": bool(deduped)}
+        obj.update(_flow_reply_meta(state, deduped))
+        return code, obj
+
+    # Already finished and the same landing is reported again:
+    # same reply, no new card, no new bubble.
+    if row and row["status"] != "pending" \
+            and prev_state.startswith(("done:", "connected:")) \
+            and kind in ("login_done", "developer"):
+        return finish(200, prev_reply or
+                      "فحصت: %s مربوط فعلًا. قولّي عايز تعمل إيه." % name,
+                      prev_state, done=True, next_step="done")
+
+    if kind in ("unknown", "consent") and service and (
+            service in _OAUTH_SERVICES or service == "facebook"):
+        try:
+            _st = connector_status(service, public_base)
+        except Exception:
+            _st = {"connected": False}
+        if _st.get("connected"):
+            return finish(
+                200,
+                "فحصت بنفسي بعد ما المتصفح رجع: %s مربوط فعلًا%s. "
+                "قولّي عايز تعمل إيه وأنا أنفذ، وأي نشر يقف عند "
+                "بطاقة موافقة." % (name, (" بحساب/صفحة «%s»"
+                                           % _st["account_name"])
+                                   if _st.get("account_name") else ""),
+                "connected:%s" % service, done=True, next_step="done")
+        if re.search(r"/auth/%s/callback" % re.escape(service),
+                     parts.path or ""):
+            create_card(
+                "connect", service, "وافق على ربط %s" % name,
+                "رجعت من موافقة %s بس الربط لسه ما اتسجلش عندي. "
+                "دوس الزر الواحد ووافق تاني؛ أول ما تخلص هرجع "
+                "أكمل لوحدي." % name,
+                action_url=_oauth_start_url(service, public_base),
+                action_label="وافق على ربط %s" % name,
+                context={"step": "oauth"},
+                state_key="oauth_pending:%s" % service,
+                conversation_id=conv)
+            return finish(
+                200,
+                "شفت المتصفح رجع من موافقة %s، وفحصت بنفسي: الربط "
+                "لسه ما اتسجلش عندي، فما ادعيتش إنه خلص. وقفت عند "
+                "خطوة الموافقة؛ محتاج تدوس الزر الواحد «وافق على "
+                "ربط %s» وتوافق تاني، وأول ما تخلص هرجع أكمل لوحدي."
+                % (name, name),
+                "oauth_pending:%s" % service, next_step="oauth_consent")
+    if kind == "invalid":
+        if service and _login_url(service):
+            create_card("connect", service, "تسجيل دخول %s" % name,
+                        "دوس الزر الواحد وسجّل دخولك في %s؛ أول ما "
+                        "حسابك يفتح هرجع أكمل لوحدي." % name,
+                        action_url=_login_url(service),
+                        action_label="افتح %s وسجّل دخولك" % name,
+                        context={"step": "login_account"},
+                        state_key="login_official:%s" % service,
+                        conversation_id=conv)
+        return finish(
+            400,
+            "وصلني إبلاغ من المتصفح بس من غير رابط الصفحة الحالي، "
+            "فما قدرتش أعرف حساب %s فتح ولا لسه، وما كملتش على "
+            "عمايا. وقفت عند خطوة الدخول؛ محتاج التطبيق يبعت "
+            "current_url وعنوان الصفحة بعد ما تفتح، أو دوس الزر "
+            "الواحد في البطاقة وادخل %s بنفسك." % (name, name),
+            "browser_report_invalid:%s" % service,
+            next_step="login_account")
+    if kind in ("login_done", "developer"):
+        if not service:
+            kind = "unknown"
+        else:
+            reply, done = _after_account_login(
+                service, conv, public_base, reported=True)
+            cards = list(getattr(_ctx, "cards", []) or [])
+            state = ("done:%s" % service if done else
+                     (cards[0]["state_key"] if cards
+                      else "after_login:%s" % service))
+            return finish(200, reply, state, done=done,
+                          next_step=state)
+    if kind == "provider_login_done":
+        prov_name = {"facebook": "فيسبوك", "google": "جوجل",
+                     "apple": "آبل"}.get(provider, provider)
+        create_card(
+            "connect", service, "كمّل ربط %s" % name,
+            "حساب %s فتح فعلًا، ولسه ربط %s ما خلصش. دوس الزر "
+            "الواحد وارجع لـ%s وكمّل الموافقة هناك؛ أول ما صفحته "
+            "تفتح هرجع أكمل لوحدي." % (prov_name, name, name),
+            action_url=_login_url(service) or safe_url,
+            action_label="كمّل ربط %s" % name,
+            context={"step": "login_account", "method": provider},
+            state_key="provider_login_done:%s:%s" % (provider, service),
+            conversation_id=conv)
+        return finish(
+            200,
+            "شفت حساب %s فتح فعلًا في متصفح التطبيق، ودي خطوة "
+            "دخول %s بال%s. أنا ما وقفتش: لسه ربط %s ما خلصش "
+            "لأنك لسه ما رجعتش لـ%s. دوس الزر الواحد «كمّل ربط "
+            "%s» وكمّل الموافقة هناك؛ أول ما صفحة %s تفتح هرجع "
+            "أكمل لوحدي للخطوة اللي بعدها وأقولك النتيجة."
+            % (prov_name, name, prov_name, name, name, name, name),
+            "provider_login_done:%s:%s" % (provider, service),
+            next_step="return_to_%s" % service)
+    if kind == "consent":
+        create_card(
+            "connect", service, "وافق على ربط %s" % name,
+            "إنت دلوقتي في صفحة موافقة %s الرسمية. دوس الزر "
+            "الواحد ووافق هناك؛ أول ما تخلص هرجع أكمل لوحدي." % name,
+            action_url=(row.get("action_url") if row else "")
+            or _oauth_start_url(service, public_base),
+            action_label="وافق على ربط %s" % name,
+            context={"step": "oauth"},
+            state_key="consent_pending:%s" % service,
+            conversation_id=conv)
+        return finish(
+            200,
+            "وصلت لصفحة موافقة %s الرسمية، ووقفت عندها لأن "
+            "الموافقة لازم منك إنت. دوس الزر الواحد «وافق على ربط "
+            "%s» ووافق هناك؛ أول ما تخلص هرجع أكمل لوحدي وأقولك "
+            "النتيجة." % (name, name),
+            "consent_pending:%s" % service, next_step="oauth_consent")
+    # still_login / checkpoint / unknown: say exactly where + need.
+    create_card(
+        "connect", service or "custom_site",
+        "تسجيل دخول %s" % name,
+        "دوس الزر الواحد وسجّل دخولك في %s بنفسك؛ أول ما حسابك "
+        "يفتح هرجع أكمل لوحدي." % name,
+        action_url=_login_url(service) or safe_url,
+        action_label="افتح %s وسجّل دخولك" % name,
+        context={"step": "login_account"},
+        state_key="%s:%s" % (kind, service),
+        conversation_id=conv)
+    if kind == "still_login":
+        reply = ("شفتك لسه في صفحة دخول %s، والحساب لسه ما فتحش، "
+                 "فوقفت هنا وما ادعيتش إن الربط خلص. محتاج منك "
+                 "تكمّل الدخول في الصفحة الرسمية بنفسك؛ دوس الزر "
+                 "الواحد «افتح %s وسجّل دخولك»، وأول ما حسابك يفتح "
+                 "هرجع أكمل لوحدي." % (name, name))
+    elif kind == "checkpoint":
+        reply = ("شفت %s وقّفك عند تحقق/كابتشا، فوقفت هنا لأن "
+                 "الخطوة دي محتاج تتم منك في صفحته الرسمية. ما "
+                 "تبعتليش أي رمز. دوس الزر الواحد «افتح %s وسجّل "
+                 "دخولك» وكمّل التحقق هناك؛ أول ما حسابك يفتح هرجع "
+                 "أكمل لوحدي." % (name, name))
+    else:
+        reply = ("وصلني إن المتصفح وصل لـ%s، بس دي مش صفحة حساب "
+                 "%s المفتوح، فما قدرتش أتأكد إن الدخول تم وما "
+                 "كملتش على عمايا. وقفت عند الخطوة دي؛ محتاج ترجع "
+                 "لصفحة %s الرسمية بالزر الواحد «افتح %s وسجّل "
+                 "دخولك» وتدخل بنفسك، وأول ما حسابك يفتح هرجع "
+                 "أكمل لوحدي." % (safe_url or "صفحة مش معروفة",
+                                  name, name, name))
+    return finish(200, reply, "%s:%s" % (kind, service),
+                  next_step="login_account")
 
 
 def submit_card(card_id, body, public_base=""):
@@ -4414,6 +4883,12 @@ def submit_card(card_id, body, public_base=""):
                      "cards": [],
                      **_flow_reply_meta(prev_state or "completed", True)}
     try:
+        if kind == "connect" and (body.get("current_url")
+                                  or body.get("page_url")
+                                  or body.get("browser_report")):
+            return report_browser_login(
+                {**body, "card_id": int(card_id), "service": service,
+                 "conversation_id": conv}, public_base)
         if kind == "secure_input" and context.get("step") == "account_login":
             username = str(values.get("username") or "").strip()
             password = str(values.get("password") or "")
@@ -4448,13 +4923,13 @@ def submit_card(card_id, body, public_base=""):
                 return result(reply, state, deduped=deduped)
             # Blocked/unavailable (captcha, code, no server browser):
             # honest alternative — the SAME card becomes the official
-            # login page card; its buttons are real (open + verify).
+            # login page card; its ONE button opens the official page.
             create_card(
                 "connect", service, "تسجيل دخول %s" % name,
-                reply + " افتح الصفحة الرسمية وكمل دخولك هناك، "
-                "وبعدين دوس «تحقق من الربط وأكمل».",
+                reply + " دوس الزر الواحد وكمل دخولك في الصفحة "
+                "الرسمية؛ أول ما حسابك يفتح هرجع أكمل لوحدي.",
                 action_url=_login_url(service),
-                action_label="فتح المتصفح",
+                action_label="افتح %s وسجّل دخولك" % name,
                 context={"step": "login_account"},
                 state_key="login_blocked:%s" % service,
                 conversation_id=conv)
@@ -4480,9 +4955,10 @@ def submit_card(card_id, body, public_base=""):
             if service == "custom_site":
                 _url = _site_url
                 create_card("connect", "custom_site", "افتح موقعك",
-                            "افتح المتصفح وسجّل دخولك بنفسك، وبعدين دوس تحقق.",
+                            "دوس الزر الواحد وسجّل دخولك بنفسك؛ أول ما "
+                            "حسابك يفتح هرجع أكمل لوحدي.",
                             action_url=_url,
-                            action_label="فتح المتصفح",
+                            action_label="افتح موقعك وسجّل دخولك",
                             context={"step": "browser_login",
                                      "site_url": _url},
                             state_key="browser_login:custom_site",
@@ -4536,8 +5012,9 @@ def submit_card(card_id, body, public_base=""):
                 # verify. Now the same pending card stays, the same
                 # reply returns, and repeats are deduped.
                 reply = ("فحصت: لسه ما وصلتنيش موافقة %s الرسمية، "
-                         "فالربط ما تمش. دوس «فتح المتصفح» في البطاقة "
-                         "ووافق هناك، وبعدين «تحقق من الربط وأكمل»." % name)
+                         "فالربط ما تمش. دوس الزر الواحد «وافق على ربط "
+                         "%s» في البطاقة ووافق هناك؛ أول ما تخلص هرجع "
+                         "أكمل لوحدي." % (name, name))
                 state = "oauth_pending:%s" % service
                 deduped = prev_state == state and prev_reply == reply
                 _set_card_state(card_id, state, reply)
@@ -4575,7 +5052,7 @@ def submit_card(card_id, body, public_base=""):
                 except Exception:
                     reply = ("فحصت موقعك وما ردش عليّا دلوقتي، فمش "
                              "هقول إنه مربوط. اتأكد من الرابط وحاول "
-                             "«تحقق من الربط وأكمل» تاني.")
+                             "الزر الواحد في البطاقة تاني.")
                     state = "site_unreachable:custom_site"
                     deduped = prev_state == state and prev_reply == reply
                     _set_card_state(card_id, state, reply)
@@ -4602,9 +5079,10 @@ def submit_card(card_id, body, public_base=""):
                     service, choice, context.get("login_url", ""))
                 create_card(
                     "connect", service, "تسجيل دخول %s" % name,
-                    "افتح المتصفح واختار حسابك من صفحة %s نفسها." % name,
+                    "دوس الزر الواحد واختار حسابك من صفحة %s نفسها؛ "
+                    "أول ما حسابك يفتح هرجع أكمل لوحدي." % name,
                     action_url=result_url,
-                    action_label="فتح المتصفح",
+                    action_label="افتح %s واختار حسابك" % name,
                     context={"step": "login_account", "method": choice},
                     state_key="login_official:%s" % service,
                     conversation_id=conv)
@@ -9159,6 +9637,11 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                              "open_url": open_url,
                              "download_url": open_url + "&download=1",
                              "file": "index.html", "status": "المعاينة جاهزة"}
+            shot = _clean_screenshot(shot)
+            browser_event["has_screenshot"] = bool(shot)
+            browser_event["live_url"] = browser_event.get("open_url", "")
+            browser_event["display_mode"] = (
+                "screenshot" if shot else "live_url")
             if shot:
                 browser_event["screenshot"] = shot
                 browser_event["screenshot_mime"] = "image/jpeg"
@@ -9236,6 +9719,10 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                          "open_url": open_url,
                          "download_url": open_url + "&download=1",
                          "file": "index.html", "status": "المعاينة جاهزة"}
+        shot = _clean_screenshot(shot)
+        browser_event["has_screenshot"] = bool(shot)
+        browser_event["live_url"] = browser_event.get("open_url", "")
+        browser_event["display_mode"] = "screenshot" if shot else "live_url"
         if shot:
             browser_event["screenshot"] = shot
             browser_event["screenshot_mime"] = "image/jpeg"
@@ -9542,9 +10029,19 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
         merged = dict(last_browser)
         if browser_event:
             merged.update(browser_event)
-            if last_browser.get("screenshot"):
-                merged["screenshot"] = last_browser["screenshot"]
+            _merged_shot = _clean_screenshot(
+                last_browser.get("screenshot", ""))
+            if _merged_shot:
+                merged["screenshot"] = _merged_shot
                 merged["screenshot_mime"] = "image/jpeg"
+            else:
+                merged.pop("screenshot", None)
+                merged.pop("screenshot_mime", None)
+            merged["has_screenshot"] = bool(_merged_shot)
+            merged["live_url"] = merged.get("open_url") or merged.get("url", "")
+            merged["display_mode"] = (
+                "screenshot" if _merged_shot else
+                "live_url" if merged["live_url"] else "status_only")
         if "/preview/" in str(merged.get("open_url") or merged.get("url") or ""):
             merged["url"] = ""
             merged["display_url"] = ""
@@ -10782,6 +11279,14 @@ class Handler(BaseHTTPRequestHandler):
                 resume_agent_for_new_command()
                 code, obj = submit_card(int(_cardm.group(1)), body,
                                         self.public_base())
+                return self.send_json(code, obj)
+            _brm = re.match(r"^/api/cards/(\d+)/browser-report$", path)
+            if path in ("/api/browser/login-report",
+                        "/api/browser/report") or _brm:
+                resume_agent_for_new_command()
+                if _brm:
+                    body = {**body, "card_id": int(_brm.group(1))}
+                code, obj = report_browser_login(body, self.public_base())
                 return self.send_json(code, obj)
             if path == "/api/notifications/read":
                 _ids = [int(x) for x in (body.get("ids") or []) if str(x).isdigit()]
