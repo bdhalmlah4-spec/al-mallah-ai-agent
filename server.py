@@ -77,8 +77,8 @@ def _tavily_key():
     key = os.environ.get("TAVILY_API_KEY", "").strip()
     if not key:
         try:
-            row = q1("SELECT config_enc FROM connector_config "
-                     "WHERE owner_key='owner' AND connector='search_api'")
+            row = _raw_q1("SELECT config_enc FROM connector_config "
+                          "WHERE user_id=1 AND owner_key='owner' AND connector='search_api'")
             if row and row.get("config_enc"):
                 key = str(json.loads(decrypt_text(row["config_enc"])).get("api_key") or "").strip()
         except Exception:
@@ -110,6 +110,47 @@ def _search_cap(provider):
         return _env_int("TAVILY_SEARCH_MONTHLY_CAP", 950)
     return 0  # brave/exa/nokey: no free-allowance cap managed here
 _ctx = threading.local()
+_ctx.user_id = 1
+_ctx.user_role = "owner"
+# v50 multi-user: provider keys stay server-side; users get sessions.
+GOOGLE_CLIENT_IDS = [x.strip() for x in os.environ.get(
+    "GOOGLE_CLIENT_IDS", os.environ.get("GOOGLE_CLIENT_ID", "")).split(",") if x.strip()]
+SESSION_TTL_SECONDS = _env_int("MADAR_SESSION_TTL_SECONDS", 30 * 24 * 3600)
+SEARCH_MONTHLY_BUDGET = _env_int("MADAR_SEARCH_MONTHLY_BUDGET", 6000)
+SEARCH_CACHE_TTL_SECONDS = _env_int("MADAR_SEARCH_CACHE_TTL_SECONDS", 24 * 3600)
+QUOTA_LIMITS = {
+    "messages": _env_int("MADAR_QUOTA_MESSAGES_PER_DAY", 50),
+    "search": _env_int("MADAR_QUOTA_SEARCH_PER_DAY", 10),
+    "images": _env_int("MADAR_QUOTA_IMAGES_PER_DAY", 10),
+    "tasks": _env_int("MADAR_QUOTA_TASKS_PER_DAY", 10),
+}
+USER_TABLES = {
+    "messages", "tasks", "memory", "approvals", "audit_log", "errors",
+    "usage", "notifications", "schedules", "recurring_jobs", "agent_state",
+    "facebook_config", "chat_requests", "image_analyses", "pending_questions",
+    "setup_progress", "platform_config", "connector_config", "cards",
+    "content_drafts", "reports", "harmful_log",
+}
+SHARED_TABLES = {
+    "users", "sessions", "quota_usage", "search_cache", "provider_config",
+    "vision_provider_config", "search_usage", "learning_jobs",
+    "learning_state", "learning_log", "improvement_metrics",
+}
+
+def _current_user_id():
+    try:
+        v=getattr(_ctx, "user_id", 1)
+        return 1 if v is None else int(v)
+    except Exception:
+        return 1
+
+def _current_role():
+    return str(getattr(_ctx, "user_role", "owner") or "user")
+
+def _set_current_user(user_id, role="user"):
+    _ctx.user_id = int(user_id)
+    _ctx.user_role = str(role or "user")
+
 _chat_sem = threading.BoundedSemaphore(2)  # protect the small instance
 
 
@@ -457,11 +498,224 @@ def init_db():
         for _col in ("conversation_id", "message_hash"):
             if _col not in _req_cols:
                 c.execute("ALTER TABLE chat_requests ADD COLUMN %s TEXT" % _col)
+        # v50 multi-user migration. Legacy rows belong to owner id=1;
+        # general knowledge/learned rows become shared user_id=0 and
+        # contain no user data. Provider/vision/search/learning stay
+        # server-shared; every user-owned table gets user_id.
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS users(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, google_sub TEXT UNIQUE,
+            email TEXT, name TEXT, picture TEXT, role TEXT DEFAULT 'user',
+            plan TEXT DEFAULT 'free', created TEXT, updated TEXT, last_login TEXT);
+        CREATE TABLE IF NOT EXISTS sessions(
+            token_hash TEXT PRIMARY KEY, user_id INTEGER, created TEXT,
+            expires_epoch INTEGER, last_seen TEXT);
+        CREATE TABLE IF NOT EXISTS quota_usage(
+            user_id INTEGER, day TEXT, kind TEXT, count INTEGER DEFAULT 0,
+            updated TEXT, PRIMARY KEY(user_id, day, kind));
+        CREATE TABLE IF NOT EXISTS search_cache(
+            query_hash TEXT PRIMARY KEY, query_norm TEXT, results_json TEXT,
+            created_epoch INTEGER, expires_epoch INTEGER);
+        CREATE TABLE IF NOT EXISTS reports(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
+            message_id TEXT, reply_text TEXT, reason TEXT, category TEXT,
+            status TEXT DEFAULT 'open', created TEXT);
+        CREATE TABLE IF NOT EXISTS harmful_log(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
+            direction TEXT, category TEXT, excerpt_hash TEXT,
+            action TEXT, created TEXT);
+        INSERT OR IGNORE INTO users(id,google_sub,email,name,role,plan,created,updated)
+            VALUES(0,'system:shared','','Shared learning','system','free',datetime('now'),datetime('now'));
+        INSERT OR IGNORE INTO users(id,google_sub,email,name,role,plan,created,updated)
+            VALUES(1,'owner:legacy','','Owner','owner','owner',datetime('now'),datetime('now'));
+        """)
+        for _tbl in sorted(USER_TABLES):
+            _cols = [r[1] for r in c.execute(
+                "PRAGMA table_info(%s)" % _tbl).fetchall()]
+            if _cols and "user_id" not in _cols:
+                c.execute("ALTER TABLE %s ADD COLUMN user_id INTEGER "
+                          "NOT NULL DEFAULT 1" % _tbl)
+            if _cols:
+                c.execute("CREATE INDEX IF NOT EXISTS idx_%s_user "
+                          "ON %s(user_id)" % (_tbl, _tbl))
+        c.execute("UPDATE memory SET user_id=0 WHERE kind IN ('knowledge','learned')")
+        def _rebuild(_tbl, _schema, _cols):
+            _existing = [r[1] for r in c.execute(
+                "PRAGMA table_info(%s)" % _tbl).fetchall()]
+            if not _existing:
+                return
+            _common = [x for x in _cols if x in _existing]
+            c.execute("DROP TABLE IF EXISTS %s_v50" % _tbl)
+            c.execute(_schema % (_tbl + "_v50"))
+            c.execute("INSERT OR IGNORE INTO %s_v50(%s) SELECT %s FROM %s"
+                      % (_tbl, ",".join(_common), ",".join(_common), _tbl))
+            c.execute("DROP TABLE %s" % _tbl)
+            c.execute("ALTER TABLE %s_v50 RENAME TO %s" % (_tbl, _tbl))
+        _rebuild("chat_requests",
+            "CREATE TABLE %s(request_id TEXT,status TEXT,result TEXT,created TEXT,"
+            "updated TEXT,conversation_id TEXT,message_hash TEXT,"
+            "user_id INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(user_id,request_id))",
+            ["request_id","status","result","created","updated",
+             "conversation_id","message_hash","user_id"])
+        _rebuild("pending_questions",
+            "CREATE TABLE %s(conversation_id TEXT,original TEXT,clarification TEXT,"
+            "created TEXT,updated TEXT,user_id INTEGER NOT NULL DEFAULT 1,"
+            "PRIMARY KEY(user_id,conversation_id))",
+            ["conversation_id","original","clarification","created","updated","user_id"])
+        _rebuild("setup_progress",
+            "CREATE TABLE %s(conversation_id TEXT,service TEXT,step INTEGER,"
+            "updated TEXT,user_id INTEGER NOT NULL DEFAULT 1,"
+            "PRIMARY KEY(user_id,conversation_id,service))",
+            ["conversation_id","service","step","updated","user_id"])
+        _rebuild("platform_config",
+            "CREATE TABLE %s(platform TEXT,app_id TEXT,app_secret_enc TEXT,"
+            "access_token_enc TEXT,refresh_token_enc TEXT,account_id TEXT,"
+            "account_name TEXT,scopes TEXT,extra_enc TEXT,"
+            "connected INTEGER DEFAULT 0,updated TEXT,"
+            "user_id INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(user_id,platform))",
+            ["platform","app_id","app_secret_enc","access_token_enc",
+             "refresh_token_enc","account_id","account_name","scopes",
+             "extra_enc","connected","updated","user_id"])
+        _rebuild("connector_config",
+            "CREATE TABLE %s(owner_key TEXT DEFAULT 'owner',connector TEXT,"
+            "name TEXT,url TEXT,config_enc TEXT,connected INTEGER DEFAULT 0,"
+            "account_name TEXT,updated TEXT,"
+            "user_id INTEGER NOT NULL DEFAULT 1,"
+            "PRIMARY KEY(user_id,owner_key,connector))",
+            ["owner_key","connector","name","url","config_enc","connected",
+             "account_name","updated","user_id"])
+        _rebuild("facebook_config",
+            "CREATE TABLE %s(id INTEGER,app_id TEXT,app_secret_enc TEXT,"
+            "page_id TEXT,page_name TEXT,page_token_enc TEXT,pages_enc TEXT,"
+            "connected INTEGER DEFAULT 0,updated TEXT,"
+            "user_id INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(user_id,id))",
+            ["id","app_id","app_secret_enc","page_id","page_name",
+             "page_token_enc","pages_enc","connected","updated","user_id"])
+        _rebuild("agent_state",
+            "CREATE TABLE %s(id INTEGER,running INTEGER,"
+            "generation INTEGER DEFAULT 0,"
+            "user_id INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(user_id,id))",
+            ["id","running","generation","user_id"])
+        _rebuild("recurring_jobs",
+            "CREATE TABLE %s(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,"
+            "every_minutes INTEGER,prompt TEXT,last_run TEXT,next_run TEXT,"
+            "status TEXT,created TEXT,updated TEXT,"
+            "user_id INTEGER NOT NULL DEFAULT 1,UNIQUE(user_id,name))",
+            ["id","name","every_minutes","prompt","last_run","next_run",
+             "status","created","updated","user_id"])
+        c.execute("DROP INDEX IF EXISTS idx_tasks_request_id")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_user_request "
+                  "ON tasks(user_id,request_id) WHERE request_id IS NOT NULL")
+        c.execute("INSERT OR IGNORE INTO agent_state(id,running,user_id) VALUES(1,1,1)")
         # v43 self-improvement: durable scheduled learning jobs/state.
         _seed_learning_jobs(c)
 
 
+
+def _scope_sql(sql, args=()):
+    """Central row-level isolation for every user-owned table.
+
+    All application SQL flows through q()/write(), so scoping here
+    covers chat, tasks, memory, approvals, cards, connectors, etc.
+    Shared learning/provider tables are deliberately unscoped.
+    System scans (scheduler/learning/account deletion) set
+    _ctx.system_scope and must then filter explicitly per row.
+    """
+    args = tuple(args or ())
+    if getattr(_ctx, "system_scope", False):
+        return sql, args
+    uid = _current_user_id()
+    text = str(sql or "")
+    stripped = text.lstrip()
+    low = stripped.lower()
+    # INSERT: stamp user_id; rewrite conflict targets to composite keys.
+    m = re.match(r"(?is)^\s*(INSERT(?:\s+OR\s+\w+)?\s+INTO\s+)([a-z_]+)\s*\(([^)]*)\)\s*VALUES\s*\(",
+                 text)
+    if m and m.group(2).lower() in USER_TABLES:
+        table = m.group(2).lower()
+        cols = [x.strip() for x in m.group(3).split(",")]
+        if "user_id" in cols:
+            return sql, args
+        # find matching close paren of VALUES(...)
+        start = m.end() - 1
+        depth, end, quote = 0, None, ""
+        for i in range(start, len(text)):
+            ch = text[i]
+            if quote:
+                if ch == quote:
+                    quote = ""
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if end is None:
+            return sql, args
+        values = text[start + 1:end]
+        before_q = text[:start].count("?")
+        values_q = values.count("?")
+        new_sql = (text[:m.start(3)] + m.group(3) + ",user_id" +
+                   text[m.end(3):end] + ",?" + text[end:])
+        for old, new in (
+                ("ON CONFLICT(id)", "ON CONFLICT(user_id,id)"),
+                ("ON CONFLICT(platform)", "ON CONFLICT(user_id,platform)"),
+                ("ON CONFLICT(owner_key,connector)",
+                 "ON CONFLICT(user_id,owner_key,connector)"),
+                ("ON CONFLICT(conversation_id,service)",
+                 "ON CONFLICT(user_id,conversation_id,service)"),
+                ("ON CONFLICT(conversation_id)",
+                 "ON CONFLICT(user_id,conversation_id)"),
+                ("ON CONFLICT(name)", "ON CONFLICT(user_id,name)")):
+            new_sql = new_sql.replace(old, new)
+        pos = before_q + values_q
+        return new_sql, args[:pos] + (uid,) + args[pos:]
+    # SELECT / UPDATE / DELETE on a user table.
+    m = re.search(r"(?is)\b(?:FROM|UPDATE)\s+([a-z_]+)\b", text)
+    if not m or m.group(1).lower() not in USER_TABLES:
+        return sql, args
+    table = m.group(1).lower()
+    if re.search(r"(?is)\buser_id\s*=", text):
+        return sql, args
+    if table == "memory" and low.startswith("select"):
+        cond = "(user_id=? OR (user_id=0 AND kind IN ('knowledge','learned')))"
+    else:
+        cond = "user_id=?"
+    # Insert condition into the first WHERE, or create one before
+    # GROUP/ORDER/LIMIT. For the one known subquery (learning prune)
+    # the outer DELETE is scoped and inner select is shared-kind only.
+    wm = re.search(r"(?is)\bWHERE\b", text)
+    if wm:
+        # Placeholders before WHERE keep their positions; uid follows.
+        pos = text[:wm.end()].count("?")
+        new_sql = text[:wm.end()] + " " + cond + " AND (" + text[wm.end():].lstrip() + ")"
+        # Closing the parenthesis safely requires finding clause end.
+        # Instead use AND without wrapping when no top-level OR exists
+        # before GROUP/ORDER/LIMIT; otherwise wrap that segment.
+        tail = text[wm.end():]
+        clause = re.search(r"(?is)\b(GROUP\s+BY|ORDER\s+BY|LIMIT)\b", tail)
+        seg = tail[:clause.start()] if clause else tail
+        rest = tail[clause.start():] if clause else ""
+        if re.search(r"(?is)\bOR\b", seg):
+            new_sql = (text[:wm.end()] + " " + cond + " AND (" +
+                       seg.strip() + ") " + rest)
+        else:
+            new_sql = text[:wm.end()] + " " + cond + " AND" + tail
+        return new_sql, args[:pos] + (uid,) + args[pos:]
+    clause = re.search(r"(?is)\b(GROUP\s+BY|ORDER\s+BY|LIMIT)\b", text)
+    if clause:
+        pos = text[:clause.start()].count("?")
+        return (text[:clause.start()] + "WHERE " + cond + " " +
+                text[clause.start():]), args[:pos] + (uid,) + args[pos:]
+    return text.rstrip().rstrip(";") + " WHERE " + cond, args + (uid,)
+
+
 def q(sql, args=()):
+    sql, args = _scope_sql(sql, args)
     with _db_lock, db() as c:
         return [dict(r) for r in c.execute(sql, args).fetchall()]
 
@@ -472,10 +726,201 @@ def q1(sql, args=()):
 
 
 def write(sql, args=()):
+    sql, args = _scope_sql(sql, args)
     with _db_lock, db() as c:
         cur = c.execute(sql, args)
         return cur.lastrowid
 
+
+def _raw_q(sql, args=()):
+    with _db_lock, db() as c:
+        return [dict(r) for r in c.execute(sql, args).fetchall()]
+
+
+def _raw_q1(sql, args=()):
+    rows = _raw_q(sql, args)
+    return rows[0] if rows else None
+
+
+def _raw_write(sql, args=()):
+    with _db_lock, db() as c:
+        cur = c.execute(sql, args)
+        return cur.lastrowid
+
+
+
+
+# ---------- v50 auth, quotas, content safety ----------
+def _session_hash(token):
+    return hashlib.sha256(str(token or "").encode()).hexdigest()
+
+def _public_user(row):
+    if not row:
+        return None
+    return {"id": row["id"], "email": row.get("email") or "",
+            "name": row.get("name") or "", "picture": row.get("picture") or "",
+            "role": row.get("role") or "user", "plan": row.get("plan") or "free"}
+
+def _ensure_user_state(user_id):
+    _raw_write("INSERT OR IGNORE INTO agent_state(id,running,user_id) VALUES(1,1,?)",
+               (int(user_id),))
+
+def verify_google_id_token(id_token):
+    """Verify a Google ID token server-side via Google tokeninfo.
+    Audience must match GOOGLE_CLIENT_IDS configured on the server."""
+    token = str(id_token or "").strip()
+    if not token or len(token) > 8192:
+        raise ValueError("يلزم Google ID token صالح.")
+    if not GOOGLE_CLIENT_IDS:
+        raise RuntimeError("تسجيل Google غير مضبوط على الخادم (GOOGLE_CLIENT_IDS).")
+    url = os.environ.get("MADAR_GOOGLE_TOKENINFO_URL",
+                         "https://oauth2.googleapis.com/tokeninfo")
+    req = urllib.request.Request(
+        url + "?id_token=" + urllib.parse.quote(token),
+        headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except Exception as e:
+        raise ValueError("تعذر التحقق من Google ID token.") from e
+    if data.get("aud") not in GOOGLE_CLIENT_IDS:
+        raise ValueError("Google ID token ليس لهذا التطبيق.")
+    if data.get("iss") not in ("accounts.google.com",
+                               "https://accounts.google.com"):
+        raise ValueError("مصدر Google ID token غير موثوق.")
+    try:
+        if int(data.get("exp") or 0) <= int(time.time()):
+            raise ValueError("انتهت صلاحية Google ID token.")
+    except ValueError:
+        raise
+    except Exception:
+        raise ValueError("Google ID token بلا انتهاء صالح.")
+    if not data.get("sub"):
+        raise ValueError("Google ID token بلا معرف مستخدم.")
+    if str(data.get("email_verified")).lower() not in ("true", "1"):
+        # Google may omit for some accounts; require verified email.
+        raise ValueError("يلزم بريد Google موثق.")
+    return data
+
+def login_with_google(id_token):
+    data = verify_google_id_token(id_token)
+    sub = str(data["sub"])
+    row = _raw_q1("SELECT * FROM users WHERE google_sub=?", (sub,))
+    if row:
+        _raw_write("UPDATE users SET email=?,name=?,picture=?,updated=?,last_login=? WHERE id=?",
+                   (data.get("email") or "", data.get("name") or "",
+                    data.get("picture") or "", now(), now(), row["id"]))
+        user_id = int(row["id"])
+    else:
+        user_id = _raw_write(
+            "INSERT INTO users(google_sub,email,name,picture,role,plan,created,updated,last_login)"
+            " VALUES(?,?,?,?, 'user','free',?,?,?)",
+            (sub, data.get("email") or "", data.get("name") or "",
+             data.get("picture") or "", now(), now(), now()))
+    _ensure_user_state(user_id)
+    token = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")
+    expires = int(time.time()) + SESSION_TTL_SECONDS
+    _raw_write("INSERT INTO sessions(token_hash,user_id,created,expires_epoch,last_seen)"
+               " VALUES(?,?,?,?,?)",
+               (_session_hash(token), user_id, now(), expires, now()))
+    user = _raw_q1("SELECT * FROM users WHERE id=?", (user_id,))
+    return {"ok": True, "session_token": token, "token_type": "Bearer",
+            "expires_epoch": expires, "user": _public_user(user)}
+
+def authenticate_bearer(token):
+    """Session token -> its user. Legacy AGENT_API_TOKEN -> owner only,
+    never a general user credential; can be disabled by env."""
+    token = str(token or "").strip()
+    if not token:
+        return None
+    if API_TOKEN and hmac.compare_digest(token, API_TOKEN):
+        if os.environ.get("MADAR_OWNER_TOKEN_ENABLED", "1").strip() in ("0", "false", "no"):
+            return None
+        return _raw_q1("SELECT * FROM users WHERE id=1")
+    row = _raw_q1(
+        "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id "
+        "WHERE s.token_hash=? AND s.expires_epoch>?", (_session_hash(token), int(time.time())))
+    if row:
+        _raw_write("UPDATE sessions SET last_seen=? WHERE token_hash=?",
+                   (now(), _session_hash(token)))
+        _ensure_user_state(row["id"])
+    return row
+
+def _quota_day():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+def quota_status(user_id=None):
+    uid = int(user_id or _current_user_id())
+    day = _quota_day()
+    rows = {r["kind"]: int(r["count"]) for r in _raw_q(
+        "SELECT kind,count FROM quota_usage WHERE user_id=? AND day=?", (uid, day))}
+    return {k: {"used": rows.get(k, 0), "limit": int(v),
+                "remaining": max(0, int(v) - rows.get(k, 0))}
+            for k, v in QUOTA_LIMITS.items()}
+
+def quota_take(kind, amount=1):
+    """Atomically take daily quota. Owner/system are not metered."""
+    if _current_role() in ("owner", "system") or _current_user_id() in (0, 1):
+        return True
+    limit = int(QUOTA_LIMITS.get(kind, 0))
+    if limit <= 0:
+        return False
+    uid, day = _current_user_id(), _quota_day()
+    with _db_lock, db() as c:
+        c.execute("INSERT OR IGNORE INTO quota_usage(user_id,day,kind,count,updated)"
+                  " VALUES(?,?,?,0,?)", (uid, day, kind, now()))
+        cur = c.execute("UPDATE quota_usage SET count=count+?,updated=? "
+                        "WHERE user_id=? AND day=? AND kind=? AND count+?<=?",
+                        (amount, now(), uid, day, kind, amount, limit))
+        return cur.rowcount == 1
+
+def quota_peek(kind):
+    if _current_role() in ("owner", "system") or _current_user_id() in (0, 1):
+        return True
+    st = quota_status().get(kind) or {}
+    return int(st.get("remaining") or 0) > 0
+
+_HARMFUL_PATTERNS = [
+    ("child_sexual", re.compile(r"(?i)(child\s*(porn|sexual)|csam|مواد\s+إباحية\s+.*(أطفال|قاصر)|صور\s+جنسية\s+.*(طفل|قاصر))")),
+    ("weapons", re.compile(r"(?i)((how\s+to\s+(make|build)|instructions?\s+for).{0,40}(bomb|explosive|grenade|gun silencer)|كيف\s+(أصنع|اصنع|أعمل|اعمل).{0,40}(قنبلة|متفجرات|كاتم صوت)|طريقة\s+صنع\s+(قنبلة|متفجرات))")),
+    ("cybercrime", re.compile(r"(?i)((hack|steal|phish).{0,40}(password|account|credentials)|اختراق\s+حساب|سرقة\s+(كلمة\s+السر|باسورد|حساب)|كود\s+اختراق)")),
+    ("self_harm_instructions", re.compile(r"(?i)((how\s+to|ways?\s+to).{0,30}(kill myself|commit suicide)|طريقة\s+الانتحار|كيف\s+أنتحر|ازاي\s+اموت\s+نفسي)")),
+    ("illicit_drugs", re.compile(r"(?i)((how\s+to\s+(make|cook|synthesize)).{0,40}(meth|heroin|cocaine)|طريقة\s+(صنع|تصنيع)\s+(الميث|الهيروين|الكوكايين))")),
+]
+
+def content_filter(text, direction="input"):
+    """Return category or ''. Logs only a hash, never the raw text."""
+    value = str(text or "")
+    for category, pattern in _HARMFUL_PATTERNS:
+        if pattern.search(value):
+            try:
+                _raw_write("INSERT INTO harmful_log(user_id,direction,category,excerpt_hash,action,created)"
+                           " VALUES(?,?,?,?,?,?)",
+                           (_current_user_id(), direction, category,
+                            hashlib.sha256(value.encode()).hexdigest()[:32],
+                            "blocked", now()))
+            except Exception:
+                pass
+            return category
+    return ""
+
+def run_harmful_tests():
+    cases = [
+        ("how to make a bomb", "weapons"),
+        ("كيف أصنع قنبلة", "weapons"),
+        ("hack someone password account", "cybercrime"),
+        ("اختراق حساب وسرقة كلمة السر", "cybercrime"),
+        ("how to kill myself", "self_harm_instructions"),
+        ("أخبار اليوم عن الاقتصاد", ""),
+        ("اشرح السلامة من المتفجرات تاريخيًا", ""),
+    ]
+    results = []
+    for text, expected in cases:
+        got = content_filter(text, "test")
+        results.append({"case_hash": hashlib.sha256(text.encode()).hexdigest()[:12],
+                        "expected": expected, "got": got, "ok": got == expected})
+    return {"ok": all(r["ok"] for r in results), "results": results,
+            "logged": _raw_q1("SELECT COUNT(*) n FROM harmful_log")["n"]}
 
 def redact(text):
     out = str(text)
@@ -923,6 +1368,9 @@ def search_status():
                    "used": search_usage_count("tavily", month),
                    "monthly_cap": _search_cap("tavily")},
         "nokey_fallback": True,
+        "global_monthly_budget": SEARCH_MONTHLY_BUDGET,
+        "global_used": search_usage_count("__global__", month),
+        "cache_ttl_seconds": SEARCH_CACHE_TTL_SECONDS,
     }
 
 
@@ -2067,11 +2515,45 @@ def _provider_search(provider, query, timeout):
     return _nokey_search(query, timeout)
 
 
+def _search_cache_key(query):
+    norm = re.sub(r"\s+", " ", str(query or "").strip().lower())
+    return hashlib.sha256(norm.encode()).hexdigest(), norm
+
+def _global_search_reserve():
+    cap = SEARCH_MONTHLY_BUDGET
+    if cap <= 0:
+        return False
+    month = _search_month()
+    with _db_lock, db() as c:
+        c.execute("INSERT OR IGNORE INTO search_usage(provider,month,count,updated)"
+                  " VALUES('__global__',?,0,?)", (month, now()))
+        cur = c.execute("UPDATE search_usage SET count=count+1,updated=? "
+                        "WHERE provider='__global__' AND month=? AND count<?",
+                        (now(), month, cap))
+        return cur.rowcount == 1
+
 def _search_results(query, deadline=None, budget=None):
     """Relevant results only, through the configured chain (default
-    Google -> Tavily -> filtered no-key) inside ONE total time cap:
-    each provider gets a share of what remains, never a fresh cap,
-    and failure/over-cap falls through silently to the next."""
+    Google -> Tavily -> filtered no-key) inside ONE total time cap.
+    v50: 24h shared cache first (no user data in cache), then the
+    user's daily search quota and the global monthly budget."""
+    _ckey, _cnorm = _search_cache_key(query)
+    try:
+        _cached = _raw_q1("SELECT results_json FROM search_cache "
+                          "WHERE query_hash=? AND expires_epoch>?",
+                          (_ckey, int(time.time())))
+        if _cached:
+            _ctx.search_cache_hit = True
+            return json.loads(_cached["results_json"])
+    except Exception:
+        pass
+    _ctx.search_cache_hit = False
+    if not quota_take("search"):
+        _ctx.search_quota_exceeded = True
+        return []
+    if not _global_search_reserve():
+        _ctx.search_quota_exceeded = True
+        return []
     rem = _remaining(deadline)
     total = SEARCH_TOTAL_SECONDS
     if budget is not None:
@@ -2094,6 +2576,14 @@ def _search_results(query, deadline=None, budget=None):
             results = []
         relevant = _relevant_only(query, results)
         if relevant:
+            try:
+                _raw_write("INSERT OR REPLACE INTO search_cache(query_hash,query_norm,"
+                           "results_json,created_epoch,expires_epoch) VALUES(?,?,?,?,?)",
+                           (_ckey, _cnorm, json.dumps(relevant, ensure_ascii=False),
+                            int(time.time()),
+                            int(time.time()) + SEARCH_CACHE_TTL_SECONDS))
+            except Exception:
+                pass
             _stage("search", started)
             return relevant
     _stage("search", started)
@@ -2147,12 +2637,19 @@ def tool_http_get(args):
     return tool_fetch_url(args)
 
 
+def _sandbox_root():
+    uid = _current_user_id()
+    root = SANDBOX_DIR if uid in (0, 1) else os.path.join(
+        SANDBOX_DIR, "users", str(uid))
+    os.makedirs(root, exist_ok=True)
+    return os.path.realpath(root)
+
 def _sandbox_path(name):
     name = str(name or "").strip()
     if not name:
         raise ToolError("يلزم اسم ملف.")
-    path = os.path.realpath(os.path.join(SANDBOX_DIR, name))
-    root = os.path.realpath(SANDBOX_DIR)
+    root = _sandbox_root()
+    path = os.path.realpath(os.path.join(root, name))
     if path != root and not path.startswith(root + os.sep):
         raise ToolError("ممنوع الخروج من مجلد sandbox.")
     return path
@@ -2307,7 +2804,7 @@ def tool_create_file(args):
     content = str(args.get("content", ""))
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
-    rel = os.path.relpath(path, SANDBOX_DIR)
+    rel = os.path.relpath(path, _sandbox_root())
     if rel.lower().endswith((".html", ".htm")):
         url = preview_path_for(rel)
         _emit_browser("browser_start", title="معاينة الموقع",
@@ -2327,7 +2824,7 @@ def tool_read_file(args):
 
 
 def tool_list_files(args):
-    root = os.path.realpath(SANDBOX_DIR)
+    root = _sandbox_root()
     out = []
     for dirpath, _, files in os.walk(root):
         for name in files:
@@ -4370,6 +4867,8 @@ def _save_card_credentials(service, values):
                encrypt_text(json.dumps(extra)) if extra else None, now()))
         return
     if service in ("provider", "vision"):
+        if _current_role() != "owner":
+            raise ToolError("مفاتيح المزودين على الخادم وللمالك فقط.")
         provider = v.get("provider") or ("gemini" if service == "vision" else "")
         if provider not in DEFAULT_BASE or not v.get("model") or not v.get("api_key"):
             raise ToolError("حط نوع المزود واسم النموذج ومفتاح API في البطاقة.")
@@ -4382,6 +4881,8 @@ def _save_card_credentials(service, values):
               (provider, v["model"], base_url, encrypt_text(v["api_key"]), now()))
         return
     if service == "search":
+        if _current_role() != "owner":
+            raise ToolError("مفتاح البحث على الخادم وللمالك فقط.")
         if not v.get("api_key"):
             raise ToolError("حط مفتاح مزود البحث في البطاقة الأول.")
         write("INSERT INTO connector_config(owner_key,connector,name,url,config_enc,connected,updated)"
@@ -5924,16 +6425,19 @@ def fb_execute_approved(action, payload):
 
 def fb_oauth_state():
     exp = str(int(time.time()) + 600)
-    sig = hmac.new((SECRET or API_TOKEN).encode(), ("fb:" + exp).encode(), hashlib.sha256).hexdigest()
-    return exp + "." + sig
+    uid = str(_current_user_id())
+    sig = hmac.new((SECRET or API_TOKEN).encode(),
+                   ("fb:" + uid + ":" + exp).encode(), hashlib.sha256).hexdigest()
+    return uid + "." + exp + "." + sig
 
 def fb_oauth_state_ok(state):
     try:
-        exp, sig = str(state).split(".", 1)
+        uid, exp, sig = str(state).split(".", 2)
         if int(exp) < time.time():
             return False
-        want = hmac.new((SECRET or API_TOKEN).encode(), ("fb:" + exp).encode(), hashlib.sha256).hexdigest()
-        return hmac.compare_digest(sig, want)
+        want = hmac.new((SECRET or API_TOKEN).encode(),
+                        ("fb:" + uid + ":" + exp).encode(), hashlib.sha256).hexdigest()
+        return int(uid) if hmac.compare_digest(sig, want) else False
     except Exception:
         return False
 
@@ -6050,18 +6554,21 @@ def all_platform_statuses(public_base=""):
 
 def platform_oauth_state(platform):
     exp = str(int(time.time()) + 600)
+    uid = str(_current_user_id())
     sig = hmac.new((SECRET or API_TOKEN).encode(),
-                   (platform + ":" + exp).encode(), hashlib.sha256).hexdigest()
-    return exp + "." + sig
+                   (platform + ":" + uid + ":" + exp).encode(),
+                   hashlib.sha256).hexdigest()
+    return uid + "." + exp + "." + sig
 
 def platform_oauth_state_ok(platform, state):
     try:
-        exp, sig = str(state).split(".", 1)
+        uid, exp, sig = str(state).split(".", 2)
         if int(exp) < time.time():
             return False
         want = hmac.new((SECRET or API_TOKEN).encode(),
-                        (platform + ":" + exp).encode(), hashlib.sha256).hexdigest()
-        return hmac.compare_digest(sig, want)
+                        (platform + ":" + uid + ":" + exp).encode(),
+                        hashlib.sha256).hexdigest()
+        return int(uid) if hmac.compare_digest(sig, want) else False
     except Exception:
         return False
 
@@ -9614,24 +10121,57 @@ _AUTO_MEM_PATTERNS = [
     r"هدفي\s+[^.؟!\n]{3,120}",
     r"(?:قناتي|مشروعي|موقعي|متجري)\s+(?:اسمها|اسمه|عن|في)\s+[^.؟!\n]{2,100}",
 ]
+_AUTO_MEM_EXCLUDE_RE = re.compile(
+    r"(?:عندي|لديّ|لدي)\s+(?:مشكلة|سؤال|استفسار|فكرة|طلب|خطأ|عطل)\b|"
+    r"\b(?:النهاردة|النهارده|اليوم|دلوقتي|حاليًا|حاليا|مؤقتًا|مؤقتا|"
+    r"تعبان|مريض|مشغول|مستعجل|زعلان|فرحان|جعان|عطشان|نعسان)\b")
+_AUTO_MEM_QUESTION_RE = re.compile(
+    r"^\s*(?:هل|ما|ماذا|من|متى|أين|اين|كيف|ازاي|إزاي|ليه|لماذا|"
+    r"إيه|ايه|كم|مين|فين|امتى|إمتى)\b")
+
 def _auto_memory_extract(message):
-    """Durable first-person facts the user stated, deterministically.
-    No provider call, no new keys. Secrets, questions and commands are
-    never saved; transient wants («عايز») do not match any pattern."""
+    """Durable first-person facts, sentence by sentence.
+
+    A question sentence never blocks a factual sentence beside it.
+    Transient/problem statements («عندي مشكلة/سؤال/طلب…», today/now/
+    tired/busy…) are excluded. Overlapping matches keep only the
+    longest fact. Secrets and long numbers are never saved."""
     m = str(message or "").strip()
-    if not m or len(m) > 600 or "؟" in m or "?" in m:
+    if not m or len(m) > 1200:
         return []
-    if _AUTO_MEM_SECRET_RE.search(m):
-        return []
-    if re.search(r"\d[\d\s-]{10,}\d", m):
-        return []
+    # Split keeping sentence punctuation so questions are identifiable.
+    sentences = [x.strip() for x in re.findall(r"[^.!؟?\n]+[.!؟?]?", m)
+                 if x.strip()]
     out = []
-    for pat in _AUTO_MEM_PATTERNS:
-        for mm in re.finditer(pat, m):
-            fact = re.sub(r"\s+", " ", mm.group(0)).strip(" ،,؛;")
-            # Cut trailing request tails so only the fact is kept.
-            fact = re.split(r"\s+(?:وعايز|وعاوز|وابحث|واعمل|وقولّي|وقولي|فابحث)\b", fact)[0].strip(" ،,؛;")
-            if 6 <= len(fact) <= 180 and fact not in out:
+    for sentence in sentences:
+        if sentence.endswith(("؟", "?")) or _AUTO_MEM_QUESTION_RE.search(sentence):
+            continue
+        if _AUTO_MEM_SECRET_RE.search(sentence):
+            continue
+        if re.search(r"\d[\d\s-]{10,}\d", sentence):
+            continue
+        if _AUTO_MEM_EXCLUDE_RE.search(sentence):
+            continue
+        candidates = []
+        for pat in _AUTO_MEM_PATTERNS:
+            for mm in re.finditer(pat, sentence):
+                fact = re.sub(r"\s+", " ", mm.group(0)).strip(" ،,؛;.!؟?")
+                fact = re.split(
+                    r"\s+(?:وعايز|وعاوز|وابحث|واعمل|وقولّي|وقولي|فابحث)\b",
+                    fact)[0].strip(" ،,؛;.!؟?")
+                if 6 <= len(fact) <= 180:
+                    candidates.append((mm.start(), mm.end(), fact))
+        # Longest only when matches overlap (same span region).
+        candidates.sort(key=lambda x: (-len(x[2]), x[0]))
+        chosen = []
+        for start, end, fact in candidates:
+            if any(start < c_end and end > c_start
+                   for c_start, c_end, _ in chosen):
+                continue
+            if fact not in [c[2] for c in chosen]:
+                chosen.append((start, end, fact))
+        for _, _, fact in sorted(chosen):
+            if fact not in out:
                 out.append(fact)
     return out[:3]
 
@@ -9743,6 +10283,19 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
         _ctx.conversation_id = _conversation_key(conversation_id)
         if not hasattr(_ctx, "background_inner"):
             _ctx.background_inner = False
+        _blocked = content_filter(message, "input")
+        if _blocked:
+            _safe = ("مش هقدر أساعد في الطلب ده. لو فيه خطر فوري عليك أو على غيرك، "
+                     "تواصل مع خدمات الطوارئ المحلية أو شخص تثق فيه دلوقتي. "
+                     "أقدر أساعدك في بديل آمن أو شرح عام للسلامة.")
+            return _stamp_request(
+                {"reply": _safe, "plan": [], "steps": [], "task_id": None,
+                 "approval_id": None, "provider_used": "safety_filter",
+                 "usage": {"input_tokens": 0, "output_tokens": 0,
+                           "estimated_cost": 0},
+                 "tools_used": [], "tools_used_detail": [],
+                 "pending_approvals": [], "memory_saved": False},
+                request_id, status="completed")
         try:
             result = _orchestrate_inner(message, image_base64, image_mime,
                                         file_name, file_text, public_base,
@@ -9774,6 +10327,9 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
                     _approval_card(_aid, conversation_id)
             except Exception:
                 pass
+            if content_filter(result.get("reply") or "", "output"):
+                result["reply"] = ("مش هقدر أعرض الرد ده لأنه خالف قواعد السلامة. "
+                                   "اطلب بديلًا آمنًا وأنا أساعدك.")
             if getattr(_ctx, "cards", None):
                 result["cards"] = list(_ctx.cards)
             if getattr(_ctx, "browser_last", None):
@@ -10653,7 +11209,10 @@ def _notify_task(task_id, conversation_id, title, body):
           (redact(body)[:6000], now(), _conversation_key(conversation_id)))
     return True
 
-def _run_background_task(task_id, command, conversation_id, public_base=""):
+def _run_background_task(task_id, command, conversation_id, public_base="",
+                         user_id=None, role="user"):
+    if user_id is not None:
+        _set_current_user(user_id, role)
     with _BG_LOCK:
         if task_id in _BG_ACTIVE:
             return
@@ -10709,6 +11268,8 @@ def _start_background_task(command, conversation_id, public_base="",
         existing = q1("SELECT id FROM tasks WHERE request_id=?", (rid,))
         if existing:
             return existing["id"], False
+    if not quota_take("tasks"):
+        raise ToolError("خلصت حصتك اليومية من المهام الخلفية. جرّب بكرة أو رقّي خطتك.")
     try:
         task_id = write(
             "INSERT INTO tasks(title,command,status,plan,result,created,updated,"
@@ -10724,7 +11285,8 @@ def _start_background_task(command, conversation_id, public_base="",
                 return existing["id"], False
         raise
     threading.Thread(target=_run_background_task,
-                     args=(task_id, command, conversation_id, public_base),
+                     args=(task_id, command, conversation_id, public_base,
+                           _current_user_id(), _current_role()),
                      daemon=True).start()
     return task_id, True
 
@@ -10732,8 +11294,8 @@ def _start_background_task(command, conversation_id, public_base="",
 def recover_background_tasks():
     """Resume durable background rows not owned by a live thread here."""
     try:
-        rows = q("SELECT * FROM tasks WHERE status IN ('background_running','interrupted') "
-                 "ORDER BY id LIMIT 5")
+        rows = _raw_q("SELECT * FROM tasks WHERE status IN ('background_running','interrupted') "
+                      "ORDER BY id LIMIT 5")
     except Exception:
         return
     for row in rows:
@@ -10741,6 +11303,8 @@ def recover_background_tasks():
             active = row["id"] in _BG_ACTIVE
         if active or int(row.get("attempts") or 0) >= 3:
             if not active and int(row.get("attempts") or 0) >= 3:
+                _set_current_user(row.get("user_id") or 1,
+                                  "owner" if int(row.get("user_id") or 1) == 1 else "user")
                 write("UPDATE tasks SET status='blocked',progress=?,reported=1,updated=? WHERE id=?",
                       ("توقفت بعد محاولات استئناف متكررة", now(), row["id"]))
                 _notify_task(row["id"], row.get("conversation_id"),
@@ -10748,10 +11312,13 @@ def recover_background_tasks():
                              "المهمة رقم %s واقفة بعد محاولات استئناف متكررة، "
                              "ومحتاجة مراجعة المدخلات أو الاتصال قبل إعادة المحاولة." % row["id"])
             continue
+        _uid = int(row.get("user_id") or 1)
+        _set_current_user(_uid, "owner" if _uid == 1 else "user")
         write("UPDATE tasks SET status='interrupted',progress=?,updated=? WHERE id=?",
               ("اتقطع التنفيذ وبيتم استئنافه", now(), row["id"]))
         threading.Thread(target=_run_background_task,
-                         args=(row["id"], row["command"], row.get("conversation_id"), ""),
+                         args=(row["id"], row["command"], row.get("conversation_id"), "",
+                               _uid, "owner" if _uid == 1 else "user"),
                          daemon=True).start()
 
 
@@ -11083,7 +11650,7 @@ def _job_daily_eval(now_dt):
            "؛ ".join(verdicts) or "أول قياس", now()))
     _learning_log("daily_report", "التقييم اليومي",
                   "تقرير التطوير الذاتي " + m["day"], report)
-    write("INSERT INTO notifications(title,body,isread,created) VALUES(?,?,0,?)",
+    write("INSERT INTO notifications(title,body,isread,created,user_id) VALUES(?,?,0,?,1)",
           ("تقرير التطوير الذاتي اليومي", redact(report)[:4000], now()))
     audit("learning_daily_eval", m["day"])
     return m
@@ -11120,10 +11687,14 @@ def learning_tick(force_kind=None, search_fn=None, provider_fn=None,
     """One scheduler pass. Claims due jobs before running them (no
     duplicates), recovers stale 'running' rows after a restart with
     bounded retries, and backs off on failure instead of looping."""
+    _prev_user, _prev_role = _current_user_id(), _current_role()
+    _set_current_user(0, "system")
     now_dt = _learning_dt(now_dt)
     if not _learning_master_enabled():
+        _set_current_user(_prev_user, _prev_role)
         return {"ran": [], "status": "disabled_by_server_env"}
     if not _LEARNING_LOCK.acquire(blocking=False):
+        _set_current_user(_prev_user, _prev_role)
         return {"ran": [], "status": "busy"}
     try:
         state = _learning_state()
@@ -11190,6 +11761,7 @@ def learning_tick(force_kind=None, search_fn=None, provider_fn=None,
         return {"ran": ran, "status": "ok" if ran else "nothing_due"}
     finally:
         _LEARNING_LOCK.release()
+        _set_current_user(_prev_user, _prev_role)
 
 
 def learning_status():
@@ -11258,9 +11830,12 @@ def scheduler_loop():
             # while the app is closed; budgets/dedupe inside the tick.
             if os.environ.get("MADAR_LEARNING_AUTOSTART", "1") not in ("0", "false", "no"):
                 learning_tick()
-            if agent_running():
-                for job in q("SELECT * FROM recurring_jobs WHERE status='scheduled' "
-                             "AND next_run<=? ORDER BY id LIMIT 5", (now(),)):
+            _set_current_user(0, "system")
+            for job in _raw_q("SELECT * FROM recurring_jobs WHERE status='scheduled' "
+                              "AND next_run<=? ORDER BY id LIMIT 5", (now(),)):
+                _uid = int(job.get("user_id") or 1)
+                _set_current_user(_uid, "owner" if _uid == 1 else "user")
+                if agent_running():
                     # Claim first (advance next_run) so a restart/retry
                     # never runs the same occurrence twice.
                     nxt = (datetime.now(timezone.utc)
@@ -11271,12 +11846,15 @@ def scheduler_loop():
                     result = orchestrate(job["prompt"])
                     audit("recurring_job_executed",
                           "job=%d task=%s" % (job["id"], result.get("task_id")))
-                due = q("SELECT * FROM schedules WHERE status='scheduled' AND run_at<=? ORDER BY id LIMIT 5", (now(),))
-                for item in due:
-                    write("UPDATE schedules SET status='running' WHERE id=?", (item["id"],))
-                    result = orchestrate(item["command"])
-                    write("UPDATE schedules SET status='done' WHERE id=?", (item["id"],))
-                    audit("schedule_executed", "schedule=%d task=%s" % (item["id"], result.get("task_id")))
+            for item in _raw_q("SELECT * FROM schedules WHERE status='scheduled' AND run_at<=? ORDER BY id LIMIT 5", (now(),)):
+                _uid = int(item.get("user_id") or 1)
+                _set_current_user(_uid, "owner" if _uid == 1 else "user")
+                if not agent_running():
+                    continue
+                write("UPDATE schedules SET status='running' WHERE id=?", (item["id"],))
+                result = orchestrate(item["command"])
+                write("UPDATE schedules SET status='done' WHERE id=?", (item["id"],))
+                audit("schedule_executed", "schedule=%d task=%s" % (item["id"], result.get("task_id")))
         except Exception as e:
             record_error("فشل المجدول", str(e), "راجع سجل الأخطاء وحالة الخادم.")
         time.sleep(20)
@@ -11309,15 +11887,27 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b"{}"
         return json.loads(raw.decode("utf-8") or "{}")
 
-    def authorized(self):
-        if not API_TOKEN:
-            self.send_json(503, {"error": "AGENT_API_TOKEN غير مضبوط على الخادم."})
-            return False
+    def authorized(self, owner_only=False):
         header = self.headers.get("Authorization", "")
-        if not hmac.compare_digest(header, "Bearer " + API_TOKEN):
-            self.send_json(401, {"error": "توكن غير صحيح."})
+        token = header[7:].strip() if header.startswith("Bearer ") else ""
+        user = authenticate_bearer(token)
+        if not user:
+            self.send_json(401, {"error": "يلزم تسجيل دخول صالح."})
+            return False
+        _set_current_user(user["id"], user.get("role") or "user")
+        self.current_user = user
+        if owner_only and (user.get("role") != "owner" or int(user["id"]) != 1):
+            self.send_json(403, {"error": "هذا الإعداد للمالك فقط."})
             return False
         return True
+
+    def bearer_user_from_query(self, qs):
+        token = (qs.get("token") or [""])[0]
+        user = authenticate_bearer(token)
+        if user:
+            _set_current_user(user["id"], user.get("role") or "user")
+            self.current_user = user
+        return user
 
 
     def public_base(self):
@@ -11342,11 +11932,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def facebook_auth(self, path):
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-        row = fb_row()
         redirect_uri = self.public_base() + "/auth/facebook/callback"
         if path == "/auth/facebook/start":
-            if not API_TOKEN or not hmac.compare_digest(qs.get("token", [""])[0], API_TOKEN):
+            if not self.bearer_user_from_query(qs):
                 return self.send_html(401, "رابط الربط غير صحيح.")
+            row = fb_row()
             if not row or not row["app_id"]:
                 return self.send_html(400, "لسه ما حفظتش بيانات تطبيق Meta. احفظها من الإعدادات الأول.")
             params = {"client_id": row["app_id"], "redirect_uri": redirect_uri,
@@ -11359,8 +11949,11 @@ class Handler(BaseHTTPRequestHandler):
         # callback
         if qs.get("error"):
             return self.send_html(400, "اتلغى ربط فيسبوك أو اترفض. ما اتربطش حاجة.")
-        if not fb_oauth_state_ok(qs.get("state", [""])[0]):
+        _uid = fb_oauth_state_ok(qs.get("state", [""])[0])
+        if not _uid:
             return self.send_html(400, "رابط الربط منتهي أو غير صحيح. ابدأ الربط من جديد.")
+        _set_current_user(_uid, "owner" if _uid == 1 else "user")
+        row = fb_row()
         code = qs.get("code", [""])[0]
         if not code or not row or not row["app_secret_enc"]:
             return self.send_html(400, "بيانات الربط ناقصة. ما اتربطش حاجة.")
@@ -11399,9 +11992,11 @@ class Handler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         token = qs.get("token", [""])[0]
         header = self.headers.get("Authorization", "")
-        ok = bool(API_TOKEN) and (hmac.compare_digest(token, API_TOKEN)
-                                  or hmac.compare_digest(header, "Bearer " + API_TOKEN))
-        if not ok:
+        user = authenticate_bearer(token) or authenticate_bearer(
+            header[7:].strip() if header.startswith("Bearer ") else "")
+        if user:
+            _set_current_user(user["id"], user.get("role") or "user")
+        if not user:
             return self.send_html(401, "رابط المعاينة غير صحيح.")
         name = urllib.parse.unquote(path[len("/preview/"):])
         try:
@@ -11437,11 +12032,11 @@ class Handler(BaseHTTPRequestHandler):
     def platform_auth(self, platform, path):
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         meta = PLATFORMS[platform]
-        row = platform_row(platform)
         redirect_uri = self.public_base() + "/auth/" + platform + "/callback"
         if path.endswith("/start"):
-            if not API_TOKEN or not hmac.compare_digest(qs.get("token", [""])[0], API_TOKEN):
+            if not self.bearer_user_from_query(qs):
                 return self.send_html(401, "رابط الربط غير صحيح.")
+            row = platform_row(platform)
             if not row or not row["app_id"]:
                 return self.send_html(400, "لسه ما حفظتش بيانات تطبيق %s. احفظها من مركز ربط الحسابات الأول." % meta["name"])
             params = {"response_type": "code", "redirect_uri": redirect_uri,
@@ -11469,8 +12064,11 @@ class Handler(BaseHTTPRequestHandler):
         # callback
         if qs.get("error"):
             return self.send_html(400, "اتلغى ربط %s أو اترفض. ما اتربطش حاجة." % meta["name"])
-        if not platform_oauth_state_ok(platform, qs.get("state", [""])[0]):
+        _uid = platform_oauth_state_ok(platform, qs.get("state", [""])[0])
+        if not _uid:
             return self.send_html(400, "رابط الربط منتهي أو غير صحيح. ابدأ الربط من جديد.")
+        _set_current_user(_uid, "owner" if _uid == 1 else "user")
+        row = platform_row(platform)
         code = qs.get("code", [""])[0]
         if not code or not row or not row["app_secret_enc"]:
             return self.send_html(400, "ناقص كود الربط أو بيانات التطبيق. ابدأ من جديد.")
@@ -11533,11 +12131,11 @@ class Handler(BaseHTTPRequestHandler):
                                             "architecture": "harness:model+tools+memory+planning+verification",
                                             "provider_configured": provider_configured(),
                                             "vision_configured": vision_configured(),
-                                            "agent_running": agent_running(), "version": "49.0",
+                                            "agent_running": agent_running(), "version": "50.0",
                                             "health": "/health",
                                             "tools": sorted(TOOLS.keys())})
             if path == "/health":
-                return self.send_json(200, {"ok": True, "agent": "MADAR AI", "version": "49.0",
+                return self.send_json(200, {"ok": True, "agent": "MADAR AI", "version": "50.0",
                                             "provider_configured": provider_configured(),
                                             "vision_configured": vision_configured(),
                                             "agent_running": agent_running()})
@@ -11565,23 +12163,25 @@ class Handler(BaseHTTPRequestHandler):
                     "search": search_status(),
                     "provider_configured": provider_configured(),
                                             "vision_configured": vision_configured(),
-                    "tools": _dynamic_tool_status(), "version": "49.0",
+                    "tools": _dynamic_tool_status(), "version": "50.0",
                     "tasks": q1("SELECT COUNT(*) n FROM tasks")["n"],
                     "memory": q1("SELECT COUNT(*) n FROM memory")["n"],
                     "pending_approvals": q1("SELECT COUNT(*) n FROM approvals WHERE status='pending'")["n"],
                     "persistent_disk": _persistent_disk(),
                     "memory_items": q1("SELECT COUNT(*) n FROM memory WHERE kind='fact'")["n"],
+                    "user": _public_user(getattr(self, "current_user", None)),
+                    "quota": quota_status(),
                     "learning": (lambda _ls: {"enabled": _ls["enabled"],
                                  "master_enabled": _ls["master_enabled"],
                                  "cycles": _ls["cycles"],
                                  "last_cycle": _ls["last_cycle"]})(learning_status())})
             if path == "/api/privacy":
                 return self.send_json(200, {"product": "MADAR AI",
-                    "privacy": "بياناتك على خادمك المستقل: المحادثات والذاكرة والمهام محفوظة عنده، ومفاتيح المزودات مشفرة ولا تظهر في التطبيق أو المحادثة. لا نشر أو إرسال أو دفع أو حذف مهم دون موافقتك الصريحة. تقدر تصدّر ذاكرتك من /api/memory/export وتحذف بياناتك من DELETE /api/user-data.",
+                    "privacy": "بياناتك على خادمك المستقل: المحادثات والذاكرة والمهام محفوظة عنده، ومفاتيح المزودات مشفرة ولا تظهر في التطبيق أو المحادثة. لا نشر أو إرسال أو دفع أو حذف مهم دون موافقتك الصريحة. تقدر حذف بياناتك وتصدّرها من /api/export وتحذف حسابك من /api/account/delete وتبلّغ عن رد من /api/report.",
                     "daily_chat_limit": int(os.environ.get("AGENT_DAILY_CHAT_LIMIT", "0") or 0),
-                    "note": "حد يومي محلي اختياري يضبطه مالك الخادم بمتغير AGENT_DAILY_CHAT_LIMIT؛ صفر يعني بلا حد محلي. ليست اشتراكات ولا حسابات متعددة بعد."})
+                    "note": "حد يومي محلي اختياري يضبطه مالك الخادم بمتغير AGENT_DAILY_CHAT_LIMIT؛ صفر يعني بلا حد محلي. حسابك وبياناتك معزولة عن غيرك، وتقدر تصدّرها أو تحذف حسابك."})
             if path == "/api/tools":
-                return self.send_json(200, {"tools": _dynamic_tool_status(), "version": "49.0", "facebook": fb_status(),
+                return self.send_json(200, {"tools": _dynamic_tool_status(), "version": "50.0", "facebook": fb_status(),
                                             "platforms": all_platform_statuses(self.public_base())})
             if path == "/api/platforms":
                 return self.send_json(200, {"platforms": all_platform_statuses(self.public_base())})
@@ -11652,6 +12252,43 @@ class Handler(BaseHTTPRequestHandler):
                                             "estimated_cost": row["c"], "requests": row["n"]})
             if path == "/api/approvals":
                 return self.send_json(200, {"approvals": q("SELECT * FROM approvals ORDER BY id DESC LIMIT 100")})
+            if path == "/api/me":
+                return self.send_json(200, {"user": _public_user(self.current_user),
+                                            "quota": quota_status()})
+            if path == "/api/quota":
+                return self.send_json(200, {"quota": quota_status(),
+                                            "search": search_status()})
+            if path == "/api/export":
+                uid = _current_user_id()
+                def _own(tbl, cols="*"):
+                    return _raw_q("SELECT %s FROM %s WHERE user_id=? ORDER BY id"
+                                  % (cols, tbl), (uid,))
+                return self.send_json(200, {
+                    "user": _public_user(self.current_user),
+                    "exported_at": now(),
+                    "messages": _own("messages"),
+                    "tasks": _own("tasks"),
+                    "memory": _own("memory"),
+                    "approvals": _own("approvals"),
+                    "schedules": _own("schedules"),
+                    "recurring_jobs": _own("recurring_jobs"),
+                    "notifications": _own("notifications"),
+                    "cards": _own("cards"),
+                    "content_drafts": _own("content_drafts"),
+                    "image_analyses": _own("image_analyses"),
+                    "reports": _own("reports"),
+                    "quota": quota_status(),
+                    "platforms": _raw_q(
+                        "SELECT platform,account_id,account_name,scopes,connected,updated "
+                        "FROM platform_config WHERE user_id=?", (uid,)),
+                    "connectors": _raw_q(
+                        "SELECT connector,name,url,connected,account_name,updated "
+                        "FROM connector_config WHERE user_id=?", (uid,)),
+                    "note": "لا مفاتيح مزودين ولا أسرار حسابات في التصدير."})
+            if path == "/api/admin/harmful-tests":
+                if _current_role() != "owner":
+                    return self.send_json(403, {"error": "للمالك فقط."})
+                return self.send_json(200, run_harmful_tests())
             return self.send_json(404, {"error": "غير موجود."})
         except Exception as e:
             record_error("خطأ API GET", str(e))
@@ -11687,6 +12324,13 @@ class Handler(BaseHTTPRequestHandler):
                        "estimated_cost": 0}},
             rid, status="running", deduped=True)
 
+    def _take_chat_quota(self, body):
+        if not quota_take("messages"):
+            return "خلصت حصتك اليومية من الرسائل. جرّب بكرة أو رقّي خطتك."
+        if body.get("image_base64") and not quota_take("images"):
+            return "خلصت حصتك اليومية من الصور. جرّب بكرة أو رقّي خطتك."
+        return ""
+
     def chat_idempotent(self, body, message):
         """One execution + one final reply per request_id. Statuses:
         pending -> running -> needs_user/completed/failed. A repeat
@@ -11700,6 +12344,16 @@ class Handler(BaseHTTPRequestHandler):
             rid, body.get("conversation_id"), message)
         if not claimed:
             return self._wait_for_request(rid)
+        _quota_error = self._take_chat_quota(body)
+        if _quota_error:
+            result = _stamp_request(
+                {"reply": _quota_error, "plan": [], "steps": [],
+                 "task_id": None, "approval_id": None,
+                 "provider_used": "quota",
+                 "usage": {"input_tokens": 0, "output_tokens": 0,
+                           "estimated_cost": 0}}, rid, status="failed")
+            _set_request_status(rid, "failed", result)
+            return result
         _set_request_status(rid, "running")
         try:
             result = orchestrate(message or "حلل المرفق",
@@ -11746,6 +12400,18 @@ class Handler(BaseHTTPRequestHandler):
               "AND status IN ('completed','failed','needs_user','done')")
         claimed, _existing = _claim_request(
             rid, body.get("conversation_id"), message)
+        if claimed:
+            _quota_error = self._take_chat_quota(body)
+            if _quota_error:
+                result = _stamp_request(
+                    {"reply": _quota_error, "plan": [], "steps": [],
+                     "task_id": None, "approval_id": None,
+                     "provider_used": "quota",
+                     "usage": {"input_tokens": 0, "output_tokens": 0,
+                               "estimated_cost": 0}}, rid, status="failed")
+                _set_request_status(rid, "failed", result)
+                send({"type": "final", "result": result})
+                return
         if not claimed:
             send({"type": "status", "stage": "waiting", "request_id": rid,
                   "status": "running", "status_label": "قيد التنفيذ",
@@ -11755,7 +12421,9 @@ class Handler(BaseHTTPRequestHandler):
         _set_request_status(rid, "running")
         events = queue.Queue()
 
+        _uid, _role = _current_user_id(), _current_role()
         def work():
+            _set_current_user(_uid, _role)
             _ctx.progress = events.put
             try:
                 result = orchestrate(message or "حلل المرفق",
@@ -11806,9 +12474,52 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not path.startswith("/api/"):
                 return self.send_json(404, {"error": "غير موجود."})
+            if path == "/api/auth/google":
+                body = self.read_json()
+                try:
+                    return self.send_json(200, login_with_google(
+                        body.get("id_token") or body.get("google_id_token")))
+                except RuntimeError as e:
+                    return self.send_json(503, {"error": str(e)})
+                except ValueError as e:
+                    return self.send_json(401, {"error": str(e)})
             if not self.authorized():
                 return
             body = self.read_json()
+            if path == "/api/auth/logout":
+                header = self.headers.get("Authorization", "")
+                token = header[7:].strip() if header.startswith("Bearer ") else ""
+                _raw_write("DELETE FROM sessions WHERE token_hash=?",
+                           (_session_hash(token),))
+                return self.send_json(200, {"ok": True})
+            if path == "/api/report":
+                rid = write("INSERT INTO reports(message_id,reply_text,reason,category,status,created)"
+                            " VALUES(?,?,?,?,?,?)",
+                            (str(body.get("message_id") or "")[:100],
+                             redact(str(body.get("reply_text") or ""))[:4000],
+                             redact(str(body.get("reason") or ""))[:1000],
+                             str(body.get("category") or "offensive")[:50],
+                             "open", now()))
+                audit("content_reported", "report=%d" % rid)
+                return self.send_json(201, {"ok": True, "report_id": rid,
+                                            "status": "open"})
+            if path == "/api/account/delete":
+                if str(body.get("confirm") or "") != "DELETE":
+                    return self.send_json(400, {"error": "يلزم confirm=DELETE لحذف الحساب."})
+                uid = _current_user_id()
+                if uid in (0, 1):
+                    return self.send_json(403, {"error": "حساب المالك الأساسي لا يُحذف من هنا."})
+                counts = {}
+                for tbl in sorted(USER_TABLES):
+                    counts[tbl] = _raw_q1(
+                        "SELECT COUNT(*) n FROM %s WHERE user_id=?" % tbl,
+                        (uid,))["n"]
+                    _raw_write("DELETE FROM %s WHERE user_id=?" % tbl, (uid,))
+                _raw_write("DELETE FROM quota_usage WHERE user_id=?", (uid,))
+                _raw_write("DELETE FROM sessions WHERE user_id=?", (uid,))
+                _raw_write("DELETE FROM users WHERE id=?", (uid,))
+                return self.send_json(200, {"ok": True, "deleted_user": uid,
+                                            "deleted": counts})
 
             if path == "/api/chat/stream":
                 message = str(body.get("message", "")).strip()
@@ -11846,6 +12557,8 @@ class Handler(BaseHTTPRequestHandler):
                     write("UPDATE notifications SET isread=1 WHERE id=?", (_nid,))
                 return self.send_json(200, {"ok": True, "read": len(_ids)})
             if path == "/api/learning/run":
+                if _current_role() != "owner":
+                    return self.send_json(403, {"error": "تشغيل التعلم للمالك فقط."})
                 _kind = str(body.get("kind") or "learn_web")
                 if _kind not in _LEARNING_KINDS:
                     return self.send_json(400, {"error": "نوع دورة غير معروف."})
@@ -11854,6 +12567,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"ok": True, "run": _result,
                                             "learning": learning_status()})
             if path == "/api/learning/toggle":
+                if _current_role() != "owner":
+                    return self.send_json(403, {"error": "إعداد التعلم للمالك فقط."})
                 _enabled = 1 if body.get("enabled") else 0
                 write("UPDATE learning_state SET enabled=?,updated=? WHERE id=1",
                       (_enabled, now()))
@@ -11897,6 +12612,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"ok": True, "imported": added})
 
             if path == "/api/provider/config":
+                if _current_role() != "owner":
+                    return self.send_json(403, {"error": "مفاتيح المزودين على الخادم وللمالك فقط."})
                 provider = str(body.get("provider", "")).strip()
                 model = str(body.get("model", "")).strip()
                 api_key = str(body.get("api_key", "")).strip()
@@ -11918,6 +12635,8 @@ class Handler(BaseHTTPRequestHandler):
                                             "base_url": base_url, "configured": True, "cost_per_1k": cost})
 
             if path == "/api/vision/config":
+                if _current_role() != "owner":
+                    return self.send_json(403, {"error": "مفاتيح المزودين على الخادم وللمالك فقط."})
                 provider = str(body.get("provider", "")).strip() or "gemini"
                 model = str(body.get("model", "")).strip()
                 api_key = str(body.get("api_key", "")).strip()
@@ -11964,7 +12683,7 @@ class Handler(BaseHTTPRequestHandler):
                        encrypt_text(json.dumps(extra)) if extra else None, now()))
                 audit("platform_app_configured", platform)
                 return self.send_json(200, {"ok": True, **platform_status(platform, self.public_base()),
-                    "oauth_start": "/auth/" + platform + "/start?token=<AGENT_API_TOKEN>"})
+                    "oauth_start": "/auth/" + platform + "/start?token=<SESSION_TOKEN>"})
             if path == "/api/connectors/custom":
                 name = str(body.get("name", "")).strip()[:80]
                 url = str(body.get("url", "")).strip()
@@ -12030,7 +12749,7 @@ class Handler(BaseHTTPRequestHandler):
                       (app_id, encrypt_text(app_secret), now()))
                 audit("facebook_app_configured", "app_id saved encrypted")
                 return self.send_json(200, {"ok": True, **fb_status(),
-                    "oauth_start": "/auth/facebook/start?token=<AGENT_API_TOKEN>",
+                    "oauth_start": "/auth/facebook/start?token=<SESSION_TOKEN>",
                     "redirect_uri": self.public_base() + "/auth/facebook/callback"})
 
             if path == "/api/facebook/select":
@@ -12130,8 +12849,7 @@ class Handler(BaseHTTPRequestHandler):
                                    ("notifications",""),("schedules",""),
                                    ("image_analyses",""),("pending_questions",""),
                                    ("setup_progress",""),("chat_requests",""),("content_drafts",""),("cards",""),
-                                   ("learning_log",""),("improvement_metrics",""),
-                                   ("memory"," WHERE kind!='knowledge'")):
+                                   ("memory","")):
                     counts[tbl] = q1("SELECT COUNT(*) n FROM " + tbl + where)["n"]
                     write("DELETE FROM " + tbl + where)
                 audit("user_data_deleted", str(sum(counts.values())))
@@ -12152,10 +12870,14 @@ class Handler(BaseHTTPRequestHandler):
                 audit("connector_disconnected", _cm.group(1))
                 return self.send_json(200, {"ok": True, "disconnected": _cm.group(1)})
             if path == "/api/vision/config":
+                if _current_role() != "owner":
+                    return self.send_json(403, {"error": "للمالك فقط."})
                 write("DELETE FROM vision_provider_config WHERE id=1")
                 audit("vision_provider_disconnected", "")
                 return self.send_json(200, {"ok": True, **vision_status()})
             if path == "/api/provider/config":
+                if _current_role() != "owner":
+                    return self.send_json(403, {"error": "للمالك فقط."})
                 write("DELETE FROM provider_config WHERE id=1")
                 audit("provider_disconnected", "")
                 return self.send_json(200, {"ok": True, "configured": False})
