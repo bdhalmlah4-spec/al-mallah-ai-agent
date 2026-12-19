@@ -65,3 +65,9 @@ browser connection: not connected by name, not connected before sign-in, connect
 Agent tool `use_connection`: in chat the agent listed connections and read /me from a connected service (reply quoted the service's data).
 NOT DONE / NOT TESTED: continuous duplex voice (needs client-side mic, VAD, streaming STT/TTS and keys; no server code written), PDF and multi-file upload,
 OAuth with a real third-party service (needs your developer app), interruption test, Khamsat live read on production (see production section).
+
+### Round 6 production results (commit fcfc2773)
+- `tests/test_connections_prod.py` against a real third-party service (httpbin.org) and production itself: ALL PASSED (bearer, basic good/bad, HTTP 500, 403, unknown host, read, write held for approval, signed webhook, isolation, health, disconnect, audit).
+- `test_image.py` on production: answer about the PEPSI image, no browser tool. `test_skills.py`: 16/16.
+- Khamsat (acceptance 1): FAILED. khamsat.com answers the production server with "403 Forbidden" (bot protection on datacenter addresses). The agent tried the root and www hosts, reported the block honestly and stopped. MADAR does not bypass site protection. Options: the owner signs in/browses through the live browser takeover from a session the site accepts, or an official API if Khamsat offers one.
+- Not tested on production: OAuth with a real third-party app (no developer app), browser sign-in on production (verified locally only), voice.
