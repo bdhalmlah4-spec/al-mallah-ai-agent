@@ -9598,6 +9598,83 @@ def _edit_created_site(message):
             if "</main>" in html_text else html_text.replace("</body>", block + "</body>")
     return subject, html_text
 
+
+# ---- v49: safe auto-memory, persistent-disk honesty, failed-task lessons ----
+_AUTO_MEM_SECRET_RE = re.compile(
+    r"كلمة\s*(?:ال)?سر|باسورد|password|توكن|token|مفتاح|api[ _-]?key|"
+    r"كود\s*(?:التحقق|تحقق)|رمز\s*(?:التحقق|تحقق)|رقم\s*(?:الكارت|البطاقة|بطاقة)|"
+    r"visa|mastercard|otp|secret", re.I)
+_AUTO_MEM_PATTERNS = [
+    r"(?:أنا\s+)?عندي\s+(?:قناة|مشروع|موقع|حساب|متجر|شركة|شغل|عمل)\b[^.؟!\n]{0,120}",
+    r"أنا\s+عندي\s+[^.؟!\n]{3,120}",
+    r"(?:أنا\s+)?اسمي\s+[^.؟!\n]{2,60}",
+    r"أنا\s+(?:من|ساكن\s+في|عايش\s+في|مقيم\s+في)\s+[^.؟!\n]{2,80}",
+    r"(?:أنا\s+)?(?:بشتغل|أعمل|اعمل)\s+(?:في|ك|على)\s+[^.؟!\n]{2,100}",
+    r"(?:أنا\s+)?(?:بفضّل|بفضل|بحب|أفضل|افضل)\s+[^.؟!\n]{2,100}",
+    r"هدفي\s+[^.؟!\n]{3,120}",
+    r"(?:قناتي|مشروعي|موقعي|متجري)\s+(?:اسمها|اسمه|عن|في)\s+[^.؟!\n]{2,100}",
+]
+def _auto_memory_extract(message):
+    """Durable first-person facts the user stated, deterministically.
+    No provider call, no new keys. Secrets, questions and commands are
+    never saved; transient wants («عايز») do not match any pattern."""
+    m = str(message or "").strip()
+    if not m or len(m) > 600 or "؟" in m or "?" in m:
+        return []
+    if _AUTO_MEM_SECRET_RE.search(m):
+        return []
+    if re.search(r"\d[\d\s-]{10,}\d", m):
+        return []
+    out = []
+    for pat in _AUTO_MEM_PATTERNS:
+        for mm in re.finditer(pat, m):
+            fact = re.sub(r"\s+", " ", mm.group(0)).strip(" ،,؛;")
+            # Cut trailing request tails so only the fact is kept.
+            fact = re.split(r"\s+(?:وعايز|وعاوز|وابحث|واعمل|وقولّي|وقولي|فابحث)\b", fact)[0].strip(" ،,؛;")
+            if 6 <= len(fact) <= 180 and fact not in out:
+                out.append(fact)
+    return out[:3]
+
+def _auto_memory_save(message):
+    saved = 0
+    for fact in _auto_memory_extract(message):
+        try:
+            exists = q1("SELECT id FROM memory WHERE kind='fact' AND body=?", (fact,))
+            if exists:
+                continue
+            write("INSERT INTO memory(kind,body,created,updated) VALUES('fact',?,?,?)",
+                  (fact, now(), now()))
+            saved += 1
+        except Exception:
+            pass
+    return saved
+
+def _persistent_disk():
+    """Honest: True only when the DB directory sits on a real mount
+    (e.g. Render disk at /app/data), never merely because it exists."""
+    try:
+        d = os.path.abspath(os.path.dirname(DB_PATH) or ".")
+        cur = d
+        while True:
+            if cur != "/" and os.path.ismount(cur):
+                return True
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return False
+            cur = parent
+    except Exception:
+        return False
+
+def _failed_task_lesson(task_id, title, detail):
+    try:
+        lesson = ("مهمة فشلت (%s): %s — السبب: %s؛ راجع المدخلات/الاتصال "
+                  "قبل إعادة المحاولة بنفس الطريقة." % (
+                      task_id, str(title or "")[:80],
+                      redact(str(detail or "خطأ غير مفصّل"))[:160]))
+        return _save_lesson(lesson)
+    except Exception:
+        return ""
+
 def _memory_fact_parse(message):
     m = str(message or "").strip()
     m = re.sub(r"^(?:احفظ|تذكّر|تذكر|علّم نفسك|علم نفسك)[:\s]*", "", m)
@@ -9709,6 +9786,12 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
                            and st.get("status") == "done"]
                 result["tools_used"] = [st.get("tool") for st in _done48
                                         if st.get("tool")]
+                result["tools_used_detail"] = [
+                    {"name": st.get("tool"),
+                     "ok": str(st.get("status") or "") == "done"}
+                    for st in _steps48 if isinstance(st, dict) and st.get("tool")]
+                # v49: safe auto-memory after the reply (facts only).
+                result["memory_saved"] = _auto_memory_save(message)
                 _pend48 = []
                 if result.get("approval_id"):
                     _pend48.append({"approval_id": result["approval_id"],
@@ -10595,6 +10678,8 @@ def _run_background_task(task_id, command, conversation_id, public_base=""):
                     "failed": "تعثر التنفيذ؛ النتيجة تحت"}[public]
         write("UPDATE tasks SET status=?,progress=?,result=?,heartbeat=?,reported=1,updated=? WHERE id=?",
               (status, progress, redact(reply)[:6000], now(), now(), task_id))
+        if status == "blocked":
+            _failed_task_lesson(task_id, command, reply)
         _notify_task(task_id, conversation_id,
                      "تقرير المهمة رقم %s" % task_id,
                      "تقرير المهمة رقم %s (%s):\n%s" % (
@@ -10609,6 +10694,7 @@ def _run_background_task(task_id, command, conversation_id, public_base=""):
                      "محتاج تراجع المدخلات/الاتصال أو تقولي «استأنف المهمة %s»."
                      % (task_id, detail or "خطأ غير مفصّل", task_id))
         record_error("تعثر مهمة خلفية", detail, "استئناف من حالة المهمة أو مراجعة المدخلات.")
+        _failed_task_lesson(task_id, command, detail)
     finally:
         _ctx.background_inner = False
         with _BG_LOCK:
@@ -11447,11 +11533,11 @@ class Handler(BaseHTTPRequestHandler):
                                             "architecture": "harness:model+tools+memory+planning+verification",
                                             "provider_configured": provider_configured(),
                                             "vision_configured": vision_configured(),
-                                            "agent_running": agent_running(), "version": "48.0",
+                                            "agent_running": agent_running(), "version": "49.0",
                                             "health": "/health",
                                             "tools": sorted(TOOLS.keys())})
             if path == "/health":
-                return self.send_json(200, {"ok": True, "agent": "MADAR AI", "version": "48.0",
+                return self.send_json(200, {"ok": True, "agent": "MADAR AI", "version": "49.0",
                                             "provider_configured": provider_configured(),
                                             "vision_configured": vision_configured(),
                                             "agent_running": agent_running()})
@@ -11479,10 +11565,12 @@ class Handler(BaseHTTPRequestHandler):
                     "search": search_status(),
                     "provider_configured": provider_configured(),
                                             "vision_configured": vision_configured(),
-                    "tools": _dynamic_tool_status(), "version": "48.0",
+                    "tools": _dynamic_tool_status(), "version": "49.0",
                     "tasks": q1("SELECT COUNT(*) n FROM tasks")["n"],
                     "memory": q1("SELECT COUNT(*) n FROM memory")["n"],
                     "pending_approvals": q1("SELECT COUNT(*) n FROM approvals WHERE status='pending'")["n"],
+                    "persistent_disk": _persistent_disk(),
+                    "memory_items": q1("SELECT COUNT(*) n FROM memory WHERE kind='fact'")["n"],
                     "learning": (lambda _ls: {"enabled": _ls["enabled"],
                                  "master_enabled": _ls["master_enabled"],
                                  "cycles": _ls["cycles"],
@@ -11493,7 +11581,7 @@ class Handler(BaseHTTPRequestHandler):
                     "daily_chat_limit": int(os.environ.get("AGENT_DAILY_CHAT_LIMIT", "0") or 0),
                     "note": "حد يومي محلي اختياري يضبطه مالك الخادم بمتغير AGENT_DAILY_CHAT_LIMIT؛ صفر يعني بلا حد محلي. ليست اشتراكات ولا حسابات متعددة بعد."})
             if path == "/api/tools":
-                return self.send_json(200, {"tools": _dynamic_tool_status(), "version": "48.0", "facebook": fb_status(),
+                return self.send_json(200, {"tools": _dynamic_tool_status(), "version": "49.0", "facebook": fb_status(),
                                             "platforms": all_platform_statuses(self.public_base())})
             if path == "/api/platforms":
                 return self.send_json(200, {"platforms": all_platform_statuses(self.public_base())})
