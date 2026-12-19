@@ -28,12 +28,12 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------------------
@@ -66,6 +66,12 @@ SEARCH_PROVIDER = (_env("MADAR_SEARCH_PROVIDER", "tavily") or "tavily").lower()
 SEARCH_API_KEY = _env("MADAR_SEARCH_API_KEY")
 
 GOOGLE_CLIENT_ID = _env("GOOGLE_CLIENT_ID")
+MICROSOFT_CLIENT_ID = _env("MICROSOFT_CLIENT_ID")
+MICROSOFT_CLIENT_SECRET = _env("MICROSOFT_CLIENT_SECRET")
+MICROSOFT_TENANT = _env("MICROSOFT_TENANT", "common") or "common"
+FACEBOOK_APP_ID = _env("FACEBOOK_APP_ID")
+FACEBOOK_APP_SECRET = _env("FACEBOOK_APP_SECRET")
+PUBLIC_BASE_URL = (_env("PUBLIC_BASE_URL", "https://al-mallah-ai-agent.onrender.com") or "").rstrip("/")
 SERVER_SECRET_ENV = _env("MADAR_SERVER_SECRET")
 ALLOWED_ORIGINS = [o.strip() for o in (_env("MADAR_ALLOWED_ORIGINS", "") or "").split(",") if o.strip()]
 
@@ -111,7 +117,7 @@ LEARNING_TOPICS = [
 # Redaction and logging (keys never reach logs)
 # ---------------------------------------------------------------------------
 
-_SECRET_ENV_NAMES = ("MADAR_LLM_API_KEY", "MADAR_SEARCH_API_KEY", "MADAR_SERVER_SECRET")
+_SECRET_ENV_NAMES = ("MADAR_LLM_API_KEY", "MADAR_SEARCH_API_KEY", "MADAR_SERVER_SECRET", "MICROSOFT_CLIENT_SECRET", "FACEBOOK_APP_SECRET")
 
 TOKEN_PATTERNS = [
     re.compile(r"sk-[A-Za-z0-9_\-]{16,}"),
@@ -391,6 +397,15 @@ CREATE TABLE IF NOT EXISTS scheduler_state (
     last_detail TEXT,
     running_since REAL
 );
+CREATE TABLE IF NOT EXISTS oauth_pending (
+    state_hash TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    code_verifier TEXT,
+    login_code_hash TEXT,
+    user_id TEXT,
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id TEXT,
@@ -425,6 +440,11 @@ class Database:
             self.conn.execute("PRAGMA synchronous=NORMAL")
             self.conn.execute("PRAGMA busy_timeout=30000")
             self.conn.executescript(SCHEMA)
+            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(users)")}
+            if "password_hash" not in cols:
+                self.conn.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
+            if "auth_provider" not in cols:
+                self.conn.execute("ALTER TABLE users ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'google'")
 
     def execute(self, sql: str, params: tuple = ()) -> int:
         with self.lock:
@@ -1884,6 +1904,27 @@ def public_user(user: dict) -> dict:
 class GoogleAuthIn(BaseModel):
     id_token: str = Field(min_length=20, max_length=4096)
 
+class EmailRegisterIn(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=8, max_length=128)
+    name: str = Field(default="", max_length=120)
+
+
+class EmailLoginIn(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class OAuthStartIn(BaseModel):
+    provider: Literal["microsoft", "facebook"]
+    state: str = Field(min_length=16, max_length=200)
+    code_verifier: str = Field(default="", max_length=200)
+
+
+class OAuthExchangeIn(BaseModel):
+    code: str = Field(min_length=16, max_length=200)
+
+
 
 class ChatIn(BaseModel):
     message: str = Field(default="", max_length=8000)
@@ -1926,6 +1967,10 @@ async def health():
             "llm_configured": bool(LLM_API_KEY),
             "search_configured": bool(SEARCH_API_KEY),
             "google_sign_in_configured": bool(GOOGLE_CLIENT_ID),
+            "google_client_id": GOOGLE_CLIENT_ID,
+            "microsoft_sign_in_configured": bool(MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET),
+            "facebook_sign_in_configured": bool(FACEBOOK_APP_ID and FACEBOOK_APP_SECRET),
+            "email_sign_in_configured": True,
             "time": iso(now()),
         },
     )
@@ -1957,6 +2002,249 @@ async def system_status(user: dict = Depends(current_user)):
 # ----------------------------- Auth ----------------------------------------
 
 
+
+# ----------------------------- Auth helpers --------------------------------
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+PBKDF2_ITERATIONS = 600_000
+login_limiter = RateLimiter(10, 300)
+
+
+def normalize_email(email: str) -> str:
+    email = email.strip().lower()
+    if not EMAIL_RE.match(email):
+        raise HTTPException(status_code=422, detail="Enter a valid email address.")
+    return email
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2${PBKDF2_ITERATIONS}${base64.b64encode(salt).decode()}${base64.b64encode(digest).decode()}"
+
+
+def verify_password(password: str, stored: Optional[str]) -> bool:
+    if not stored:
+        # Spend comparable time so missing accounts are not obvious.
+        hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), b"madar-dummy-salt", PBKDF2_ITERATIONS)
+        return False
+    try:
+        _, iterations, salt_b64, digest_b64 = stored.split("$", 3)
+        digest = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), base64.b64decode(salt_b64), int(iterations)
+        )
+        return hmac.compare_digest(digest, base64.b64decode(digest_b64))
+    except Exception:
+        return False
+
+
+def issue_session(user_id: str, request: Request) -> dict:
+    token = secrets.token_urlsafe(32)
+    expires_at = now() + SESSION_TTL_SECONDS
+    db.execute(
+        "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, user_agent) VALUES (?,?,?,?,?)",
+        (token_hash(token), user_id, now(), expires_at, (request.headers.get("user-agent") or "")[:200]),
+    )
+    user = db.one("SELECT * FROM users WHERE id=?", (user_id,))
+    return {"token": token, "expires_at": iso(expires_at), "user": public_user(user)}
+
+
+def upsert_provider_user(provider: str, subject: str, email: Optional[str], name: str, picture: Optional[str]) -> str:
+    identity_hash = keyed_hash(f"{provider}_sub:" + subject) if provider != "google" else keyed_hash("google_sub:" + subject)
+    abuse_key = keyed_hash("abuse:" + subject)
+    user = db.one("SELECT * FROM users WHERE google_sub_hash=?", (identity_hash,))
+    if user and user["status"] != "active":
+        raise HTTPException(status_code=403, detail="account disabled")
+    if not user:
+        user_id = new_id("usr")
+        db.execute(
+            "INSERT INTO users (id, google_sub_hash, abuse_key, email, name, picture, status, created_at, last_seen_at, auth_provider) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (user_id, identity_hash, abuse_key, email, (name or "")[:120], picture, "active", now(), now(), provider),
+        )
+        return user_id
+    db.execute(
+        "UPDATE users SET email=COALESCE(?, email), name=?, picture=COALESCE(?, picture), last_seen_at=? WHERE id=?",
+        (email, (name or user["name"] or "")[:120], picture, now(), user["id"]),
+    )
+    return user["id"]
+
+
+@app.get("/api/auth/config")
+async def auth_config():
+    """Public sign-in configuration for the app. Client IDs are not secrets."""
+    return {
+        "google": {"enabled": bool(GOOGLE_CLIENT_ID), "client_id": GOOGLE_CLIENT_ID},
+        "microsoft": {
+            "enabled": bool(MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET),
+            "client_id": MICROSOFT_CLIENT_ID if MICROSOFT_CLIENT_SECRET else None,
+            "tenant": MICROSOFT_TENANT,
+            "redirect_uri": f"{PUBLIC_BASE_URL}/api/auth/microsoft/callback",
+        },
+        "facebook": {
+            "enabled": bool(FACEBOOK_APP_ID and FACEBOOK_APP_SECRET),
+            "app_id": FACEBOOK_APP_ID if FACEBOOK_APP_SECRET else None,
+            "redirect_uri": f"{PUBLIC_BASE_URL}/api/auth/facebook/callback",
+        },
+        "email_password": True,
+    }
+
+
+@app.post("/api/auth/register")
+async def auth_register(body: EmailRegisterIn, request: Request):
+    if not auth_limiter.allow(client_ip(request)):
+        raise HTTPException(status_code=429, detail="too many sign-in attempts")
+    email = normalize_email(body.email)
+    identity_hash = keyed_hash("email_sub:" + email)
+    existing = db.one("SELECT id FROM users WHERE google_sub_hash=?", (identity_hash,))
+    if existing:
+        raise HTTPException(status_code=409, detail="An account with this email already exists. Sign in instead.")
+    user_id = new_id("usr")
+    db.execute(
+        "INSERT INTO users (id, google_sub_hash, abuse_key, email, name, picture, status, created_at, last_seen_at, password_hash, auth_provider) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (user_id, identity_hash, keyed_hash("abuse:email:" + email), email, body.name.strip()[:120],
+         None, "active", now(), now(), hash_password(body.password), "email"),
+    )
+    return issue_session(user_id, request)
+
+
+@app.post("/api/auth/login")
+async def auth_login(body: EmailLoginIn, request: Request):
+    email = body.email.strip().lower()
+    if not login_limiter.allow(client_ip(request)) or not login_limiter.allow("email:" + keyed_hash(email)):
+        raise HTTPException(status_code=429, detail="Too many attempts. Wait a few minutes and try again.")
+    identity_hash = keyed_hash("email_sub:" + email)
+    user = db.one("SELECT * FROM users WHERE google_sub_hash=?", (identity_hash,))
+    if not user or user["status"] != "active" or not verify_password(body.password, user.get("password_hash")):
+        raise HTTPException(status_code=401, detail="Email or password is incorrect.")
+    db.execute("UPDATE users SET last_seen_at=? WHERE id=?", (now(), user["id"]))
+    return issue_session(user["id"], request)
+
+
+@app.post("/api/auth/oauth/start")
+async def oauth_start(body: OAuthStartIn, request: Request):
+    if not auth_limiter.allow(client_ip(request)):
+        raise HTTPException(status_code=429, detail="too many sign-in attempts")
+    configured = (
+        bool(MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET)
+        if body.provider == "microsoft"
+        else bool(FACEBOOK_APP_ID and FACEBOOK_APP_SECRET)
+    )
+    if not configured:
+        raise HTTPException(status_code=503, detail=f"{body.provider} sign-in is not enabled on this server yet.")
+    db.execute("DELETE FROM oauth_pending WHERE expires_at < ?", (now(),))
+    db.execute(
+        "INSERT OR REPLACE INTO oauth_pending (state_hash, provider, code_verifier, created_at, expires_at) VALUES (?,?,?,?,?)",
+        (keyed_hash("oauth_state:" + body.state), body.provider, body.code_verifier or None, now(), now() + 600),
+    )
+    return {"ok": True}
+
+
+async def _oauth_finish(provider: str, state: str, subject: str, email: Optional[str], name: str, picture: Optional[str]):
+    pending = db.one(
+        "SELECT * FROM oauth_pending WHERE state_hash=? AND provider=?",
+        (keyed_hash("oauth_state:" + state), provider),
+    )
+    if not pending or pending["expires_at"] < now():
+        raise HTTPException(status_code=400, detail="Sign-in session expired. Try again from the app.")
+    user_id = upsert_provider_user(provider, subject, email, name, picture)
+    login_code = secrets.token_urlsafe(32)
+    db.execute(
+        "UPDATE oauth_pending SET login_code_hash=?, user_id=?, expires_at=? WHERE state_hash=?",
+        (keyed_hash("oauth_login:" + login_code), user_id, now() + 300, pending["state_hash"]),
+    )
+    return RedirectResponse(url=f"madarai://auth?code={quote(login_code)}", status_code=302)
+
+
+@app.get("/api/auth/microsoft/callback")
+async def microsoft_callback(code: str = "", state: str = "", error: str = ""):
+    if error or not code or not state:
+        return RedirectResponse(url="madarai://auth?error=cancelled", status_code=302)
+    if not (MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET):
+        raise HTTPException(status_code=503, detail="Microsoft sign-in is not enabled on this server yet.")
+    pending = db.one(
+        "SELECT * FROM oauth_pending WHERE state_hash=? AND provider='microsoft'",
+        (keyed_hash("oauth_state:" + state),),
+    )
+    if not pending or pending["expires_at"] < now():
+        raise HTTPException(status_code=400, detail="Sign-in session expired. Try again from the app.")
+    form = {
+        "client_id": MICROSOFT_CLIENT_ID,
+        "client_secret": MICROSOFT_CLIENT_SECRET,
+        "code": code,
+        "redirect_uri": f"{PUBLIC_BASE_URL}/api/auth/microsoft/callback",
+        "grant_type": "authorization_code",
+        "scope": "openid profile email User.Read",
+    }
+    if pending.get("code_verifier"):
+        form["code_verifier"] = pending["code_verifier"]
+    token_resp = await http_client.post(
+        f"https://login.microsoftonline.com/{MICROSOFT_TENANT}/oauth2/v2.0/token", data=form
+    )
+    if token_resp.status_code != 200:
+        raise HTTPException(status_code=401, detail="Microsoft sign-in could not be completed.")
+    access_token = token_resp.json().get("access_token")
+    me_resp = await http_client.get(
+        "https://graph.microsoft.com/v1.0/me",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    if me_resp.status_code != 200:
+        raise HTTPException(status_code=401, detail="Microsoft profile could not be read.")
+    me = me_resp.json()
+    return await _oauth_finish(
+        "microsoft", state, str(me.get("id") or ""), me.get("mail") or me.get("userPrincipalName"),
+        me.get("displayName") or "", None,
+    )
+
+
+@app.get("/api/auth/facebook/callback")
+async def facebook_callback(code: str = "", state: str = "", error: str = ""):
+    if error or not code or not state:
+        return RedirectResponse(url="madarai://auth?error=cancelled", status_code=302)
+    if not (FACEBOOK_APP_ID and FACEBOOK_APP_SECRET):
+        raise HTTPException(status_code=503, detail="Facebook sign-in is not enabled on this server yet.")
+    pending = db.one(
+        "SELECT * FROM oauth_pending WHERE state_hash=? AND provider='facebook'",
+        (keyed_hash("oauth_state:" + state),),
+    )
+    if not pending or pending["expires_at"] < now():
+        raise HTTPException(status_code=400, detail="Sign-in session expired. Try again from the app.")
+    token_resp = await http_client.get(
+        "https://graph.facebook.com/v19.0/oauth/access_token",
+        params={
+            "client_id": FACEBOOK_APP_ID,
+            "client_secret": FACEBOOK_APP_SECRET,
+            "redirect_uri": f"{PUBLIC_BASE_URL}/api/auth/facebook/callback",
+            "code": code,
+        },
+    )
+    if token_resp.status_code != 200:
+        raise HTTPException(status_code=401, detail="Facebook sign-in could not be completed.")
+    access_token = token_resp.json().get("access_token")
+    me_resp = await http_client.get(
+        "https://graph.facebook.com/v19.0/me",
+        params={"fields": "id,name,email,picture.type(large)", "access_token": access_token},
+    )
+    if me_resp.status_code != 200:
+        raise HTTPException(status_code=401, detail="Facebook profile could not be read.")
+    me = me_resp.json()
+    picture = ((me.get("picture") or {}).get("data") or {}).get("url")
+    return await _oauth_finish("facebook", state, str(me.get("id") or ""), me.get("email"), me.get("name") or "", picture)
+
+
+@app.post("/api/auth/oauth/exchange")
+async def oauth_exchange(body: OAuthExchangeIn, request: Request):
+    if not auth_limiter.allow(client_ip(request)):
+        raise HTTPException(status_code=429, detail="too many sign-in attempts")
+    pending = db.one(
+        "SELECT * FROM oauth_pending WHERE login_code_hash=?",
+        (keyed_hash("oauth_login:" + body.code),),
+    )
+    if not pending or not pending.get("user_id") or pending["expires_at"] < now():
+        raise HTTPException(status_code=401, detail="Sign-in code expired. Try again.")
+    db.execute("DELETE FROM oauth_pending WHERE state_hash=?", (pending["state_hash"],))
+    return issue_session(pending["user_id"], request)
+
+
 @app.post("/api/auth/google")
 async def auth_google(body: GoogleAuthIn, request: Request):
     if not auth_limiter.allow(client_ip(request)):
@@ -1967,32 +2255,12 @@ async def auth_google(body: GoogleAuthIn, request: Request):
         info = await asyncio.to_thread(verify_google_token, body.id_token)
     except Exception:
         raise HTTPException(status_code=401, detail="Google ID token could not be verified")
-    sub = str(info["sub"])
-    sub_hash = keyed_hash("google_sub:" + sub)
-    abuse_key = keyed_hash("abuse:" + sub)
-    user = db.one("SELECT * FROM users WHERE google_sub_hash=?", (sub_hash,))
-    if user and user["status"] != "active":
-        raise HTTPException(status_code=403, detail="account disabled")
-    if not user:
-        user_id = new_id("usr")
-        db.execute(
-            "INSERT INTO users (id, google_sub_hash, abuse_key, email, name, picture, status, created_at, last_seen_at) VALUES (?,?,?,?,?,?,?,?,?)",
-            (user_id, sub_hash, abuse_key, info.get("email"), (info.get("name") or "")[:120], info.get("picture"), "active", now(), now()),
-        )
-    else:
-        user_id = user["id"]
-        db.execute(
-            "UPDATE users SET email=?, name=?, picture=?, last_seen_at=? WHERE id=?",
-            (info.get("email"), (info.get("name") or "")[:120], info.get("picture"), now(), user_id),
-        )
-    token = secrets.token_urlsafe(32)
-    expires_at = now() + SESSION_TTL_SECONDS
-    db.execute(
-        "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, user_agent) VALUES (?,?,?,?,?)",
-        (token_hash(token), user_id, now(), expires_at, (request.headers.get("user-agent") or "")[:200]),
+    user_id = upsert_provider_user(
+        "google", str(info["sub"]), info.get("email"), info.get("name") or "", info.get("picture")
     )
-    user = db.one("SELECT * FROM users WHERE id=?", (user_id,))
-    return {"token": token, "expires_at": iso(expires_at), "user": public_user(user), "note": "Signed in with Google. No other account has been linked."}  # type: ignore[arg-type]
+    result = issue_session(user_id, request)
+    result["note"] = "Signed in with Google. No other account has been linked."
+    return result
 
 
 @app.post("/api/auth/logout")
