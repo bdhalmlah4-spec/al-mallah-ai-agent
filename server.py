@@ -1015,6 +1015,45 @@ PLATFORMS = {
     "linkedin": {"name": "LinkedIn", "url": "https://www.linkedin.com/login", "aliases": ["linkedin", "لينكد ان", "لينكدإن"], "dev": True},
     "snapchat": {"name": "Snapchat", "url": "https://accounts.snapchat.com/accounts/login", "aliases": ["snapchat", "سناب شات", "سناب"], "dev": True},
 }
+PLATFORM_SUCCESS_DOMAINS = {
+    "tiktok": ["tiktok.com"], "facebook": ["facebook.com"],
+    "instagram": ["instagram.com"], "youtube": ["youtube.com", "google.com"],
+    "x": ["x.com", "twitter.com"], "google": ["google.com"],
+    "microsoft": ["microsoft.com", "office.com", "live.com", "microsoftonline.com"],
+    "whatsapp": ["whatsapp.com"], "telegram": ["telegram.org"],
+    "linkedin": ["linkedin.com"], "snapchat": ["snapchat.com"],
+}
+STORE_HOSTS = {"play.google.com", "market.android.com", "apps.apple.com",
+               "itunes.apple.com", "appgallery.huawei.com", "galaxy.store",
+               "apps.samsung.com"}
+
+def verify_browser_sign_in(platform: str, reached_url: str,
+                           auto: bool, evidence: bool) -> bool:
+    """Never claim sign-in without proof: the reached page must be on the
+    platform's own domain, past the login/oauth pages, and an automatic
+    detection must carry strong in-page evidence from the app. A store
+    page (Google Play), an OAuth provider page or a guest feed is not
+    a completed sign-in."""
+    try:
+        parsed = urlparse(reached_url or "")
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    if parsed.scheme not in ("http", "https") or not host:
+        return False
+    if host in STORE_HOSTS or "/store/apps/" in path:
+        return False
+    domains = PLATFORM_SUCCESS_DOMAINS.get(platform or "", [])
+    if not any(host == d or host.endswith("." + d) for d in domains):
+        return False
+    if any(x in path for x in ("login", "signin", "sign-in", "oauth",
+                               "checkpoint", "challenge", "accounts/login")):
+        return False
+    if auto and not evidence:
+        return False
+    return True
+
 LINK_INTENT_RE = re.compile(r"(اربط|ربط|وصّل|وصل|connect|link|sign in to|log ?in to|ادخل على حساب|افتح حساب)", re.I)
 
 def detect_platform(text: str) -> Optional[str]:
@@ -2445,14 +2484,29 @@ async def submit_card(card_id: str, body: CardSubmitIn, user: dict = Depends(cur
             reported = {}
         reached_url = str(reported.get("url", ""))[:300]
         auto_detected = bool(reported.get("auto"))
+        evidence = bool(reported.get("evidence"))
+        lang = payload.get("lang") or "ar"
+        name = payload.get("platform_name", "المنصة")
+        if not verify_browser_sign_in(payload.get("platform", ""), reached_url,
+                                      auto_detected, evidence):
+            # Not proven: card stays pending, no success claim. Say where
+            # we stand and what is needed, and let the user continue here.
+            ctx = TurnContext(user=user, conv_id=card["conversation_id"], mode="general", lang=lang)
+            ctx.record("browser_sign_in", False,
+                       "sign-in not verified yet; waiting on the official page")
+            reply = (f"لسه ما ثبتش إنك دخلت على {name}، فمش هقول إن الدخول خلص. أنا واقف معاك في بطاقة المتصفح هنا؛ كمّل اختيار حسابك أو الدخول في صفحة {name} الرسمية، ولما توصل لحسابك فعلًا هكمل معاك لوحدي أو دوس «خلصت الدخول»."
+                     if lang == "ar" else
+                     f"I cannot verify yet that you signed in to {name}, so I will not claim it is done. I am waiting with you in the browser card; finish signing in on the official {name} page and I will continue.")
+            message_id, reply = finalize_reply(ctx, reply)
+            resp = build_response(ctx, message_id, reply)
+            resp["card_verified"] = False
+            return resp
         db.execute("UPDATE cards SET status='submitted', resolved_at=? WHERE id=? AND user_id=?", (now(), card_id, user["id"]))
         save_user_message(user["id"], card["conversation_id"],
                           f"[Signed in on the official {payload.get('platform_name','platform')} page inside MADAR. Page reached: {reached_url}]",
                           {"card_id": card_id})
-        lang = payload.get("lang") or detect_lang(reached_url)
         ctx = TurnContext(user=user, conv_id=card["conversation_id"], mode="general", lang=lang)
-        ctx.record("browser_sign_in", True, f"{payload.get('platform')} sign-in page completed by user")
-        name = payload.get("platform_name", "المنصة")
+        ctx.record("browser_sign_in", True, f"{payload.get('platform')} sign-in verified on platform domain")
         if payload.get("needs_developer_app"):
             reply = (f"{'شفتك دخلت على' if auto_detected else 'تمام، شفت إنك خلصت الدخول على'} {name} وكملت معاك. بصدق: الدخول وحده مش ربط رسمي للنشر — الربط الكامل يحتاج تطبيق مطوّر باسمك ومراجعة من {name}، وده اللي هنعمله الخطوة الجاية. قولي عايز تعمل إيه بالحساب وأنا أجهزه."
                      if lang == "ar" else
@@ -2462,7 +2516,9 @@ async def submit_card(card_id: str, body: CardSubmitIn, user: dict = Depends(cur
                      if lang == "ar" else
                      f"Done — you signed in to {name}. Tell me what you want to do and I will continue with you.")
         message_id, reply = finalize_reply(ctx, reply)
-        return build_response(ctx, message_id, reply)
+        resp = build_response(ctx, message_id, reply)
+        resp["card_verified"] = True
+        return resp
     purge_ephemeral_values()
     EPHEMERAL_CARD_VALUES[card_id] = (body.value, now() + CARD_TTL_SECONDS)
     db.execute(
