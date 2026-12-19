@@ -20,7 +20,7 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN playwright install --with-deps chromium && chmod -R a+rX /ms-playwright \
     && rm -rf /var/lib/apt/lists/*
 
-COPY server.py madar_browser.py madar_gen.py madar_selftest.py madar_tiktok.py ./
+COPY server.py madar_browser.py madar_gen.py madar_selftest.py madar_tiktok.py madar_connect.py ./
 RUN useradd --create-home --uid 10001 madar && mkdir -p /app/data && chown -R madar:madar /app
 USER madar
 

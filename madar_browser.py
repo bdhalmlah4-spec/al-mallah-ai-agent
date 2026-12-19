@@ -182,6 +182,16 @@ class Session:
         self.status = "running"
         self.log("handback", "control returned to the agent; it re-reads the page before continuing")
 
+    async def read_account(self) -> dict:
+        """Fresh read of the current page for login evidence (does not act)."""
+        try:
+            if self.page and not self.page.is_closed():
+                snap = await self.page.evaluate(SNAP_JS)
+                self.account = login_evidence(snap)
+        except Exception:
+            pass
+        return self.account
+
     async def view(self) -> dict:
         """The one status the app shows. Page facts are read live from the real page."""
         live = bool(self.page and not self.page.is_closed())

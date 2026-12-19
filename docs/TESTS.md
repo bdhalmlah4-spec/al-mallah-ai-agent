@@ -53,3 +53,15 @@ Run against the local server (same code as deployed) with `tests/`. Model: deeps
 - `tests/test_tiktok_mock.py` (11 checks pass) runs against `tests/mock_tiktok.py`. This proves our request flow and gates only: video approval is separate from publish confirmation, default privacy SELF_ONLY, "submitted" is never reported as published, "verified" only if the post id is in the account's own video list.
 - NOT TESTED: real TikTok OAuth, upload, publish, visibility. Needs TIKTOK_CLIENT_KEY/SECRET from an approved TikTok app (Content Posting API; unaudited apps can only post private) and the owner's own login. Without keys the endpoints answer 501 with the exact needs.
 - Owner declined the key form a 4th time; real video/voice remain untested too.
+
+## Round 6: Universal Connections, image understanding
+Target service for local tests is `tests/mock_service.py` (a real HTTP server on localhost, not a third-party service).
+`tests/test_connections.py`: 30/30 pass locally: generic templates, discovery from OAuth metadata, wrong key is not "connected",
+right key connected by a real request, encrypted at rest, agent read, write held for approval (nothing sent), approval single-use and
+not grantable by another user, unreachable / HTTP 500 / HTTP 403 plan failures explained, bearer, OAuth2 with PKCE (state single-use),
+webhooks (unsigned event is not proof, signed is), user isolation (list, check, request, delete, events, audit), disconnect erases credentials,
+browser connection: not connected by name, not connected before sign-in, connected only after the owner signs in himself (page shows "Log out").
+`tests/test_image.py`: a synthetic PEPSI can image sent right after a Khamsat conversation is answered from the image (no browser tool, no Khamsat). Synthetic image, not a photo.
+Agent tool `use_connection`: in chat the agent listed connections and read /me from a connected service (reply quoted the service's data).
+NOT DONE / NOT TESTED: continuous duplex voice (needs client-side mic, VAD, streaming STT/TTS and keys; no server code written), PDF and multi-file upload,
+OAuth with a real third-party service (needs your developer app), interruption test, Khamsat live read on production (see production section).

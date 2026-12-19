@@ -1,0 +1,5 @@
+<!doctype html><html><head><title>Members</title></head><body>
+<h1>Sign in to Members</h1>
+<form id=f><label>Password <input id=p type=password autofocus></label><button>Sign in</button></form>
+<script>f.onsubmit=e=>{e.preventDefault();if(p.value==="open-sesame"){document.body.innerHTML="<h1>Welcome back, Dana</h1><a href='#'>Log out</a>";}else{document.body.innerHTML+="<p>Wrong password</p>"}}</script>
+</body></html>

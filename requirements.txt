@@ -6,3 +6,4 @@ google-auth>=2.30,<3
 requests>=2.32,<3
 pillow>=10,<12
 playwright>=1.45,<2
+cryptography>=42,<60

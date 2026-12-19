@@ -445,6 +445,47 @@ CREATE TABLE IF NOT EXISTS browser_state (
     updated_at REAL NOT NULL,
     PRIMARY KEY (user_id, conversation_id)
 );
+CREATE TABLE IF NOT EXISTS connections (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    spec TEXT NOT NULL,
+    secrets TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    detail TEXT,
+    last_checked REAL,
+    webhook_hash TEXT,
+    oauth_state_hash TEXT,
+    oauth_verifier TEXT,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conn_user ON connections(user_id);
+CREATE TABLE IF NOT EXISTS connection_audit (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    connection_id TEXT,
+    action TEXT NOT NULL,
+    ok INTEGER NOT NULL,
+    detail TEXT,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS connection_approvals (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    connection_id TEXT NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    body TEXT,
+    status TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS connection_events (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    connection_id TEXT NOT NULL,
+    payload TEXT,
+    verified INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
 """
 
 USER_OWNED_TABLES = (
@@ -458,6 +499,10 @@ USER_OWNED_TABLES = (
     "reports",
     "events",
     "browser_state",
+    "connections",
+    "connection_audit",
+    "connection_approvals",
+    "connection_events",
 )
 
 
@@ -1609,6 +1654,7 @@ def tool_specs(mode: str) -> list[dict]:
         {"kind": {"type": "string", "enum": ["secret", "code"]}, "label": {"type": "string"}, "purpose": {"type": "string"}},
         ["kind", "label", "purpose"],
     )
+    add("use_connection", "Use a service the owner already connected in Universal Connections (API key, bearer, OAuth). action=list shows the connections and their verified status. action=get reads data from a connected service (GET only). Changing data on a service is never done by this tool: tell the owner it needs their approval. Only verified connections work.", {"action": {"type": "string", "enum": ["list", "get"]}, "connection": {"type": "string"}, "path": {"type": "string"}, "params": {"type": "object"}}, ["action"])
     add("link_platform", "Link/connect/sign in to ANY website or platform the user names (known or unknown): opens it INSIDE the conversation as a browser card, the agent finds the sign-in page, shows the sign-in options, taps the user's choice, follows the steps until sign-in is proven from the page, then executes the user's goal inside and reports what it read. Never tell the user to do it themselves elsewhere, never ask for a password.", {"site_name": {"type": "string"}, "url": {"type": "string"}}, [])
     add("open_browser", "Open a general browser INSIDE the conversation (Google by default, or any site/URL) and work in it yourself in front of the user: search Google, open results, navigate, click, fill non-secret fields, then report back with sources. Use whenever the user asks to open a browser/Google/a site, search Google, or do something on a website. NEVER say you have no browser tool and never tell the user to do it themselves.", {"url": {"type": "string"}, "query": {"type": "string"}, "site_name": {"type": "string"}}, [])
     add("create_video", "Start rendering a REAL vertical MP4 video file on the server in the background (animated scenes with on-screen text and sound); the finished file is posted to this conversation. Use whenever the user asks to make/design a video. Never say you cannot make videos.", {"request": {"type": "string"}}, ["request"])
@@ -1910,6 +1956,23 @@ async def dispatch_tool(ctx: TurnContext, name: str, args: dict) -> dict:
             ctx.card = card
             res = {"ok": True, "card_id": card["id"], "detail": "input card shown; waiting for the user"}
         ctx.record("request_input", res["ok"], res.get("detail") or res.get("why", ""))
+        return res
+
+    if name == "use_connection":
+        rows = db.all("SELECT * FROM connections WHERE user_id=? ORDER BY created_at", (user_id,))
+        if args.get("action") == "list" or not args.get("connection"):
+            res = {"ok": True, "connections": [{"name": json.loads(r["spec"])["name"], "method": json.loads(r["spec"])["method"], "status": r["status"], "detail": r["detail"]} for r in rows]}
+            ctx.record("use_connection", True, f"{len(rows)} connection(s) listed")
+            return res
+        row = next((r for r in rows if json.loads(r["spec"])["name"].lower() == str(args["connection"]).lower()), None)
+        spec = json.loads(row["spec"]) if row else None
+        if not row or row["status"] != "connected" or spec["method"] not in ("api_key", "bearer", "basic", "oauth2"):
+            res = {"ok": False, "why": "no verified API connection with that name", "needs": "connect it in Universal Connections and make sure its test passes"}
+        else:
+            r = await mc.request(spec, vault().open(user_id, row["secrets"]), "GET", str(args.get("path") or "/"), params=args.get("params") if isinstance(args.get("params"), dict) else None)
+            _audit(user_id, row["id"], f"agent GET {args.get('path')}", bool(r["ok"] and (r["status"] or 0) < 400), f"HTTP {r.get('status')}")
+            res = {"ok": r["ok"] and r["status"] < 400, "status": r.get("status"), "body": r.get("body", "")[:3000]} if r["ok"] else {"ok": False, **mc.explain_failure(None, r.get("error", ""), spec)}
+        ctx.record("use_connection", res["ok"], res.get("why") or f"HTTP {res.get('status')}")
         return res
 
     if name == "link_platform":
@@ -6305,6 +6368,263 @@ async def tiktok_callback(code: str = "", state: str = "", error: str = ""):
     db.execute("DELETE FROM oauth_pending WHERE state_hash=?", (pending["state_hash"],))
     madar_tiktok.save_tokens(DATA_DIR, pending["user_id"], tok)
     return HTMLResponse("<h3>TikTok connected. You can return to MADAR.</h3>")
+
+
+try:
+    import madar_connect as mc
+except Exception:  # pragma: no cover
+    mc = None
+_VAULT = None
+
+
+def vault():
+    global _VAULT
+    if _VAULT is None:
+        _VAULT = mc.Vault(_SERVER_SECRET or load_server_secret())
+    return _VAULT
+
+
+def _audit(user_id: str, conn_id: Optional[str], action: str, ok: bool, detail: str = "") -> None:
+    db.execute("INSERT INTO connection_audit (id,user_id,connection_id,action,ok,detail,created_at) VALUES (?,?,?,?,?,?,?)",
+               (new_id("aud"), user_id, conn_id, action, 1 if ok else 0, detail[:300], now()))
+
+
+def _conn_row(user: dict, conn_id: str) -> dict:
+    row = db.one("SELECT * FROM connections WHERE id=? AND user_id=?", (conn_id, user["id"]))
+    if not row:
+        raise HTTPException(status_code=404, detail="connection not found")  # same answer for other users' ids
+    return row
+
+
+def _conn_view(row: dict) -> dict:
+    spec = json.loads(row["spec"])
+    return {"id": row["id"], "name": spec["name"], "method": spec["method"], "base_url": spec.get("base_url"), "status": row["status"], "detail": row["detail"],
+            "permissions": spec.get("permissions", []), "last_checked": row["last_checked"], "has_secrets": bool(row["secrets"]),
+            "webhook_url": f"/api/webhooks/{row['id']}/<secret shown once>" if spec["method"] == "webhook" else None}
+
+
+@app.get("/api/connections/templates")
+async def conn_templates(user: dict = Depends(current_user)):
+    return {"templates": mc.TEMPLATES, "methods": mc.METHODS,
+            "note": "templates are starting points; any service can be added with a custom connector spec, no code change"}
+
+
+class DiscoverIn(BaseModel):
+    url: str = Field(min_length=3, max_length=300)
+
+
+@app.post("/api/connections/discover")
+async def conn_discover(body: DiscoverIn, user: dict = Depends(current_user)):
+    u = body.url if "://" in body.url else "https://" + body.url
+    if is_private_url(u):
+        raise HTTPException(status_code=400, detail="private or local addresses are not allowed")
+    return await mc.discover(u)
+
+
+class ConnectionIn(BaseModel):
+    spec: dict
+    secrets: dict = Field(default_factory=dict)
+
+
+async def _check(user: dict, row: dict, secrets: dict) -> dict:
+    spec = json.loads(row["spec"])
+    if spec["method"] == "browser":
+        sess = LIVE_SESSIONS.get(user["id"])
+        view = await sess.view() if sess else {}
+        acc = (await sess.read_account()) if sess else {}
+        host = urlparse(spec["base_url"]).hostname or ""
+        on_site = host in (view.get("url") or "")
+        ok = acc.get("state") == "logged_in" and on_site
+        res = {"ok": ok, "evidence": acc.get("evidence")} if ok else {"ok": False, "why": "no proof of sign-in on this site in the live browser session", "needs": "open the site in the live browser, sign in yourself, then check again"}
+    elif spec["method"] == "webhook":
+        n = db.one("SELECT COUNT(*) AS n FROM connection_events WHERE connection_id=? AND verified=1", (row["id"],))["n"]
+        res = {"ok": n > 0, "evidence": f"{n} verified event(s) received"} if n else {"ok": False, "why": "no verified event received yet", "needs": "send a test event from the service to the webhook URL"}
+    elif spec["method"] == "oauth2" and not secrets.get("access_token"):
+        res = {"ok": False, "why": "authorization not completed", "needs": "open the authorization link and approve"}
+    else:
+        res = await mc.test_connection(spec, secrets)
+        if not res["ok"] and res.get("status") == 401 and spec["method"] == "oauth2":
+            new = await mc.oauth_refresh(spec, secrets)
+            if new:
+                secrets = {**secrets, **new}
+                db.execute("UPDATE connections SET secrets=? WHERE id=?", (vault().seal(user["id"], secrets), row["id"]))
+                res = await mc.test_connection(spec, secrets)
+    status = "connected" if res["ok"] else ("needs_attention" if row["status"] == "connected" else "failed")
+    detail = res.get("evidence") or (res.get("why", "") + (" — " + res["needs"] if res.get("needs") else ""))
+    db.execute("UPDATE connections SET status=?, detail=?, last_checked=? WHERE id=?", (status, detail[:300], now(), row["id"]))
+    _audit(user["id"], row["id"], "test", res["ok"], detail)
+    return {**res, "status": status}
+
+
+@app.post("/api/connections")
+async def conn_create(body: ConnectionIn, user: dict = Depends(current_user)):
+    spec, err = mc.validate_spec(body.spec)
+    if not spec:
+        raise HTTPException(status_code=400, detail=err)
+    if spec.get("base_url") and is_private_url(spec["base_url"]):
+        raise HTTPException(status_code=400, detail="private or local addresses are not allowed")
+    if db.one("SELECT COUNT(*) AS n FROM connections WHERE user_id=?", (user["id"],))["n"] >= 50:
+        raise HTTPException(status_code=429, detail="connection limit reached")
+    missing = [k for k in mc.SECRET_NEEDS[spec["method"]] if not body.secrets.get(k)]
+    if missing and spec["method"] != "oauth2":
+        raise HTTPException(status_code=400, detail="missing secure fields: " + ", ".join(missing))
+    cid = new_id("conn")
+    secrets = {k: str(v) for k, v in body.secrets.items() if isinstance(v, (str, int))}
+    wh_secret = None
+    if spec["method"] == "webhook":
+        wh_secret = secrets.setdefault("signing_secret", secrets_token())
+    db.execute("INSERT INTO connections (id,user_id,spec,secrets,status,created_at,webhook_hash) VALUES (?,?,?,?,?,?,?)",
+               (cid, user["id"], json.dumps(spec), vault().seal(user["id"], secrets), "pending", now(), keyed_hash("wh:" + (wh_secret or "")) if wh_secret else None))
+    _audit(user["id"], cid, "create", True, f"{spec['name']} via {spec['method']}")
+    row = _conn_row(user, cid)
+    if spec["method"] in ("api_key", "bearer", "basic"):
+        res = await _check(user, row, secrets)
+    else:
+        res = {"ok": False, "status": "pending", "needs": {"oauth2": "POST /api/connections/{id}/oauth/start", "webhook": "send a signed test event", "browser": "sign in yourself in the live browser, then POST /api/connections/{id}/check"}[spec["method"]]}
+    out = {**_conn_view(_conn_row(user, cid)), "test": res}
+    if wh_secret:
+        out["webhook_url"] = f"/api/webhooks/{cid}/{wh_secret}"
+        out["signing_header"] = "X-Signature: sha256=<HMAC-SHA256(body, signing_secret)> (optional; unsigned events are stored but never count as proof)"
+    return out
+
+
+def secrets_token() -> str:
+    return secrets.token_urlsafe(24)
+
+
+@app.get("/api/connections")
+async def conn_list(user: dict = Depends(current_user)):
+    return {"connections": [_conn_view(r) for r in db.all("SELECT * FROM connections WHERE user_id=? ORDER BY created_at", (user["id"],))]}
+
+
+@app.post("/api/connections/{conn_id}/check")
+async def conn_check(conn_id: str, user: dict = Depends(current_user)):
+    row = _conn_row(user, conn_id)
+    return await _check(user, row, vault().open(user["id"], row["secrets"]))
+
+
+@app.post("/api/connections/health")
+async def conn_health(user: dict = Depends(current_user)):
+    out = []
+    for row in db.all("SELECT * FROM connections WHERE user_id=?", (user["id"],)):
+        r = await _check(user, row, vault().open(user["id"], row["secrets"]))
+        out.append({"id": row["id"], "name": json.loads(row["spec"])["name"], "status": r["status"], "detail": r.get("evidence") or r.get("why")})
+    return {"checked": len(out), "connections": out}
+
+
+@app.delete("/api/connections/{conn_id}")
+async def conn_delete(conn_id: str, user: dict = Depends(current_user)):
+    row = _conn_row(user, conn_id)
+    db.execute("DELETE FROM connections WHERE id=?", (conn_id,))
+    db.execute("DELETE FROM connection_events WHERE connection_id=?", (conn_id,))
+    _audit(user["id"], conn_id, "disconnect", True, "secrets erased; access revoked on MADAR's side")
+    return {"ok": True, "note": "MADAR erased the stored credentials. To fully revoke access, also remove MADAR from the service's own connected-apps settings."}
+
+
+class ConnRequestIn(BaseModel):
+    method: str = Field(default="GET", max_length=6)
+    path: str = Field(min_length=1, max_length=500)
+    params: dict = Field(default_factory=dict)
+    json_body: Optional[dict] = None
+    approval_id: Optional[str] = None
+
+
+@app.post("/api/connections/{conn_id}/request")
+async def conn_request(conn_id: str, body: ConnRequestIn, user: dict = Depends(current_user)):
+    """Used by the agent. Reads run directly. Anything that changes something outside needs the owner's approval first."""
+    row = _conn_row(user, conn_id)
+    spec = json.loads(row["spec"])
+    if row["status"] != "connected":
+        return JSONResponse(status_code=409, content={"ok": False, "why": "this connection is not verified as working", "needs": "fix the connection first"})
+    if spec["method"] not in ("api_key", "bearer", "basic", "oauth2"):
+        return JSONResponse(status_code=400, content={"ok": False, "why": "this connection type has no API requests"})
+    method = body.method.upper()
+    if method not in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"):
+        raise HTTPException(status_code=400, detail="unsupported method")
+    if method not in ("GET", "HEAD"):
+        ap = db.one("SELECT * FROM connection_approvals WHERE id=? AND user_id=? AND connection_id=?", (body.approval_id or "", user["id"], conn_id)) if body.approval_id else None
+        if not ap or ap["status"] != "approved" or ap["method"] != method or ap["path"] != body.path:
+            aid = new_id("capp")
+            db.execute("INSERT INTO connection_approvals (id,user_id,connection_id,method,path,body,status,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                       (aid, user["id"], conn_id, method, body.path, json.dumps(body.json_body) if body.json_body else None, "pending", now()))
+            _audit(user["id"], conn_id, f"approval_requested {method} {body.path}", True)
+            return JSONResponse(status_code=409, content={"ok": False, "needs_approval": True, "approval_id": aid,
+                                                          "summary": f"{method} {body.path} on {spec['name']} changes data outside MADAR", "approve": f"POST /api/connections/approvals/{aid}/approve"})
+        db.execute("UPDATE connection_approvals SET status='used' WHERE id=?", (ap["id"],))
+    res = await mc.request(spec, vault().open(user["id"], row["secrets"]), method, body.path, params=body.params, json_body=body.json_body)
+    _audit(user["id"], conn_id, f"{method} {body.path}", res["ok"] and (res["status"] or 0) < 400, f"HTTP {res.get('status')}")
+    if not res["ok"]:
+        return JSONResponse(status_code=502, content={"ok": False, **mc.explain_failure(None, res.get("error", ""), spec)})
+    return {"ok": res["status"] < 400, "status": res["status"], "body": res["body"], "json": res["json"]}
+
+
+@app.post("/api/connections/approvals/{approval_id}/approve")
+async def conn_approve(approval_id: str, user: dict = Depends(current_user)):
+    n = db.execute("UPDATE connection_approvals SET status='approved' WHERE id=? AND user_id=? AND status='pending'", (approval_id, user["id"]))
+    if not n:
+        raise HTTPException(status_code=404, detail="approval not found")
+    _audit(user["id"], None, "approval_granted", True, approval_id)
+    return {"ok": True}
+
+
+@app.get("/api/connections/audit")
+async def conn_audit(user: dict = Depends(current_user)):
+    return {"audit": db.all("SELECT connection_id, action, ok, detail, created_at FROM connection_audit WHERE user_id=? ORDER BY created_at DESC LIMIT 100", (user["id"],))}
+
+
+def _conn_redirect() -> str:
+    base = os.environ.get("MADAR_PUBLIC_URL") or ("https://" + os.environ.get("RAILWAY_PUBLIC_DOMAIN", "localhost"))
+    return base.rstrip("/") + "/api/connections/oauth/callback"
+
+
+@app.post("/api/connections/{conn_id}/oauth/start")
+async def conn_oauth_start(conn_id: str, user: dict = Depends(current_user)):
+    row = _conn_row(user, conn_id)
+    spec = json.loads(row["spec"])
+    sec = vault().open(user["id"], row["secrets"])
+    if spec["method"] != "oauth2" or not (sec.get("client_id") and sec.get("client_secret")):
+        raise HTTPException(status_code=400, detail="oauth2 connection with client_id and client_secret required (create a developer app at the service)")
+    state = secrets_token(); verifier, challenge = mc.pkce_pair()
+    db.execute("UPDATE connections SET oauth_state_hash=?, oauth_verifier=? WHERE id=?", (keyed_hash("connstate:" + state), verifier, conn_id))
+    return {"ok": True, "authorize_url": mc.oauth_authorize_url(spec, sec["client_id"], _conn_redirect(), state, challenge), "redirect_uri": _conn_redirect(),
+            "note": "register this redirect URI in the service's developer settings; you approve on the service's own page"}
+
+
+@app.get("/api/connections/oauth/callback")
+async def conn_oauth_callback(code: str = "", state: str = "", error: str = ""):
+    row = db.one("SELECT * FROM connections WHERE oauth_state_hash=?", (keyed_hash("connstate:" + state),)) if state else None
+    if error or not code or not row:
+        return HTMLResponse("<h3>Authorization failed or expired.</h3>", status_code=400)
+    user = {"id": row["user_id"]}
+    spec = json.loads(row["spec"]); sec = vault().open(row["user_id"], row["secrets"])
+    try:
+        tok = await mc.oauth_exchange(spec, sec, code, _conn_redirect(), row["oauth_verifier"])
+    except Exception as e:
+        _audit(row["user_id"], row["id"], "oauth_exchange", False, str(e))
+        return HTMLResponse("<h3>Authorization failed: " + html.escape(str(e)) + "</h3>", status_code=400)
+    sec.update({k: tok[k] for k in ("access_token", "refresh_token", "expires_in") if k in tok})
+    db.execute("UPDATE connections SET secrets=?, oauth_state_hash=NULL, oauth_verifier=NULL WHERE id=?", (vault().seal(row["user_id"], sec), row["id"]))
+    res = await _check(user, _conn_row(user, row["id"]), sec)
+    return HTMLResponse("<h3>" + ("Connected and verified. Return to MADAR." if res["ok"] else "Authorized, but the verification test failed: " + html.escape(res.get("why", ""))) + "</h3>")
+
+
+@app.post("/api/webhooks/{conn_id}/{token}")
+async def conn_webhook(conn_id: str, token: str, request: Request):
+    row = db.one("SELECT * FROM connections WHERE id=?", (conn_id,))
+    if not row or not row["webhook_hash"] or not hmac.compare_digest(row["webhook_hash"], keyed_hash("wh:" + token)):
+        raise HTTPException(status_code=404, detail="not found")
+    raw = (await request.body())[:20000]
+    sig = request.headers.get("x-signature", "")
+    verified = mc.webhook_signature_ok(token, raw, sig)
+    db.execute("INSERT INTO connection_events (id,user_id,connection_id,payload,verified,created_at) VALUES (?,?,?,?,?,?)",
+               (new_id("evt"), row["user_id"], conn_id, raw.decode("utf-8", "replace"), 1 if verified else 0, now()))
+    return {"ok": True, "verified": verified}
+
+
+@app.get("/api/connections/{conn_id}/events")
+async def conn_events(conn_id: str, user: dict = Depends(current_user)):
+    _conn_row(user, conn_id)
+    return {"events": db.all("SELECT payload, verified, created_at FROM connection_events WHERE connection_id=? ORDER BY created_at DESC LIMIT 50", (conn_id,))}
 
 
 @app.get("/api/capabilities")
