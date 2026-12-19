@@ -3859,8 +3859,9 @@ def _agent_click_login_method(service, method, login_url=""):
 def _card_flow_reply_inner(service, message="", conversation_id=None, public_base=""):
     """Agent-led card flow for every connector/service. v42: asking
     again while the same flow card is pending returns that same
-    card/reply (deduped) instead of reopening the browser and
-    stacking a copy — unless the real state changed (now connected)."""
+    card/reply (deduped) instead of stacking a copy — unless the
+    real state changed (now connected). v45: the live browser card
+    is re-emitted in front of him on every ask, deduped or not."""
     _save_setup_progress(conversation_id, service, 0) \
         if service in _SETUP_STEPS else None
     _existing = _pending_flow_card(conversation_id, _FLOW_DEDUPE_KEY, service)
@@ -3876,6 +3877,24 @@ def _card_flow_reply_inner(service, message="", conversation_id=None, public_bas
         if not _connected:
             _card = _card_from_row(_existing)
             _card["deduped"] = True
+            # v45 (Abd live): a repeated link ask returned ONLY the
+            # connect card — the browser was never opened in front
+            # of him. Dedupe kills the duplicate reply/card, never
+            # the browser: re-emit the live browser card on the
+            # official login/consent page BEFORE the connect card,
+            # every time he asks.
+            _name = _CARD_SERVICES.get(service, service)
+            _url = (_existing.get("action_url") or _login_url(service)
+                    or _service_browser_url(service))
+            if _url:
+                _emit_browser("browser_start", title="ربط %s" % _name,
+                              url=_url, open_url=_url,
+                              status="بيفتح صفحة دخول %s الرسمية قدامك…"
+                                     % _name)
+                _emit_browser("browser_done", title="ربط %s" % _name,
+                              url=_url, open_url=_url,
+                              status="صفحة الدخول قدامك — افتح المتصفح "
+                                     "واختار بنفسك")
             _emit_card(_card)
             _ctx.flow_deduped = True
             return (_existing.get("reply_text") or
