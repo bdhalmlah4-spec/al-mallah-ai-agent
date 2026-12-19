@@ -29,7 +29,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Optional
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -791,6 +791,62 @@ def domain_of(url: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
+MAX_SOURCES = 5
+
+
+def clean_source_title(title: str, url: str) -> str:
+    t = unquote(str(title or "")).strip()
+    t = re.sub(r"https?://\S+", "", t).strip(" -|—")
+    t = re.sub(r"\s+", " ", t)
+    if not t:
+        t = domain_of(url)
+    return t[:70].rstrip() + ("…" if len(t) > 70 else "")
+
+
+def _clean_copy_block(block: str) -> str:
+    # Copy boxes must contain the plain text exactly as it will be pasted:
+    # real line breaks, no literal \n, no Markdown heading/bold markers.
+    block = block.replace("\\n", "\n").replace("\\t", "  ")
+    out = []
+    for line in block.split("\n"):
+        line = re.sub(r"^\s*#{1,6}\s+", "", line)
+        line = line.replace("**", "").replace("__", "")
+        out.append(line.rstrip())
+    return "\n".join(out).strip("\n")
+
+
+def clean_reply_text(text: str) -> str:
+    """Strip raw-URL walls from a reply: the app renders sources itself as
+    short tappable rows (title + site name), so the text must never carry
+    long or percent-encoded URLs, nor a trailing raw sources list."""
+    if not text:
+        return text
+    # Drop a trailing raw sources block the model may have appended.
+    text = re.sub(r"\n{1,2}\s*(?:المصادر|Sources)\s*:\s*\n(?:\s*\[\d+\][^\n]*\n?)+\s*$",
+                  "", text)
+    # Clean fenced copy boxes, keep the fences for the app.
+    parts = text.split("```")
+    for i in range(1, len(parts), 2):
+        block = parts[i]
+        nl = block.find("\n")
+        lang = ""
+        if nl > 0:
+            first = block[:nl].strip()
+            if first and len(first) <= 20 and " " not in first:
+                lang, block = first, block[nl + 1:]
+        parts[i] = (lang + "\n" if lang else "\n") + _clean_copy_block(block) + "\n"
+    text = "```".join(parts)
+    # Markdown links -> their label only (the app shows sources separately).
+    text = re.sub(r"\[([^\]]{1,80})\]\(https?://[^)\s]+\)", r"\1", text)
+    # Bare URLs -> bare site name, never a long/percent-encoded wall.
+    text = re.sub(r"https?://[^\s)\]]+",
+                  lambda m: domain_of(m.group(0)) or "", text)
+    # Any leftover percent-encoding becomes readable text.
+    text = unquote(text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 def parse_json_object(text: str) -> Optional[dict]:
     if not text:
         return None
@@ -1322,7 +1378,9 @@ class TurnContext:
             if item["url"] in known:
                 numbered.append(known[item["url"]])
                 continue
-            source = {"n": len(self.sources) + 1, "title": item.get("title") or domain_of(item["url"]), "url": item["url"], "snippet": item.get("snippet", "")}
+            if len(self.sources) >= MAX_SOURCES:
+                continue
+            source = {"n": len(self.sources) + 1, "title": clean_source_title(item.get("title") or "", item["url"]), "url": item["url"], "snippet": item.get("snippet", "")}
             self.sources.append(source)
             known[item["url"]] = source
             numbered.append(source)
@@ -1379,8 +1437,9 @@ def build_system_prompt(user: dict, mode: str, lang: str = "en") -> str:
     lines = [
         "You are MADAR AI, a general-purpose assistant for the public.",
         ("LANGUAGE: The user wrote in Arabic. Reply ONLY in Arabic, in a dialect close to theirs (Egyptian if they use it). Never reply in English." if lang == "ar" else "LANGUAGE: Reply in the same language as the user's latest message."),
-        "Keep replies short and direct: a few lines unless detail is asked. Simple Markdown (bold, lists) is fine; the app renders it.",
-        "COPY BOXES: any text, prompt, code, or value you prepare FOR the user to copy/paste MUST be inside a fenced code block (``` on its own lines). The app shows it as a separate copy box with a one-tap copy button. Never bury copyable text inside paragraphs.",
+        "Keep replies short and organised: the summary/conclusion FIRST in one or two lines, then at most 6 short bullets. No filler, no repetition, no restating the question. Simple Markdown (bold, lists) is fine; the app renders it.",
+        "SOURCES DISPLAY: never paste raw URLs or a sources list into your reply text. Cite as [n] only; the app shows each source as a short tappable row (title + site name) under your reply.",
+        "COPY BOXES: any text, prompt, code, or value you prepare FOR the user to copy/paste MUST be inside a fenced code block (``` on its own lines). Inside the box write PLAIN text exactly as it will be pasted: real line breaks (never literal \\n), no Markdown headings (#/##), no ** markers. The app shows it as a separate copy box with a one-tap copy button. Never bury copyable text inside paragraphs.",
         "LINKING ACCOUNTS: if the user asks to link/connect/sign in to any platform (TikTok, Facebook, Instagram, YouTube, X, WhatsApp, Telegram, LinkedIn, Snapchat, Google, Microsoft), you MUST call link_platform in this reply. It opens the official sign-in page inside the conversation; the user signs in themselves there and you continue. NEVER say you cannot link accounts, never give manual steps instead, never ask for a password. Signing in alone is not official publishing access; developer-app/review needs are stated honestly in the card.",
         "BROWSER: you HAVE a real browser inside the conversation. If the user asks to open a browser, Google, or any site, or to search/do something on a website, you MUST call open_browser in this reply; the app opens the page in front of the user and you work in it yourself (search, open results, click, fill non-secret fields) and report back. NEVER say you have no browser tool, never give manual steps instead.",
         "Style: answer directly and concisely. No filler, no preamble, no restating the question.",
@@ -1698,7 +1757,7 @@ async def run_agent(ctx: TurnContext, extra_context: list[str]) -> str:
 
 
 def finalize_reply(ctx: TurnContext, text: str) -> tuple[str, str]:
-    text = apply_truth_guard(ctx, text)
+    text = clean_reply_text(apply_truth_guard(ctx, text))
     category = check_harm(text)
     if category and category != "self_harm":
         log_harm(ctx.user["id"], text, category, "output", "replaced")
@@ -1721,7 +1780,7 @@ def build_response(ctx: TurnContext, message_id: str, reply: str) -> dict:
         "message_id": message_id,
         "reply": reply,
         "mode": ctx.mode,
-        "sources": [{"n": s["n"], "title": s["title"], "url": s["url"]} for s in ctx.sources],
+        "sources": [{"n": s["n"], "title": clean_source_title(s["title"], s["url"]), "url": s["url"], "domain": domain_of(s["url"])} for s in ctx.sources[:MAX_SOURCES]],
         "tools_used": ctx.tools_used,
         "card": ctx.card,
         "tasks": ctx.tasks,
@@ -1847,9 +1906,9 @@ def finish_task(task: dict, status: str, result: Optional[dict], error: Optional
     if status == "done" and result:
         sources = result.get("sources", [])
         head = "خلصت الشغل اللي بدأته في الخلفية، ودي النتيجة:" if lang == "ar" else "The background work is finished. Here is the result:"
-        content = f"{head}\n\n{result.get('summary', '')}"
-        if sources:
-            content += ("\n\nالمصادر:\n" if lang == "ar" else "\n\nSources:\n") + "\n".join(f"[{s['n']}] {s['title']} - {s['url']}" for s in sources)
+        content = f"{head}\n\n{clean_reply_text(result.get('summary', ''))}"
+        sources = [{"n": s["n"], "title": clean_source_title(s.get("title", ""), s["url"]),
+                    "url": s["url"], "domain": domain_of(s["url"])} for s in sources[:MAX_SOURCES]]
         tools = [{"name": "background_task", "ok": True, "detail": f"task {task['id']} done"}]
     else:
         err = error or {}
@@ -1882,10 +1941,10 @@ async def run_work_task(task: dict) -> None:
             last_err = res
             continue
         for r in res["results"]:
-            if r["url"] in seen_urls or len(numbered) >= 8:
+            if r["url"] in seen_urls or len(numbered) >= MAX_SOURCES:
                 continue
             seen_urls.add(r["url"])
-            numbered.append({"n": len(numbered) + 1, "title": r["title"] or domain_of(r["url"]),
+            numbered.append({"n": len(numbered) + 1, "title": clean_source_title(r.get("title") or "", r["url"]),
                              "url": r["url"], "snippet": r["snippet"]})
     if not numbered:
         err = last_err or {"where": "web_search", "why": "no results were found", "needs": "a differently worded request"}
@@ -1900,7 +1959,8 @@ async def run_work_task(task: dict) -> None:
                     "You are MADAR AI finishing a background work task. " + lang_rule + " "
                     "Produce the FINISHED deliverable, not a plan about it: what you found from the sources, "
                     "then the ready-to-use result itself (script/draft/prompts as the request needs). "
-                    "Any ready-to-copy text MUST be inside a fenced code block (```). "
+                    "Any ready-to-copy text MUST be inside a fenced code block (```) as PLAIN text exactly as pasted: real line breaks (never literal \\n), no #/## headings, no ** markers inside the box. "
+                    "Start with the summary/conclusion in one or two lines, then short bullets; no filler or repetition. Never paste raw URLs or a sources list in the text — cite [n] only, the app displays sources. "
                     "Cite only the numbered sources below as [n]; never invent sources, statistics, percentages, "
                     "prices, results or example figures. A number may appear only if a source or the user gave it. "
                     "Be honest about limits: you cannot generate an actual video file or publish officially to a "
@@ -1913,7 +1973,7 @@ async def run_work_task(task: dict) -> None:
     except ProviderError as exc:
         finish_task(task, "failed", None, {**exc.as_dict(), "lang": lang})
         return
-    summary = redact((msg.get("content") or "").strip())
+    summary = clean_reply_text(redact((msg.get("content") or "").strip()))
     if not summary:
         finish_task(task, "failed", None, {"where": "llm", "why": "the model returned an empty result", "needs": "a retry", "lang": lang})
         return
@@ -1934,11 +1994,11 @@ async def run_research_task(task: dict) -> None:
     if not res["ok"]:
         finish_task(task, "failed", None, {"where": res.get("where"), "why": res.get("why"), "needs": res.get("needs")})
         return
-    results = res["results"][:6]
+    results = res["results"][:MAX_SOURCES]
     if not results:
         finish_task(task, "failed", None, {"where": "web_search", "why": "no results were found", "needs": "a differently worded goal"})
         return
-    numbered = [{"n": i + 1, "title": r["title"] or domain_of(r["url"]), "url": r["url"], "snippet": r["snippet"]} for i, r in enumerate(results)]
+    numbered = [{"n": i + 1, "title": clean_source_title(r.get("title") or "", r["url"]), "url": r["url"], "snippet": r["snippet"]} for i, r in enumerate(results)]
     try:
         msg = await llm_call(
             [
@@ -1950,7 +2010,7 @@ async def run_research_task(task: dict) -> None:
     except ProviderError as exc:
         finish_task(task, "failed", None, exc.as_dict())
         return
-    summary = redact((msg.get("content") or "").strip())
+    summary = clean_reply_text(redact((msg.get("content") or "").strip()))
     if not summary:
         finish_task(task, "failed", None, {"where": "llm", "why": "the model returned an empty summary", "needs": "a retry"})
         return
