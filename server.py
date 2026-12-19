@@ -1071,6 +1071,9 @@ PLATFORMS = {
     "telegram": {"name": "Telegram", "url": "https://web.telegram.org/", "aliases": ["telegram", "تيليجرام", "تليجرام", "التيليجرام"], "dev": False},
     "linkedin": {"name": "LinkedIn", "url": "https://www.linkedin.com/login", "aliases": ["linkedin", "لينكد ان", "لينكدإن"], "dev": True},
     "snapchat": {"name": "Snapchat", "url": "https://accounts.snapchat.com/accounts/login", "aliases": ["snapchat", "سناب شات", "سناب"], "dev": True},
+    "khamsat": {"name": "خمسات", "url": "https://khamsat.com/login", "aliases": ["khamsat", "خمسات", "الخمسات"], "dev": False},
+    "mostaql": {"name": "مستقل", "url": "https://mostaql.com/login", "aliases": ["mostaql", "مستقل", "المستقل"], "dev": False},
+    "nafezly": {"name": "نفذلي", "url": "https://nafezly.com/login", "aliases": ["nafezly", "نفذلي", "النفذلي"], "dev": False},
 }
 PLATFORM_SUCCESS_DOMAINS = {
     "tiktok": ["tiktok.com"], "facebook": ["facebook.com"],
@@ -1079,6 +1082,8 @@ PLATFORM_SUCCESS_DOMAINS = {
     "microsoft": ["microsoft.com", "office.com", "live.com", "microsoftonline.com"],
     "whatsapp": ["whatsapp.com"], "telegram": ["telegram.org"],
     "linkedin": ["linkedin.com"], "snapchat": ["snapchat.com"],
+    "khamsat": ["khamsat.com"], "mostaql": ["mostaql.com"],
+    "nafezly": ["nafezly.com"],
 }
 STORE_HOSTS = {"play.google.com", "market.android.com", "apps.apple.com",
                "itunes.apple.com", "appgallery.huawei.com", "galaxy.store",
@@ -1107,7 +1112,7 @@ def verify_browser_sign_in(platform: str, reached_url: str,
     if any(x in path for x in ("login", "signin", "sign-in", "oauth",
                                "checkpoint", "challenge", "accounts/login")):
         return False
-    if auto and not evidence:
+    if not evidence:
         return False
     return True
 
@@ -1120,22 +1125,37 @@ def detect_platform(text: str) -> Optional[str]:
             return key
     return None
 
-def make_browser_card(user_id: str, conv_id: str, platform: str, lang: str) -> dict:
+def account_goal_kind(text: str) -> str:
+    t = (text or "").lower()
+    if any(w in t for w in ("طلبات", "orders", "مشتريات", "مبيعات")):
+        return "orders"
+    if any(w in t for w in ("خدمات", "services", "خدمتي")):
+        return "services"
+    if any(w in t for w in ("عروض", "offers", "مشاريع", "مشروعات", "projects")):
+        return "offers"
+    if any(w in t for w in ("رسائل", "رسايل", "messages", "محادثات")):
+        return "messages"
+    return "account"
+
+def make_browser_card(user_id: str, conv_id: str, platform: str, lang: str,
+                      goal: str = "") -> dict:
     info = PLATFORMS[platform]
     if lang == "ar":
         title = f"ربط {info['name']}"
-        body = "فتحت لك صفحة الدخول الرسمية هنا وبشتغل معاك خطوة خطوة. اختار طريقة الدخول وأنا أضغطها لك، ولما تدخل هكمل لوحدي."
+        body = "فتحت صفحة دخول المنصة هنا وبشتغل جواها بنفسي. دوس «فتح المتصفح» واختار طريقة الدخول من الأزرار الصغيرة وأنا أضغطها وأتابع خطوات الدخول، ولما يثبت دخولك أقرأ حسابك وأرجع لك بالنتيجة."
         note = ("ملحوظة صادقة: الدخول وحده لا يعني الربط الرسمي للنشر؛ ده يحتاج تطبيق مطوّر ومراجعة من المنصة."
                 if info["dev"] else "")
     else:
         title = f"Link {info['name']}"
-        body = "I opened the official sign-in page here and I am working with you step by step. Choose how to sign in and I will tap it for you; once you are in, I continue on my own."
+        body = "I opened the platform sign-in page here and I am working inside it myself. Tap Open browser, choose a sign-in method from the small buttons, and I will tap it and follow the sign-in steps, then read your account and report back once sign-in is proven."
         note = ("Honest note: signing in alone is not official publishing access; that needs a developer app and platform review."
                 if info["dev"] else "")
     return create_card(user_id, conv_id, "browser", {
         "type": "browser", "platform": platform, "platform_name": info["name"],
         "title": title, "body": body, "note": note, "url": info["url"],
         "needs_developer_app": info["dev"], "lang": lang,
+        "goal": (goal or "")[:300], "goal_kind": account_goal_kind(goal),
+        "success_domains": PLATFORM_SUCCESS_DOMAINS.get(platform, []),
         "actions": [{"id": "open", "label": "Open"}, {"id": "done", "label": "Done"}],
         "submit_url": None,
     })
@@ -1362,6 +1382,7 @@ class TurnContext:
     tasks: list = field(default_factory=list)
     searches: int = 0
     lang: str = "en"
+    user_text: str = ""
 
     def record(self, name: str, ok: bool, detail: str = "", proves: Optional[str] = None, **extra: Any) -> None:
         entry = {"name": name, "ok": bool(ok), "detail": redact(detail)[:300]}
@@ -1440,7 +1461,7 @@ def build_system_prompt(user: dict, mode: str, lang: str = "en") -> str:
         "Keep replies short and organised: the summary/conclusion FIRST in one or two lines, then at most 6 short bullets. No filler, no repetition, no restating the question. Simple Markdown (bold, lists) is fine; the app renders it.",
         "SOURCES DISPLAY: never paste raw URLs or a sources list into your reply text. Cite as [n] only; the app shows each source as a short tappable row (title + site name) under your reply.",
         "COPY BOXES: any text, prompt, code, or value you prepare FOR the user to copy/paste MUST be inside a fenced code block (``` on its own lines). Inside the box write PLAIN text exactly as it will be pasted: real line breaks (never literal \\n), no Markdown headings (#/##), no ** markers. The app shows it as a separate copy box with a one-tap copy button. Never bury copyable text inside paragraphs.",
-        "LINKING ACCOUNTS: if the user asks to link/connect/sign in to any platform (TikTok, Facebook, Instagram, YouTube, X, WhatsApp, Telegram, LinkedIn, Snapchat, Google, Microsoft), you MUST call link_platform in this reply. It opens the official sign-in page inside the conversation; the user signs in themselves there and you continue. NEVER say you cannot link accounts, never give manual steps instead, never ask for a password. Signing in alone is not official publishing access; developer-app/review needs are stated honestly in the card.",
+        "LINKING ACCOUNTS: if the user asks to link/connect/sign in to any platform (TikTok, Facebook, Instagram, YouTube, X, WhatsApp, Telegram, LinkedIn, Snapchat, Google, Microsoft, Khamsat/خمسات, Mostaql/مستقل, Nafezly/نفذلي), you MUST call link_platform in this reply. It opens the official sign-in page inside the conversation; the user signs in themselves there and you continue. NEVER say you cannot link accounts, never give manual steps instead, never ask for a password. Signing in alone is not official publishing access; developer-app/review needs are stated honestly in the card.",
         "BROWSER: you HAVE a real browser inside the conversation. If the user asks to open a browser, Google, or any site, or to search/do something on a website, you MUST call open_browser in this reply; the app opens the page in front of the user and you work in it yourself (search, open results, click, fill non-secret fields) and report back. NEVER say you have no browser tool, never give manual steps instead.",
         "Style: answer directly and concisely. No filler, no preamble, no restating the question.",
         "Rules:",
@@ -1608,11 +1629,11 @@ async def dispatch_tool(ctx: TurnContext, name: str, args: dict) -> dict:
         elif ctx.card:
             res = {"ok": False, "where": "link_platform", "why": "a card was already shown in this reply", "needs": "the user to respond to the current card first"}
         else:
-            card = make_browser_card(user_id, ctx.conv_id, platform, ctx.lang)
+            card = make_browser_card(user_id, ctx.conv_id, platform, ctx.lang, goal=ctx.user_text if hasattr(ctx, "user_text") else "")
             card["submit_url"] = f"/api/cards/{card['id']}/submit"
             ctx.card = card
             res = {"ok": True, "card_id": card["id"], "platform": platform,
-                   "detail": "Official sign-in page opened inside the conversation as a browser card. Tell the user briefly (in their language) to sign in there and tap Done; do not claim the account is linked yet."}
+                   "detail": "Official sign-in page opened inside the conversation as a browser card. Tell the user briefly (in their language) to choose a sign-in method from the small buttons and you will tap it and follow the steps yourself; do not claim the account is linked yet."}
         ctx.record("link_platform", res["ok"], res.get("detail") or res.get("why", ""))
         return res
 
@@ -2748,7 +2769,7 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
         return JSONResponse(status_code=429, content={"error": "quota_exceeded", "where": "messages", "why": "daily message quota used up", "needs": "the daily reset at midnight UTC", "quota": quota_snapshot(user["abuse_key"])})
 
     conv_id = get_or_create_conversation(user["id"], body.conversation_id, text[:60] or "Image")
-    ctx = TurnContext(user=user, conv_id=conv_id, mode=classify_mode(text) if text else "general", lang=detect_lang(text))
+    ctx = TurnContext(user=user, conv_id=conv_id, mode=classify_mode(text) if text else "general", lang=detect_lang(text), user_text=text)
 
     category = check_harm(text)
     if category:
@@ -2778,8 +2799,9 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
                 extra.append(f"An image was attached but could not be read. Where: {exc.where}. Why: {exc.why}. Needs: {exc.needs}. Tell the user this before anything else.")
     save_user_message(user["id"], conv_id, stored or "[image]", {"image_attached": bool(raw_image)})
 
+    link_platform_key = detect_platform(text) if (text and LINK_INTENT_RE.search(text)) else None
     browser_spec = parse_browser_request(text) if text and not raw_image else None
-    if browser_spec and not (LINK_INTENT_RE.search(text) and len(text) < 60 and detect_platform(text)):
+    if browser_spec and not link_platform_key:
         card = make_general_browser_card(user["id"], conv_id, browser_spec, ctx.lang)
         card["submit_url"] = f"/api/cards/{card['id']}/submit"
         ctx.card = card
@@ -2800,7 +2822,7 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
         message_id, reply = finalize_reply(ctx, reply)
         return build_response(ctx, message_id, reply)
 
-    if text and is_work_request(text) and not (LINK_INTENT_RE.search(text) and len(text) < 60):
+    if text and is_work_request(text) and not link_platform_key:
         res = start_work_task(ctx, text)
         platform = detect_platform(text)
         if res["ok"]:
@@ -2825,16 +2847,16 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
             spawn(auto_extract_memories(user["id"], text))
         return build_response(ctx, message_id, reply)
 
-    platform = detect_platform(text) if LINK_INTENT_RE.search(text or "") else None
+    platform = link_platform_key
     if platform:
-        card = make_browser_card(user["id"], conv_id, platform, ctx.lang)
+        card = make_browser_card(user["id"], conv_id, platform, ctx.lang, goal=text)
         card["submit_url"] = f"/api/cards/{card['id']}/submit"
         ctx.card = card
         ctx.record("link_platform", True, f"official {platform} sign-in opened in conversation")
         name = PLATFORMS[platform]["name"]
-        reply = (f"تمام، فتحت لك صفحة دخول {name} الرسمية هنا تحت. اختار حسابك أو ادخل بنفسك، وبعدها دوس «خلصت الدخول» وأنا أكمل معاك."
+        reply = (f"تمام، فتحت {name} هنا قدامك وبشتغل جواه بنفسي. دوس «فتح المتصفح» واختار طريقة الدخول من الأزرار الصغيرة وأنا أضغطها وأتابع خطوات الدخول لحد ما يثبت، وبعدها أقرأ حسابك وأرجع لك بالنتيجة."
                  if ctx.lang == "ar" else
-                 f"Done — I opened the official {name} sign-in page below. Choose your account or sign in there, then tap Done and I will continue.")
+                 f"Done — I opened {name} here in front of you and I am working inside it myself. Tap Open browser and choose a sign-in method from the small buttons; I will tap it, follow the sign-in steps until it is proven, then read your account and report back.")
         message_id, reply = finalize_reply(ctx, reply)
         return build_response(ctx, message_id, reply)
 
@@ -2966,19 +2988,31 @@ async def submit_card(card_id: str, body: CardSubmitIn, user: dict = Depends(cur
             resp["card_verified"] = False
             return resp
         db.execute("UPDATE cards SET status='submitted', resolved_at=? WHERE id=? AND user_id=?", (now(), card_id, user["id"]))
+        excerpt = re.sub(r"\s+", " ", str(reported.get("excerpt", "")))[:900].strip()
+        excerpt = re.sub(r"[\w.+-]+@[\w-]+\.[\w.]+", "[email]", excerpt)
+        excerpt = re.sub(r"\b\+?\d[\d\s-]{7,}\d\b", "[number]", excerpt)
+        page_title = str(reported.get("title", ""))[:160]
         save_user_message(user["id"], card["conversation_id"],
                           f"[Signed in on the official {payload.get('platform_name','platform')} page inside MADAR. Page reached: {reached_url}]",
                           {"card_id": card_id})
         ctx = TurnContext(user=user, conv_id=card["conversation_id"], mode="general", lang=lang)
         ctx.record("browser_sign_in", True, f"{payload.get('platform')} sign-in verified on platform domain", proves="browser_signed_in")
         if payload.get("needs_developer_app"):
-            reply = (f"{'شفتك دخلت على' if auto_detected else 'تمام، شفت إنك خلصت الدخول على'} {name} وكملت معاك. بصدق: الدخول وحده مش ربط رسمي للنشر — الربط الكامل يحتاج تطبيق مطوّر باسمك ومراجعة من {name}، وده اللي هنعمله الخطوة الجاية. قولي عايز تعمل إيه بالحساب وأنا أجهزه."
+            reply = (f"ثبت دخولك على {name} بدليل من الصفحة نفسها، وكملت جواه بنفسي."
+                     + (f" اللي قرأته من حسابك ({page_title}): {excerpt}" if excerpt else " ما قدرتش أقرأ تفاصيل من الصفحة دي، فمش هخترع نتيجة.")
+                     + f" بصدق: الدخول وحده مش ربط رسمي للنشر — الربط الكامل يحتاج تطبيق مطوّر باسمك ومراجعة من {name}. قولي أكمل إيه جواه وأنا أعمله."
                      if lang == "ar" else
-                     f"Got it — you finished signing in to {name}. Honestly: sign-in alone is not official publishing access. Full linking needs a developer app in your name plus {name} review; that is the next step. Tell me what you want to do with the account and I will prepare it.")
+                     f"Your sign-in to {name} is proven from the page itself, and I continued inside it myself."
+                     + (f" What I read from your account ({page_title}): {excerpt}" if excerpt else " I could not read details from this page, so I will not invent a result.")
+                     + f" Honestly: sign-in alone is not official publishing access; full linking needs a developer app in your name plus {name} review. Tell me what to do next inside it.")
         else:
-            reply = (f"{'شفتك دخلت على' if auto_detected else 'تمام، خلصت الدخول على'} {name}. قولي عايز تعمل إيه وأنا أكمل معاك خطوة بخطوة."
+            reply = (f"ثبت دخولك على {name} بدليل من الصفحة نفسها، وكملت جواه بنفسي."
+                     + (f" اللي قرأته من حسابك ({page_title}): {excerpt}" if excerpt else " ما قدرتش أقرأ تفاصيل واضحة من الصفحة دي، فمش هخترع نتيجة.")
+                     + " قولي أكمل إيه جواه — طلباتك، خدماتك، عروضك أو رسائلك — وأنا أعمله بنفسي."
                      if lang == "ar" else
-                     f"Done — you signed in to {name}. Tell me what you want to do and I will continue with you.")
+                     f"Your sign-in to {name} is proven from the page itself, and I continued inside it myself."
+                     + (f" What I read from your account ({page_title}): {excerpt}" if excerpt else " I could not read clear details from this page, so I will not invent a result.")
+                     + " Tell me what to do next inside it — orders, services, offers or messages — and I will do it myself.")
         message_id, reply = finalize_reply(ctx, reply)
         resp = build_response(ctx, message_id, reply)
         resp["card_verified"] = True
