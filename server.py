@@ -3,7 +3,8 @@
 MADAR AI: a general-purpose, multi-user AI agent backend for the public.
 
 Single process, FastAPI, SQLite on persistent disk (MADAR_DATA_DIR, default /app/data).
-No browser automation. Provider keys are read from environment variables only and
+The in-chat browser runs on the user's device; this server only
+issues browser cards and receives page reports (never credentials). Provider keys are read from environment variables only and
 are never returned in replies or written to logs.
 
 Run:  uvicorn server:app --host 0.0.0.0 --port 8000 --workers 1
@@ -1083,6 +1084,149 @@ def make_browser_card(user_id: str, conv_id: str, platform: str, lang: str) -> d
         "submit_url": None,
     })
 
+
+# --- General browser: the agent opens Google / any site inside the chat and
+# works in it itself (search, open results, navigate, fill non-secret fields).
+KNOWN_SITES = {
+    "google": ("Google", "https://www.google.com/"),
+    "جوجل": ("Google", "https://www.google.com/"),
+    "قوقل": ("Google", "https://www.google.com/"),
+    "youtube": ("YouTube", "https://www.youtube.com/"),
+    "يوتيوب": ("YouTube", "https://www.youtube.com/"),
+    "facebook": ("Facebook", "https://www.facebook.com/"),
+    "فيسبوك": ("Facebook", "https://www.facebook.com/"),
+    "tiktok": ("TikTok", "https://www.tiktok.com/"),
+    "تيك توك": ("TikTok", "https://www.tiktok.com/"),
+    "instagram": ("Instagram", "https://www.instagram.com/"),
+    "انستجرام": ("Instagram", "https://www.instagram.com/"),
+    "انستغرام": ("Instagram", "https://www.instagram.com/"),
+    "twitter": ("X", "https://x.com/"),
+    "تويتر": ("X", "https://x.com/"),
+    "whatsapp": ("WhatsApp", "https://web.whatsapp.com/"),
+    "واتساب": ("WhatsApp", "https://web.whatsapp.com/"),
+    "telegram": ("Telegram", "https://web.telegram.org/"),
+    "تيليجرام": ("Telegram", "https://web.telegram.org/"),
+    "linkedin": ("LinkedIn", "https://www.linkedin.com/"),
+    "لينكدإن": ("LinkedIn", "https://www.linkedin.com/"),
+    "amazon": ("Amazon", "https://www.amazon.sa/"),
+    "أمازون": ("Amazon", "https://www.amazon.sa/"),
+    "امازون": ("Amazon", "https://www.amazon.sa/"),
+    "wikipedia": ("Wikipedia", "https://ar.wikipedia.org/"),
+    "ويكيبيديا": ("Wikipedia", "https://ar.wikipedia.org/"),
+    "github": ("GitHub", "https://github.com/"),
+    "جيت هب": ("GitHub", "https://github.com/"),
+    "chatgpt": ("ChatGPT", "https://chatgpt.com/"),
+    "مستقل": ("مستقل", "https://mostaql.com/"),
+    "خمسات": ("خمسات", "https://khamsat.com/"),
+    "نفذلي": ("نفذلي", "https://nafezly.com/"),
+    "حراج": ("حراج", "https://haraj.com.sa/"),
+    "نون": ("نون", "https://www.noon.com/saudi-ar/"),
+    "snapchat": ("Snapchat", "https://www.snapchat.com/"),
+    "سناب شات": ("Snapchat", "https://www.snapchat.com/"),
+}
+BROWSER_OPEN_RE = re.compile(
+    r"(افتح\s+(?:لي\s+)?(?:المتصفح|متصفح)|open\s+(?:the\s+)?browser|"
+    r"افتح\s+(?:لي\s+)?(?:جوجل|قوقل|google)|open\s+google|"
+    r"ادخل\s+(?:لي\s+)?على\s+جوجل)", re.I)
+GOOGLE_SEARCH_RE = re.compile(
+    r"(?:ابحث|دور|دوّر|search)(?:\s+لي)?\s+(?:في\s+|على\s+)?(?:جوجل|قوقل|google)\s+(?:عن\s+|على\s+|for\s+)?(.+)|"
+    r"(?:search\s+google\s+for|google)\s+(.+)", re.I)
+SITE_OPEN_RE = re.compile(
+    r"(?:افتح|ادخل|خش|روح|open|go\s+to|visit)(?:\s+لي)?\s+"
+    r"(?:على\s+|إلى\s+|الى\s+)?(?:موقع\s+|صفحة\s+|site\s+)?(.+)", re.I)
+INNER_SEARCH_RE = re.compile(
+    r"\s+(?:وابحث|ودور|ودوّر|وابحث\s+لي|and\s+search)\s+(?:عن\s+|على\s+|for\s+)?(.+)$", re.I)
+URL_IN_TEXT_RE = re.compile(r"https?://[^\s]+|(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?:/[^\s]*)?", re.I)
+
+def _clean_target(t: str) -> str:
+    return re.sub(r"[؟?!.،,]+$", "", (t or "").strip()).strip()
+
+def parse_browser_request(text: str) -> Optional[dict]:
+    """Deterministic: 'افتح لي متصفح' / 'ابحث في جوجل عن X' / 'ادخل على
+    ويكيبيديا وابحث عن Y' / a URL or site name. Returns the card spec or
+    None. Never depends on the model's mood."""
+    t = (text or "").strip()
+    if not t:
+        return None
+    m = GOOGLE_SEARCH_RE.search(t) if not BROWSER_OPEN_RE.search(t) else None
+    if m:
+        query = _clean_target(m.group(1) or m.group(2) or "")
+        if query:
+            return {"url": "https://www.google.com/", "site_name": "Google",
+                    "query": query, "auto_action": "google_search", "goal": t}
+    if BROWSER_OPEN_RE.search(t):
+        inner = INNER_SEARCH_RE.search(t)
+        if inner:
+            return {"url": "https://www.google.com/", "site_name": "Google",
+                    "query": _clean_target(inner.group(1)),
+                    "auto_action": "google_search", "goal": t}
+        return {"url": "https://www.google.com/", "site_name": "Google",
+                "query": "", "auto_action": "none", "goal": t}
+    m = SITE_OPEN_RE.search(t)
+    if not m:
+        return None
+    rest = _clean_target(m.group(1))
+    if not rest:
+        return None
+    inner = INNER_SEARCH_RE.search(rest)
+    query = _clean_target(inner.group(1)) if inner else ""
+    if inner:
+        rest = _clean_target(rest[:inner.start()])
+    url_m = URL_IN_TEXT_RE.search(rest)
+    if url_m:
+        raw = url_m.group(0).rstrip(".,،)")
+        url = raw if raw.lower().startswith("http") else "https://" + raw
+        host = (urlparse(url).hostname or "").lower()
+        if host in STORE_HOSTS:
+            return None
+        return {"url": url, "site_name": host or rest, "query": query,
+                "auto_action": "site_search" if query else "none", "goal": t}
+    low = rest.lower()
+    for alias, (name, url) in KNOWN_SITES.items():
+        if low == alias or low.startswith(alias + " ") or (" " + alias) == low[-len(alias) - 1:]:
+            return {"url": url, "site_name": name, "query": query,
+                    "auto_action": "site_search" if query else "none", "goal": t}
+    # Unknown site by name: the agent searches Google for it itself and
+    # opens the first real result in front of the user.
+    if len(rest) <= 60:
+        return {"url": "https://www.google.com/", "site_name": rest,
+                "query": rest, "auto_action": "open_first_result", "goal": t}
+    return None
+
+def make_general_browser_card(user_id: str, conv_id: str, spec: dict, lang: str) -> dict:
+    name = spec.get("site_name") or "Google"
+    query = spec.get("query") or ""
+    if lang == "ar":
+        title = f"متصفح — {name}"
+        if spec.get("auto_action") == "google_search":
+            body = f"فتحت جوجل هنا قدامك وببحث بنفسي عن «{query}»، وبفتح النتائج وأرجع لك بالخلاصة والمصادر."
+        elif spec.get("auto_action") == "open_first_result":
+            body = f"بدوّر بنفسي على موقع «{name}» في جوجل قدامك وبفتح أول نتيجة حقيقية وأكمل معاك."
+        elif spec.get("auto_action") == "site_search":
+            body = f"دخلت على {name} هنا قدامك وببحث جواه بنفسي عن «{query}» وأرجع لك بالنتيجة."
+        else:
+            body = f"فتحت {name} هنا قدامك. اتصفح براحتك، أو قولي أعمل إيه جواه وأنا أعمله بنفسي."
+    else:
+        title = f"Browser — {name}"
+        if spec.get("auto_action") == "google_search":
+            body = f"I opened Google here in front of you and I am searching for \"{query}\" myself; I will open the results and bring back the summary with sources."
+        elif spec.get("auto_action") == "open_first_result":
+            body = f"I am finding the \"{name}\" site on Google myself in front of you and opening the first real result."
+        elif spec.get("auto_action") == "site_search":
+            body = f"I opened {name} here in front of you and I am searching inside it for \"{query}\" myself."
+        else:
+            body = f"I opened {name} here in front of you. Browse freely, or tell me what to do inside it and I will do it myself."
+    return create_card(user_id, conv_id, "browser", {
+        "type": "browser", "mode": "general", "platform": "",
+        "platform_name": name, "title": title, "body": body, "note": "",
+        "url": spec["url"], "query": query,
+        "auto_action": spec.get("auto_action") or "none",
+        "goal": (spec.get("goal") or "")[:300],
+        "needs_developer_app": False, "lang": lang,
+        "actions": [{"id": "open", "label": "Open"}, {"id": "done", "label": "Done"}],
+        "submit_url": None,
+    })
+
 WORK_INTENT_RE = re.compile(
     r"(صمّ?م|اعمل|جهّ?ز|ادرس|ابحث|انشر|اكتب|حلّل|راجع|سوّ?ي|حضّر|ابنِ|ابني|طوّر|ترجم|لخّص|قارن|خطّط|نفّذ|اشتغل على|عايزك|عاوزك|أريدك|"
     r"\b(?:design|create|prepare|research|study|analy[sz]e|write|draft|publish|post|build|make|review|compare|translate|summari[sz]e|plan and|work on)\b)",
@@ -1224,6 +1368,7 @@ def tool_specs(mode: str) -> list[dict]:
         ["kind", "label", "purpose"],
     )
     add("link_platform", "Open the official sign-in page of a platform INSIDE the conversation as a browser card so the user picks/signs into their own account and the agent continues. Use whenever the user asks to link/connect/sign in to a platform account. Never tell the user to do it themselves elsewhere.", {"platform": {"type": "string", "enum": list(PLATFORMS.keys())}}, ["platform"])
+    add("open_browser", "Open a general browser INSIDE the conversation (Google by default, or any site/URL) and work in it yourself in front of the user: search Google, open results, navigate, click, fill non-secret fields, then report back with sources. Use whenever the user asks to open a browser/Google/a site, search Google, or do something on a website. NEVER say you have no browser tool and never tell the user to do it themselves.", {"url": {"type": "string"}, "query": {"type": "string"}, "site_name": {"type": "string"}}, [])
     add("ask_clarification", "Ask the user one clarifying question. Allowed once per conversation; after that, answer with your best assumption or offer an alternative.", {"question": {"type": "string"}}, ["question"])
     return specs
 
@@ -1237,6 +1382,7 @@ def build_system_prompt(user: dict, mode: str, lang: str = "en") -> str:
         "Keep replies short and direct: a few lines unless detail is asked. Simple Markdown (bold, lists) is fine; the app renders it.",
         "COPY BOXES: any text, prompt, code, or value you prepare FOR the user to copy/paste MUST be inside a fenced code block (``` on its own lines). The app shows it as a separate copy box with a one-tap copy button. Never bury copyable text inside paragraphs.",
         "LINKING ACCOUNTS: if the user asks to link/connect/sign in to any platform (TikTok, Facebook, Instagram, YouTube, X, WhatsApp, Telegram, LinkedIn, Snapchat, Google, Microsoft), you MUST call link_platform in this reply. It opens the official sign-in page inside the conversation; the user signs in themselves there and you continue. NEVER say you cannot link accounts, never give manual steps instead, never ask for a password. Signing in alone is not official publishing access; developer-app/review needs are stated honestly in the card.",
+        "BROWSER: you HAVE a real browser inside the conversation. If the user asks to open a browser, Google, or any site, or to search/do something on a website, you MUST call open_browser in this reply; the app opens the page in front of the user and you work in it yourself (search, open results, click, fill non-secret fields) and report back. NEVER say you have no browser tool, never give manual steps instead.",
         "Style: answer directly and concisely. No filler, no preamble, no restating the question.",
         "Rules:",
         "1. If an image analysis is provided, read it first and base your answer on it.",
@@ -1409,6 +1555,33 @@ async def dispatch_tool(ctx: TurnContext, name: str, args: dict) -> dict:
             res = {"ok": True, "card_id": card["id"], "platform": platform,
                    "detail": "Official sign-in page opened inside the conversation as a browser card. Tell the user briefly (in their language) to sign in there and tap Done; do not claim the account is linked yet."}
         ctx.record("link_platform", res["ok"], res.get("detail") or res.get("why", ""))
+        return res
+
+    if name == "open_browser":
+        if ctx.card:
+            res = {"ok": False, "where": "open_browser", "why": "a card was already shown in this reply", "needs": "the user to respond to the current card first"}
+        else:
+            url = str(args.get("url", "")).strip()
+            query = str(args.get("query", "")).strip()[:200]
+            site_name = str(args.get("site_name", "")).strip()[:60]
+            if url and not url.lower().startswith(("http://", "https://")):
+                url = "https://" + url
+            host = (urlparse(url).hostname or "").lower() if url else ""
+            if url and (not host or host in STORE_HOSTS):
+                res = {"ok": False, "where": "open_browser", "why": "that address cannot be opened in the browser card", "needs": "a normal website address"}
+            else:
+                if not url:
+                    url = "https://www.google.com/"
+                    site_name = site_name or "Google"
+                action = "google_search" if query and "google." in (host or "google.com") else ("site_search" if query else "none")
+                spec = {"url": url, "site_name": site_name or host or "Google",
+                        "query": query, "auto_action": action, "goal": query or site_name}
+                card = make_general_browser_card(user_id, ctx.conv_id, spec, ctx.lang)
+                card["submit_url"] = f"/api/cards/{card['id']}/submit"
+                ctx.card = card
+                res = {"ok": True, "card_id": card["id"], "url": url,
+                       "detail": "Browser opened inside the conversation in front of the user; the agent works in it itself and reports back with what it found. Tell the user briefly, in their language, that you opened it and are working in it now."}
+        ctx.record("open_browser", res["ok"], res.get("detail") or res.get("why", ""))
         return res
 
     if name == "ask_clarification":
@@ -2545,6 +2718,28 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
                 extra.append(f"An image was attached but could not be read. Where: {exc.where}. Why: {exc.why}. Needs: {exc.needs}. Tell the user this before anything else.")
     save_user_message(user["id"], conv_id, stored or "[image]", {"image_attached": bool(raw_image)})
 
+    browser_spec = parse_browser_request(text) if text and not raw_image else None
+    if browser_spec and not (LINK_INTENT_RE.search(text) and len(text) < 60 and detect_platform(text)):
+        card = make_general_browser_card(user["id"], conv_id, browser_spec, ctx.lang)
+        card["submit_url"] = f"/api/cards/{card['id']}/submit"
+        ctx.card = card
+        ctx.record("open_browser", True,
+                   f"general browser opened in conversation: {browser_spec['url']} action={browser_spec['auto_action']}")
+        if ctx.lang == "ar":
+            if browser_spec["auto_action"] == "google_search":
+                reply = f"تمام، فتحت جوجل هنا قدامك وببحث بنفسي عن «{browser_spec['query']}». شوفني وأنا شغال، وهرجع لك بالخلاصة والمصادر."
+            elif browser_spec["auto_action"] == "open_first_result":
+                reply = f"تمام، بدوّر بنفسي على موقع «{browser_spec['site_name']}» في جوجل قدامك وبفتح أول نتيجة حقيقية وأكمل معاك."
+            elif browser_spec["auto_action"] == "site_search":
+                reply = f"تمام، دخلت على {browser_spec['site_name']} هنا قدامك وببحث جواه بنفسي عن «{browser_spec['query']}»."
+            else:
+                reply = f"تمام، فتحت {browser_spec['site_name']} هنا قدامك في المحادثة. اتصفح براحتك، أو قولي أعمل إيه جواه وأنا أعمله بنفسي."
+        else:
+            reply = (f"Done — I opened {browser_spec['site_name']} here in front of you and I am working in it myself now. "
+                     "Watch me work; I will report back with what I find.")
+        message_id, reply = finalize_reply(ctx, reply)
+        return build_response(ctx, message_id, reply)
+
     if text and is_work_request(text) and not (LINK_INTENT_RE.search(text) and len(text) < 60):
         res = start_work_task(ctx, text)
         platform = detect_platform(text)
@@ -2614,6 +2809,83 @@ async def submit_card(card_id: str, body: CardSubmitIn, user: dict = Depends(cur
             reported = json.loads(body.value)
         except ValueError:
             reported = {}
+        if payload.get("mode") == "general":
+            # The app agent worked in the page itself and reports only what
+            # it actually reached/found (url, title, results, excerpt) —
+            # never credentials or field values.
+            lang = payload.get("lang") or "ar"
+            reached = str(reported.get("url", ""))[:300]
+            parsed = urlparse(reached)
+            host = (parsed.hostname or "").lower()
+            action = str(reported.get("action", "page"))[:40]
+            results = reported.get("results") if isinstance(reported.get("results"), list) else []
+            clean_results = []
+            for item in results[:5]:
+                if not isinstance(item, dict):
+                    continue
+                r_url = str(item.get("url", ""))[:300]
+                r_host = (urlparse(r_url).hostname or "").lower()
+                if not r_url.lower().startswith(("http://", "https://")) or r_host in STORE_HOSTS:
+                    continue
+                clean_results.append({"title": str(item.get("title", ""))[:160] or r_host,
+                                      "url": r_url,
+                                      "snippet": str(item.get("snippet", ""))[:300]})
+            excerpt = re.sub(r"\s+", " ", str(reported.get("excerpt", "")))[:900].strip()
+            page_title = str(reported.get("title", ""))[:160]
+            ctx = TurnContext(user=user, conv_id=card["conversation_id"], mode="general", lang=lang)
+            if action == "stuck" or parsed.scheme not in ("http", "https") or not host or host in STORE_HOSTS:
+                why = str(reported.get("why", ""))[:200]
+                ctx.record("open_browser", False, f"browser work stopped: {why or 'page not reached'}")
+                reply = (f"وقفت في المتصفح هنا: وصلت لحد {reached or 'صفحة ما فتحتش'}، و{why or 'الصفحة ما كمّلتش معايا'}. "
+                         "المتصفح لسه مفتوح قدامك في البطاقة؛ كمّل من عندك هنا أو قولي أجرّب إيه تاني وأنا أكمل بنفسي."
+                         if lang == "ar" else
+                         f"I stopped in the browser here: I reached {reached or 'a page that did not load'}, and {why or 'the page did not continue with me'}. "
+                         "The browser is still open in front of you in the card; continue there or tell me what to try next and I will continue myself.")
+                message_id, reply = finalize_reply(ctx, reply)
+                resp = build_response(ctx, message_id, reply)
+                resp["card_verified"] = False
+                return resp
+            db.execute("UPDATE cards SET status='submitted', resolved_at=? WHERE id=? AND user_id=?", (now(), card_id, user["id"]))
+            numbered = ctx.add_sources(clean_results)
+            ctx.record("open_browser", True,
+                       f"agent worked in browser, reached {reached}, {len(numbered)} results reported",
+                       proves="browser_worked")
+            save_user_message(user["id"], card["conversation_id"],
+                              f"[MADAR worked in the in-chat browser and reached: {reached}]",
+                              {"card_id": card_id})
+            query = payload.get("query") or ""
+            if lang == "ar":
+                lines = []
+                if query and payload.get("auto_action") in ("google_search", "open_first_result"):
+                    lines.append(f"بحثت بنفسي في جوجل عن «{query}» وفتحت أول نتيجة قدامك: {page_title or host} — {reached}")
+                elif query:
+                    lines.append(f"بحثت بنفسي جوه {payload.get('platform_name', host)} عن «{query}» ووصلت هنا: {page_title or host} — {reached}")
+                else:
+                    lines.append(f"أنا في الصفحة دي دلوقتي قدامك: {page_title or host} — {reached}")
+                if excerpt:
+                    lines.append(f"اللي شفته فيها: {excerpt}")
+                if numbered:
+                    lines.append("أهم النتائج اللي لقيتها:")
+                    for s_item in numbered:
+                        lines.append(f"[{s_item['n']}] {s_item['title']} — {s_item['url']}" +
+                                     (f"\n{s_item['snippet']}" if s_item.get("snippet") else ""))
+                lines.append("المتصفح لسه مفتوح قدامك في البطاقة؛ قولي أكمل إيه جواه وأنا أعمله بنفسي.")
+                reply = "\n\n".join(lines)
+            else:
+                lines = [f"I worked in the browser myself and reached: {page_title or host} — {reached}"]
+                if excerpt:
+                    lines.append(f"What I saw there: {excerpt}")
+                if numbered:
+                    lines.append("Top results I found:")
+                    for s_item in numbered:
+                        lines.append(f"[{s_item['n']}] {s_item['title']} — {s_item['url']}" +
+                                     (f"\n{s_item['snippet']}" if s_item.get("snippet") else ""))
+                lines.append("The browser is still open in front of you in the card; tell me what to do next inside it and I will do it myself.")
+                reply = "\n\n".join(lines)
+            message_id, reply = finalize_reply(ctx, reply)
+            resp = build_response(ctx, message_id, reply)
+            resp["card_verified"] = True
+            return resp
         reached_url = str(reported.get("url", ""))[:300]
         auto_detected = bool(reported.get("auto"))
         evidence = bool(reported.get("evidence"))
