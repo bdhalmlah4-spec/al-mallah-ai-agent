@@ -20,6 +20,5 @@ COPY server.py .
 RUN useradd --create-home --uid 10001 madar && mkdir -p /app/data && chown -R madar:madar /app
 USER madar
 
-VOLUME ["/app/data"]
 EXPOSE 8000
 CMD ["sh", "-c", "uvicorn server:app --host 0.0.0.0 --port ${PORT} --workers 1 --proxy-headers"]
