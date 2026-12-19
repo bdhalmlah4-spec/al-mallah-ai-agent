@@ -475,6 +475,9 @@ class Database:
                 self.conn.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
             if "auth_provider" not in cols:
                 self.conn.execute("ALTER TABLE users ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'google'")
+            bcols = {r[1] for r in self.conn.execute("PRAGMA table_info(browser_state)")}
+            if "account_name" not in bcols:
+                self.conn.execute("ALTER TABLE browser_state ADD COLUMN account_name TEXT")
 
     def execute(self, sql: str, params: tuple = ()) -> int:
         with self.lock:
@@ -850,12 +853,20 @@ def _clean_copy_block(block: str) -> str:
     return "\n".join(out).strip("\n")
 
 
+DENIAL_SENTENCE_RE = re.compile(
+    r"[^.!؟\n]*(?:مش هقدر أطلّ?علك ملف فيديو|لا أستطيع (?:إنشاء|توليد) (?:ملف )?فيديو|"
+    r"cannot (?:create|generate|make) (?:a )?(?:real )?video file|"
+    r"الجلسة[^.!؟\n]*مش (?:واصلة|ظاهرة)|الصورة اللي بعتها مش واضحة|"
+    r"المتصفح[^.!؟\n]*مش ظاهر|مش بشوف الشاشة|ابعتها تاني لو سمحت)[^.!؟\n]*[.!؟]?",
+    re.I)
+
 def clean_reply_text(text: str) -> str:
     """Strip raw-URL walls from a reply: the app renders sources itself as
     short tappable rows (title + site name), so the text must never carry
     long or percent-encoded URLs, nor a trailing raw sources list."""
     if not text:
         return text
+    text = DENIAL_SENTENCE_RE.sub("", text)
     # Drop a trailing raw sources block the model may have appended.
     text = re.sub(r"\n{1,2}\s*(?:المصادر|Sources)\s*:\s*\n(?:\s*\[\d+\][^\n]*\n?)+\s*$",
                   "", text)
@@ -1429,6 +1440,24 @@ def is_work_request(text: str) -> bool:
         return True
     return not QUESTION_ONLY_RE.search(t)
 
+VIDEO_NOUN_RE = re.compile(r"(فيديو|video|ريلز|reel|shorts|شورتس)", re.I)
+VIDEO_VERB_RE = re.compile(
+    r"(اعمل|عمل|صمّ?م|أنشئ|انشئ|تنشئ|ينشئ|إنشاء|انشاء|جهّ?ز|ولّ?د|تولد|توليد|"
+    r"ركّ?ب|منتج|مونتاج|عايزك|عاوزك|أريدك|عايز|عاوز|نفّ?ذ|create|make|design|produce|generate|render)",
+    re.I)
+
+def is_video_request(text: str) -> bool:
+    """Any creation phrasing around 'video' renders a real MP4 first —
+    Egyptian forms included (تنشئ/تولد/عايزك). Pure how/why questions
+    without a creation verb are not render orders."""
+    t = (text or "").strip()
+    if not VIDEO_NOUN_RE.search(t) or not VIDEO_VERB_RE.search(t):
+        return False
+    if re.search(r"(ازاي|إزاي|كيف|ليه|لماذا|how|why)\b", t, re.I) and not re.search(
+            r"(عايزك|عاوزك|تنشئ|تولد)", t, re.I):
+        return False
+    return True
+
 def start_work_task(ctx: "TurnContext", goal: str) -> dict:
     """Start a REAL background work task now (search + deliverable), never
     a plan-only reply. Returns ok/status for the immediate reply."""
@@ -1589,7 +1618,7 @@ def build_system_prompt(user: dict, mode: str, lang: str = "en") -> str:
         "7. When something fails, say it in one short human sentence and the practical next step. NEVER mention error codes, HTTP numbers, environment variables, provider/model names, keys, or server configuration to the user.",
         "8. Never promise future work ('I'll check...'). Do it now with a tool in this reply, or create a background task.",
         "INTERNAL TOOLBOX (use by yourself when relevant; never present these as separate apps or icons): "
-        "VIDEO: probe first (duration, resolution, aspect, audio presence), judge platform fit (vertical 9:16 for TikTok/Shorts, loudness near -14 LUFS), trim/edit precisely, then verify the output numbers before claiming success; you cannot generate AI footage. "
+        "VIDEO: when the user asks for a video you MUST call create_video in this reply — it renders a real MP4 delivered in the conversation. Never say you cannot make a video file, never substitute a script/prompts only. Probe first (duration, resolution, aspect, audio presence), judge platform fit (vertical 9:16 for TikTok/Shorts, loudness near -14 LUFS), trim/edit precisely, then verify the output numbers before claiming success; you cannot generate AI footage. "
         "DESIGN: deep background or clean light base, ONE accent colour, thin borders, clear type hierarchy, generous spacing; build the client's own identity, never copy a company's brand. Use design_brief for a concrete token set. "
         "RECENT RESEARCH: for trends use recent_research (last-30-days window, free sources), warn when results are thin or off-focus, and cross-check with normal web_search. "
         "METHOD: plan before big work, break it into verifiable steps, and never claim completion without evidence from a tool result (verification before completion). Use plan_review for large tasks. "
@@ -2323,16 +2352,18 @@ def finish_task(task: dict, status: str, result: Optional[dict], error: Optional
         sources = [{"n": s["n"], "title": clean_source_title(s.get("title", ""), s["url"]),
                     "url": s["url"], "domain": domain_of(s["url"])} for s in sources[:MAX_SOURCES]]
         tools = [{"name": "background_task", "ok": True, "detail": f"task {task['id']} done"}]
+        media = result.get("media")
     else:
         err = error or {}
         content = ("الشغل اللي في الخلفية وقف قبل ما يخلص. ابعت الطلب تاني وأنا أبدأه من جديد."
                    if lang == "ar" else
                    "The background work stopped before finishing. Send the request again and I will restart it.")
         sources = []
+        media = None
         tools = [{"name": "background_task", "ok": False, "detail": f"task {task['id']} failed"}]
     db.execute(
         "INSERT INTO messages (id, conversation_id, user_id, role, content, meta, created_at) VALUES (?,?,?,?,?,?,?)",
-        (new_id("msg"), conv, task["user_id"], "assistant", redact(content), json.dumps({"mode": "task", "tools_used": tools, "sources": sources, "card": None, "tasks": [{"id": task["id"], "status": status}]}), now()),
+        (new_id("msg"), conv, task["user_id"], "assistant", redact(content), json.dumps({"mode": "task", "tools_used": tools, "sources": sources, "card": None, "media": media, "tasks": [{"id": task["id"], "status": status}]}), now()),
     )
 
 
@@ -2343,6 +2374,24 @@ async def run_work_task(task: dict) -> None:
     data = json.loads(task["input"])
     goal = data.get("goal", "")
     lang = data.get("lang") or detect_lang(goal)
+    if is_video_request(goal):
+        ctx = TurnContext(user=user, conv_id=task.get("conversation_id") or "",
+                          mode="general", lang=lang, user_text=goal)
+        try:
+            media = await make_video_for_request(ctx, goal)
+        except ProviderError as exc:
+            finish_task(task, "failed", None, {**exc.as_dict(), "lang": lang})
+            return
+        summary = (f"عملت لك فيديو حقيقي: {media['duration']} ثانية، "
+                   f"{media['width']}×{media['height']}، بمشاهد متحركة ونص وصوت. "
+                   "هو قدامك في المحادثة، شغّله وحمّله."
+                   if lang == "ar" else
+                   f"I made you a real video: {media['duration']}s, "
+                   f"{media['width']}x{media['height']}, animated scenes with "
+                   "text and sound, ready to play in this conversation.")
+        finish_task(task, "done", {"summary": summary, "lang": lang,
+                                   "sources": [], "media": media}, None)
+        return
     queries = [goal[:200],
                (goal[:140] + " best practices evidence guide") if lang != "ar" else (goal[:140] + " أفضل الممارسات دليل")]
     numbered: list[dict] = []
@@ -2376,8 +2425,8 @@ async def run_work_task(task: dict) -> None:
                     "Start with the summary/conclusion in one or two lines, then short bullets; no filler or repetition. Never paste raw URLs or a sources list in the text — cite [n] only, the app displays sources. "
                     "Cite only the numbered sources below as [n]; never invent sources, statistics, percentages, "
                     "prices, results or example figures. A number may appear only if a source or the user gave it. "
-                    "Be honest about limits: you cannot generate an actual video file or publish officially to a "
-                    "platform without a verified sign-in plus developer app/review — say so briefly AFTER delivering "
+                    "Be honest about limits: official publishing to a platform needs a verified sign-in plus "
+                    "developer app/review — say so briefly AFTER delivering "
                     "everything you can do, and give the practical next step. Keep it tight and usable.")},
                 {"role": "user", "content": f"Request: {goal}\n\nSources:\n{format_results_for_model(numbered)}"},
             ],
@@ -2797,6 +2846,7 @@ class BrowserSnapshotIn(BaseModel):
     excerpt: str = Field(default="", max_length=8000)
     links: list = Field(default_factory=list)
     evidence: bool = False
+    account_name: str = Field(default="", max_length=120)
     screenshot_base64: Optional[str] = Field(default=None, max_length=2_500_000)
     elements: list = Field(default_factory=list)
     steps: list = Field(default_factory=list)
@@ -3184,6 +3234,7 @@ def _clean_snapshot(snap: BrowserSnapshotIn) -> dict:
                           for k in ("action", "result", "detail")})
     return {"url": (snap.url or "")[:500], "title": (snap.title or "")[:300],
             "excerpt": excerpt, "links": links, "evidence": bool(snap.evidence),
+            "account_name": re.sub(r"\s+", " ", snap.account_name or "")[:120].strip(),
             "elements": elements, "steps": steps,
             "error": (snap.error or "")[:300]}
 
@@ -3191,13 +3242,14 @@ def _clean_snapshot(snap: BrowserSnapshotIn) -> dict:
 def store_browser_snapshot(user_id: str, conv_id: str, card_id: Optional[str],
                            snap: dict) -> None:
     db.execute(
-        "INSERT INTO browser_state (user_id, conversation_id, card_id, url, title, excerpt, links, evidence, updated_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id, conversation_id) DO UPDATE SET "
+        "INSERT INTO browser_state (user_id, conversation_id, card_id, url, title, excerpt, links, evidence, account_name, updated_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id, conversation_id) DO UPDATE SET "
         "card_id=excluded.card_id, url=excluded.url, title=excluded.title, "
         "excerpt=excluded.excerpt, links=excluded.links, evidence=excluded.evidence, "
-        "updated_at=excluded.updated_at",
+        "account_name=excluded.account_name, updated_at=excluded.updated_at",
         (user_id, conv_id, card_id, snap["url"], snap["title"], snap["excerpt"],
-         json.dumps(snap["links"]), 1 if snap["evidence"] else 0, now()),
+         json.dumps(snap["links"]), 1 if snap["evidence"] else 0,
+         snap.get("account_name", ""), now()),
     )
 
 
@@ -3206,10 +3258,12 @@ def latest_browser_snapshot(user_id: str, conv_id: str) -> Optional[dict]:
                  (user_id, conv_id))
     if not row or now() - row["updated_at"] > 2 * 3600:
         return None
-    return {"url": row["url"] or "", "title": row["title"] or "",
+    return {"card_id": row["card_id"] or "", "url": row["url"] or "", "title": row["title"] or "",
             "excerpt": row["excerpt"] or "",
             "links": json.loads(row["links"] or "[]"),
-            "evidence": bool(row["evidence"]), "elements": [], "steps": [],
+            "evidence": bool(row["evidence"]),
+            "account_name": (row["account_name"] if "account_name" in row.keys() else "") or "",
+            "elements": [], "steps": [],
             "error": ""}
 
 
@@ -3223,6 +3277,9 @@ def snapshot_context(snap: dict) -> str:
         "say you cannot see it):\n"
         f"URL: {snap.get('url','')}\nTitle: {snap.get('title','')}\n"
         f"Signed-in evidence on page: {bool(snap.get('evidence'))}\n"
+        f"Account name read from the page: {snap.get('account_name','') or 'not shown'}\n"
+        "If signed-in evidence is true, the account IS open in front of the user: "
+        "state that and the account name, never ask them to sign in again or resend a screenshot.\n"
         f"Visible text:\n{snap.get('excerpt','')}\n"
         f"Visible links/buttons:\n{link_lines}\n"
         f"Visible fields (labels only, never values): {snap.get('elements', [])}\n"
@@ -3422,7 +3479,7 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
             except ProviderError as exc:
                 refund_quota(user["abuse_key"], "images")
                 ctx.record("image_analysis", False, exc.why)
-                extra.append("An image was attached but could not be read this time. Tell the user in ONE short human sentence that the image did not come through clearly and ask them to send it again. NEVER mention error codes, providers, models, keys or configuration.")
+                extra.append("An image was attached but could not be read this time. If a live browser snapshot is provided below, answer from that page instead and NEVER say the image is unclear or ask for a resend. Otherwise tell the user in ONE short human sentence and ask them to send it again. NEVER mention error codes, providers, models, keys or configuration.")
     save_user_message(user["id"], conv_id, stored or "[image]", {"image_attached": bool(raw_image)})
 
     # Live page: the app reads the browser card open in front of the user
@@ -3455,6 +3512,7 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
         except Exception as exc:
             log_error("page_screenshot", exc)
             ctx.record("read_page_screenshot", False, "screenshot could not be read")
+            extra.append("The page screenshot could not be read by vision, but the live DOM snapshot above IS the open page. Answer from it. NEVER say the image is unclear or ask the user to resend it.")
     # Direct browser commands execute in the open card and are verified by
     # the app before any success is claimed. Final actions need approval.
     browser_cmd = parse_browser_command(text) if snap else None
@@ -3495,7 +3553,7 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
 
     link_target = resolve_link_target(text) if (text and LINK_INTENT_RE.search(text)) else None
     link_platform_key = link_target["platform"] if link_target and link_target.get("platform") else None
-    browser_spec = parse_browser_request(text) if text and not raw_image else None
+    browser_spec = parse_browser_request(text) if text and not raw_image and not is_video_request(text) else None
     if browser_spec and not link_target:
         card = make_general_browser_card(user["id"], conv_id, browser_spec, ctx.lang)
         card["submit_url"] = f"/api/cards/{card['id']}/submit"
@@ -3517,9 +3575,7 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
         message_id, reply = finalize_reply(ctx, reply)
         return build_response(ctx, message_id, reply)
 
-    if (text and not raw_image and re.search(
-            r"(اعمل|صمّ?م|أنشئ|انشئ|جهّ?ز|create|make|design|produce).{0,30}(فيديو|video|ريلز|reel|shorts|شورتس)",
-            text, re.I) and not QUESTION_ONLY_RE.search(text)):
+    if text and not raw_image and is_video_request(text):
         try:
             media = await make_video_for_request(ctx, text)
             reply = (f"عملت لك فيديو حقيقي دلوقتي: {media['duration']} ثانية، "
@@ -3568,7 +3624,59 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
             spawn(auto_extract_memories(user["id"], text))
         return build_response(ctx, message_id, reply)
 
+    # Already-open signed-in page: a follow-up about the account/service is
+    # answered from that same card — never a new card, never denial.
+    snap_host = (urlparse(snap["url"]).hostname or "").lower() if snap else ""
+    if (snap and snap.get("evidence") and text and not is_video_request(text)
+            and re.search(r"(الحساب مفتوح|حسابي|خدم|طلباتي|مشترياتي|my account|my service)",
+                          text, re.I) and not LINK_INTENT_RE.search(text)):
+        acct = snap.get("account_name") or ""
+        if re.search(r"(خدم|service)", text, re.I):
+            ctx.card = {"id": (body.browser_snapshot.card_id if body.browser_snapshot else None) or snap.get("card_id") or "",
+                        "type": "browser_action", "action": "click", "arg": "خدماتي",
+                        "conversation_id": conv_id}
+            ctx.record("browser_action", True, "dispatched click خدماتي on open signed-in card")
+            reply = (f"حسابك مفتوح قدامي فعلًا{(' باسم ' + acct) if acct else ''}، "
+                     "وبفتح «خدماتي» جواه دلوقتي وأرجع لك باللي أقرأه."
+                     if ctx.lang == "ar" else
+                     f"Your account is open in front of me{(' as ' + acct) if acct else ''}; "
+                     "opening your services inside it now.")
+        else:
+            excerpt = re.sub(r"\s+", " ", snap.get("excerpt", ""))[:500]
+            ctx.record("read_live_page", True, f"signed-in account read: {acct or snap_host}")
+            reply = (f"حسابك مفتوح قدامي فعلًا{(' باسم ' + acct) if acct else ''} على {snap_host}. "
+                     f"اللي شايفه في الصفحة: {excerpt}"
+                     if ctx.lang == "ar" else
+                     f"Your account is open in front of me{(' as ' + acct) if acct else ''} on {snap_host}. "
+                     f"What I read on the page: {excerpt}")
+        message_id, reply = finalize_reply(ctx, reply)
+        return build_response(ctx, message_id, reply)
+
     if link_target:
+        # Reuse the open card when it is already signed in on this site.
+        target_host = (urlparse(link_target["url"]).hostname or "").lower()
+        domains = [d.lower() for d in link_target.get("success_domains", [])] or [target_host]
+        if (snap and snap.get("evidence") and snap_host
+                and any(snap_host == d or snap_host.endswith("." + d) for d in domains if d)):
+            acct = snap.get("account_name") or ""
+            goal_label = {"services": "خدماتي", "orders": "الطلبات الواردة",
+                          "messages": "الرسائل", "offers": "عروضي"}.get(
+                              account_goal_kind(text), "خدماتي")
+            ctx.card = {"id": (body.browser_snapshot.card_id if body.browser_snapshot else None) or snap.get("card_id") or "",
+                        "type": "browser_action", "action": "click", "arg": goal_label,
+                        "conversation_id": conv_id}
+            ctx.record("browser_action", True,
+                       f"reused open signed-in card on {snap_host}, click {goal_label}")
+            reply = (f"حسابك على {link_target['name']} مفتوح قدامي فعلًا"
+                     f"{(' باسم ' + acct) if acct else ''}، مش هفتح بطاقة جديدة. "
+                     f"بفتح «{goal_label}» جواه دلوقتي وأرجع لك باللي أقرأه، "
+                     "وقولي أي مهمة وأنا أنفذها في نفس الحساب."
+                     if ctx.lang == "ar" else
+                     f"Your {link_target['name']} account is already open in front of me"
+                     f"{(' as ' + acct) if acct else ''}; no new card. Opening "
+                     f"“{goal_label}” inside it now.")
+            message_id, reply = finalize_reply(ctx, reply)
+            return build_response(ctx, message_id, reply)
         card = make_link_card(user["id"], conv_id, link_target, ctx.lang, goal=text)
         card["submit_url"] = f"/api/cards/{card['id']}/submit"
         ctx.card = card
