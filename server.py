@@ -994,6 +994,56 @@ CURRENT_RE = re.compile(
 EXPLICIT_SEARCH_RE = re.compile(r"\b(search (?:for|the web)|look (?:it )?up|google it|find sources|cite sources|with sources)\b", re.I)
 
 
+
+ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
+def detect_lang(text: str) -> str:
+    t = text or ""
+    ar = len(ARABIC_RE.findall(t))
+    latin = len(re.findall(r"[A-Za-z]", t))
+    return "ar" if ar > 0 and ar >= latin * 0.35 else "en"
+
+PLATFORMS = {
+    "tiktok": {"name": "TikTok", "url": "https://www.tiktok.com/login", "aliases": ["tiktok", "tik tok", "تيك توك", "التيك توك", "تيكتوك", "التوك توك", "توك توك"], "dev": True},
+    "facebook": {"name": "Facebook", "url": "https://www.facebook.com/login", "aliases": ["facebook", "فيسبوك", "الفيسبوك", "فيس بوك"], "dev": True},
+    "instagram": {"name": "Instagram", "url": "https://www.instagram.com/accounts/login/", "aliases": ["instagram", "انستجرام", "انستغرام", "الانستجرام"], "dev": True},
+    "youtube": {"name": "YouTube", "url": "https://accounts.google.com/ServiceLogin?service=youtube", "aliases": ["youtube", "يوتيوب", "اليوتيوب"], "dev": True},
+    "x": {"name": "X", "url": "https://x.com/i/flow/login", "aliases": ["twitter", "تويتر", "منصة اكس", "منصة إكس"], "dev": True},
+    "google": {"name": "Google", "url": "https://accounts.google.com/", "aliases": ["google", "جوجل", "قوقل"], "dev": False},
+    "microsoft": {"name": "Microsoft", "url": "https://login.microsoftonline.com/", "aliases": ["microsoft", "مايكروسوفت", "المايكروسوفت"], "dev": True},
+    "whatsapp": {"name": "WhatsApp", "url": "https://web.whatsapp.com/", "aliases": ["whatsapp", "واتساب", "الواتساب", "واتس اب"], "dev": True},
+    "telegram": {"name": "Telegram", "url": "https://web.telegram.org/", "aliases": ["telegram", "تيليجرام", "تليجرام", "التيليجرام"], "dev": False},
+    "linkedin": {"name": "LinkedIn", "url": "https://www.linkedin.com/login", "aliases": ["linkedin", "لينكد ان", "لينكدإن"], "dev": True},
+    "snapchat": {"name": "Snapchat", "url": "https://accounts.snapchat.com/accounts/login", "aliases": ["snapchat", "سناب شات", "سناب"], "dev": True},
+}
+LINK_INTENT_RE = re.compile(r"(اربط|ربط|وصّل|وصل|connect|link|sign in to|log ?in to|ادخل على حساب|افتح حساب)", re.I)
+
+def detect_platform(text: str) -> Optional[str]:
+    low = (text or "").lower()
+    for key, info in PLATFORMS.items():
+        if any(a in low for a in info["aliases"]):
+            return key
+    return None
+
+def make_browser_card(user_id: str, conv_id: str, platform: str, lang: str) -> dict:
+    info = PLATFORMS[platform]
+    if lang == "ar":
+        title = f"ربط {info['name']}"
+        body = "فتحت لك صفحة الدخول الرسمية هنا. اختار حسابك أو ادخل بنفسك، وبعدها دوس «خلصت الدخول» وأنا أكمل."
+        note = ("ملحوظة صادقة: الدخول وحده لا يعني الربط الرسمي للنشر؛ ده يحتاج تطبيق مطوّر ومراجعة من المنصة."
+                if info["dev"] else "")
+    else:
+        title = f"Link {info['name']}"
+        body = "I opened the official sign-in page here. Choose your account or sign in yourself, then tap Done and I will continue."
+        note = ("Honest note: signing in alone is not official publishing access; that needs a developer app and platform review."
+                if info["dev"] else "")
+    return create_card(user_id, conv_id, "browser", {
+        "type": "browser", "platform": platform, "platform_name": info["name"],
+        "title": title, "body": body, "note": note, "url": info["url"],
+        "needs_developer_app": info["dev"], "lang": lang,
+        "actions": [{"id": "open", "label": "Open"}, {"id": "done", "label": "Done"}],
+        "submit_url": None,
+    })
+
 def classify_mode(text: str) -> str:
     if EXPLICIT_SEARCH_RE.search(text):
         return "search"
@@ -1030,6 +1080,7 @@ class TurnContext:
     card: Optional[dict] = None
     tasks: list = field(default_factory=list)
     searches: int = 0
+    lang: str = "en"
 
     def record(self, name: str, ok: bool, detail: str = "", proves: Optional[str] = None, **extra: Any) -> None:
         entry = {"name": name, "ok": bool(ok), "detail": redact(detail)[:300]}
@@ -1091,15 +1142,20 @@ def tool_specs(mode: str) -> list[dict]:
         {"kind": {"type": "string", "enum": ["secret", "code"]}, "label": {"type": "string"}, "purpose": {"type": "string"}},
         ["kind", "label", "purpose"],
     )
+    add("link_platform", "Open the official sign-in page of a platform INSIDE the conversation as a browser card so the user picks/signs into their own account and the agent continues. Use whenever the user asks to link/connect/sign in to a platform account. Never tell the user to do it themselves elsewhere.", {"platform": {"type": "string", "enum": list(PLATFORMS.keys())}}, ["platform"])
     add("ask_clarification", "Ask the user one clarifying question. Allowed once per conversation; after that, answer with your best assumption or offer an alternative.", {"question": {"type": "string"}}, ["question"])
     return specs
 
 
-def build_system_prompt(user: dict, mode: str) -> str:
+def build_system_prompt(user: dict, mode: str, lang: str = "en") -> str:
     memories = db.all("SELECT id, fact FROM memories WHERE user_id=? ORDER BY updated_at DESC LIMIT 30", (user["id"],))
     learnings = db.all("SELECT lesson FROM learnings WHERE status='adopted' ORDER BY created_at DESC LIMIT 6")
     lines = [
-        "You are MADAR AI, a general-purpose assistant for the public. Always reply in English.",
+        "You are MADAR AI, a general-purpose assistant for the public.",
+        ("LANGUAGE: The user wrote in Arabic. Reply ONLY in Arabic, in a dialect close to theirs (Egyptian if they use it). Never reply in English." if lang == "ar" else "LANGUAGE: Reply in the same language as the user's latest message."),
+        "Keep replies short and direct: a few lines unless detail is asked. Simple Markdown (bold, lists) is fine; the app renders it.",
+        "COPY BOXES: any text, prompt, code, or value you prepare FOR the user to copy/paste MUST be inside a fenced code block (``` on its own lines). The app shows it as a separate copy box with a one-tap copy button. Never bury copyable text inside paragraphs.",
+        "LINKING ACCOUNTS: if the user asks to link/connect/sign in to any platform (TikTok, Facebook, Instagram, YouTube, X, WhatsApp, Telegram, LinkedIn, Snapchat, Google, Microsoft), you MUST call link_platform in this reply. It opens the official sign-in page inside the conversation; the user signs in themselves there and you continue. NEVER say you cannot link accounts, never give manual steps instead, never ask for a password. Signing in alone is not official publishing access; developer-app/review needs are stated honestly in the card.",
         "Style: answer directly and concisely. No filler, no preamble, no restating the question.",
         "Rules:",
         "1. If an image analysis is provided, read it first and base your answer on it.",
@@ -1266,6 +1322,21 @@ async def dispatch_tool(ctx: TurnContext, name: str, args: dict) -> dict:
         ctx.record("request_input", res["ok"], res.get("detail") or res.get("why", ""))
         return res
 
+    if name == "link_platform":
+        platform = str(args.get("platform", "")).lower()
+        if platform not in PLATFORMS:
+            res = {"ok": False, "where": "link_platform", "why": "unknown platform", "needs": "one of: " + ", ".join(PLATFORMS)}
+        elif ctx.card:
+            res = {"ok": False, "where": "link_platform", "why": "a card was already shown in this reply", "needs": "the user to respond to the current card first"}
+        else:
+            card = make_browser_card(user_id, ctx.conv_id, platform, ctx.lang)
+            card["submit_url"] = f"/api/cards/{card['id']}/submit"
+            ctx.card = card
+            res = {"ok": True, "card_id": card["id"], "platform": platform,
+                   "detail": "Official sign-in page opened inside the conversation as a browser card. Tell the user briefly (in their language) to sign in there and tap Done; do not claim the account is linked yet."}
+        ctx.record("link_platform", res["ok"], res.get("detail") or res.get("why", ""))
+        return res
+
     if name == "ask_clarification":
         question = str(args.get("question", ""))[:300]
         cur = db.execute(
@@ -1301,7 +1372,7 @@ def apply_truth_guard(ctx: TurnContext, text: str) -> str:
 
 
 async def run_agent(ctx: TurnContext, extra_context: list[str]) -> str:
-    messages: list[dict] = [{"role": "system", "content": build_system_prompt(ctx.user, ctx.mode)}]
+    messages: list[dict] = [{"role": "system", "content": build_system_prompt(ctx.user, ctx.mode, ctx.lang)}]
     messages.extend(load_history(ctx.user["id"], ctx.conv_id))
     for note in extra_context:
         messages.append({"role": "system", "content": note})
@@ -2298,14 +2369,14 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
         return JSONResponse(status_code=429, content={"error": "quota_exceeded", "where": "messages", "why": "daily message quota used up", "needs": "the daily reset at midnight UTC", "quota": quota_snapshot(user["abuse_key"])})
 
     conv_id = get_or_create_conversation(user["id"], body.conversation_id, text[:60] or "Image")
-    ctx = TurnContext(user=user, conv_id=conv_id, mode=classify_mode(text) if text else "general")
+    ctx = TurnContext(user=user, conv_id=conv_id, mode=classify_mode(text) if text else "general", lang=detect_lang(text))
 
     category = check_harm(text)
     if category:
         log_harm(user["id"], text, category, "input", "supportive_reply" if category == "self_harm" else "blocked")
         save_user_message(user["id"], conv_id, "[message withheld by content filter]", {"filtered": category})
         ctx.record("content_filter", True, f"category={category}")
-        message_id, reply = finalize_reply(ctx, SELF_HARM_REPLY if category == "self_harm" else BLOCK_REPLY)
+        message_id, reply = finalize_reply(ctx, (SELF_HARM_REPLY if category == "self_harm" else BLOCK_REPLY) if ctx.lang != "ar" else ("أنا آسف إنك حاسس كده. لو في خطر فوري اتصل برقم الطوارئ المحلي، وكلّم حد تثق فيه دلوقتي. أنا هنا أسمعك." if category == "self_harm" else "مش هقدر أساعد في الطلب ده."))
         return build_response(ctx, message_id, reply)
 
     extra: list[str] = []
@@ -2327,6 +2398,19 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
                 ctx.record("image_analysis", False, exc.why)
                 extra.append(f"An image was attached but could not be read. Where: {exc.where}. Why: {exc.why}. Needs: {exc.needs}. Tell the user this before anything else.")
     save_user_message(user["id"], conv_id, stored or "[image]", {"image_attached": bool(raw_image)})
+
+    platform = detect_platform(text) if LINK_INTENT_RE.search(text or "") else None
+    if platform:
+        card = make_browser_card(user["id"], conv_id, platform, ctx.lang)
+        card["submit_url"] = f"/api/cards/{card['id']}/submit"
+        ctx.card = card
+        ctx.record("link_platform", True, f"official {platform} sign-in opened in conversation")
+        name = PLATFORMS[platform]["name"]
+        reply = (f"تمام، فتحت لك صفحة دخول {name} الرسمية هنا تحت. اختار حسابك أو ادخل بنفسك، وبعدها دوس «خلصت الدخول» وأنا أكمل معاك."
+                 if ctx.lang == "ar" else
+                 f"Done — I opened the official {name} sign-in page below. Choose your account or sign in there, then tap Done and I will continue.")
+        message_id, reply = finalize_reply(ctx, reply)
+        return build_response(ctx, message_id, reply)
 
     reply = await run_agent(ctx, extra)
     if any(t["name"] == "llm" and not t["ok"] for t in ctx.tools_used):
@@ -2352,6 +2436,32 @@ async def submit_card(card_id: str, body: CardSubmitIn, user: dict = Depends(cur
     if now() - card["created_at"] > CARD_TTL_SECONDS:
         db.execute("UPDATE cards SET status='expired', resolved_at=? WHERE id=? AND user_id=?", (now(), card_id, user["id"]))
         raise HTTPException(status_code=410, detail="card expired")
+    payload = json.loads(card["payload"])
+    if card["kind"] == "browser":
+        # The app reports only the page it reached (url/title) — never credentials.
+        try:
+            reported = json.loads(body.value)
+        except ValueError:
+            reported = {}
+        reached_url = str(reported.get("url", ""))[:300]
+        db.execute("UPDATE cards SET status='submitted', resolved_at=? WHERE id=? AND user_id=?", (now(), card_id, user["id"]))
+        save_user_message(user["id"], card["conversation_id"],
+                          f"[Signed in on the official {payload.get('platform_name','platform')} page inside MADAR. Page reached: {reached_url}]",
+                          {"card_id": card_id})
+        lang = payload.get("lang") or detect_lang(reached_url)
+        ctx = TurnContext(user=user, conv_id=card["conversation_id"], mode="general", lang=lang)
+        ctx.record("browser_sign_in", True, f"{payload.get('platform')} sign-in page completed by user")
+        name = payload.get("platform_name", "المنصة")
+        if payload.get("needs_developer_app"):
+            reply = (f"تمام، شفت إنك خلصت الدخول على {name}. بصدق: الدخول وحده مش ربط رسمي للنشر — الربط الكامل يحتاج تطبيق مطوّر باسمك ومراجعة من {name}، وده اللي هنعمله الخطوة الجاية. قولي عايز تعمل إيه بالحساب وأنا أجهزه."
+                     if lang == "ar" else
+                     f"Got it — you finished signing in to {name}. Honestly: sign-in alone is not official publishing access. Full linking needs a developer app in your name plus {name} review; that is the next step. Tell me what you want to do with the account and I will prepare it.")
+        else:
+            reply = (f"تمام، خلصت الدخول على {name}. قولي عايز تعمل إيه وأنا أكمل معاك خطوة بخطوة."
+                     if lang == "ar" else
+                     f"Done — you signed in to {name}. Tell me what you want to do and I will continue with you.")
+        message_id, reply = finalize_reply(ctx, reply)
+        return build_response(ctx, message_id, reply)
     purge_ephemeral_values()
     EPHEMERAL_CARD_VALUES[card_id] = (body.value, now() + CARD_TTL_SECONDS)
     db.execute(
@@ -2360,7 +2470,7 @@ async def submit_card(card_id: str, body: CardSubmitIn, user: dict = Depends(cur
     )
     label = json.loads(card["payload"]).get("title", "value")
     save_user_message(user["id"], card["conversation_id"], f"[Submitted '{label}' through a secure card. Value withheld.]", {"card_id": card_id})
-    ctx = TurnContext(user=user, conv_id=card["conversation_id"], mode="general")
+    ctx = TurnContext(user=user, conv_id=card["conversation_id"], mode="general", lang=payload.get("lang") or "en")
     ctx.record("card_submit", True, f"card {card_id} received; value held in memory only, never stored or shown")
     reply = await run_agent(
         ctx,
