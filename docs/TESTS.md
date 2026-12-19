@@ -20,3 +20,9 @@ Run against the local server (same code as deployed) with `tests/`. Model: deeps
 - Video: motion graphics, espeak-ng synthetic voice, not live footage. Length can exceed the requested 30 s (36.7 s).
 - `recent_research` returned 0 results in some runs; the agent disclosed it. Not investigated.
 - Google sign-in not re-tested after the changes (needs a real Google token).
+
+## Round 2: live-failure fixes (local results; production results below once deployed)
+- Video honesty gate: without FAL_KEY and AZURE_SPEECH_KEY/REGION the app answers in Egyptian Arabic that generation is not connected, lists exactly what to add, queues no task and delivers no media. Slides are made only when the user says "slides", are labelled `production: slides`, and never use the espeak voice. PASSED locally.
+- Generation pipeline (`madar_gen.py`): proven ONLY against mock fal/Azure servers (`tests/test_gen_mock.py`): scene clip + voice fitted, concatenated, probed (9.9 s, 540x960, audio present). Real generation quality: NOT TESTED, the owner did not provide keys.
+- Player: `/player/{id}` full-screen page with controls, close, download with a visible confirmation, approve/reject; HTTP Range (206) works; download is an attachment; publish is refused before approval (409) and refused after approval because no platform is connected (501). The app must open `player_url` full-screen; the app is not in this repo.
+- Live browser: one server-side Chromium session per user (`madar_browser.py`, `/api/browser/live*`). Test on real ar.wikipedia.org: 2 acted steps, answer quoted from the page (10,331,624), screenshot served. Account state is reported only from page evidence (unknown when nothing proves it). TikTok login/publish: NOT TESTED.

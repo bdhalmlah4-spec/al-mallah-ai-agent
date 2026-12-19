@@ -21,6 +21,7 @@ import os
 import re
 import secrets
 import shutil
+import tempfile
 import subprocess
 import sqlite3
 import threading
@@ -4873,7 +4874,11 @@ def create_video_file(title: str, scenes: list, seconds_each: int = 3, vertical:
         # Visual check: sampled frames must not be blank.
         from PIL import Image, ImageStat
         frame_ok = True
-        for ts in (min(1.0, duration / 2), duration / 2):
+        checks_at, acc = [], 0.0
+        for dseg in durations[:3]:
+            checks_at.append(acc + dseg / 2)  # mid-scene, never on a fade between scenes
+            acc += dseg
+        for ts in checks_at:
             fp = os.path.join(work, f"chk_{ts:.1f}.png")
             subprocess.run([ffmpeg, "-y", "-ss", f"{ts:.2f}", "-i", out_path, "-frames:v", "1", fp],
                            capture_output=True, timeout=40)
@@ -4887,12 +4892,56 @@ def create_video_file(title: str, scenes: list, seconds_each: int = 3, vertical:
                 "url": f"/api/media/{media_id}.mp4?exp={exp}&sig={sig}",
                 "title": title, "duration": round(duration, 1),
                 "width": vstream.get("width", width), "height": vstream.get("height", height),
-                "scenes": len(items), "voice": bool(voiced), "voice_engine": "espeak-ng (synthetic)" if voiced else None,
+                "scenes": len(items), "voice": bool(voiced), "voice_engine": "espeak-ng (synthetic)" if voiced else None, "production": "slides", "review": "pending",
+                "player_url": f"/player/{media_id}?exp={exp}&sig={sig}",
                 "music": "generated", "audio": True, "audio_mean_db": mean_db, "audio_max_db": max_db,
                 "frames_checked": True, "size": os.path.getsize(out_path)}
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
+
+try:
+    import madar_gen
+except Exception:  # pragma: no cover
+    madar_gen = None
+
+SLIDES_RE = re.compile(r"شرائح|سلايد|slides?\b|slideshow|motion graphics|نصوص متحركة", re.I)
+
+
+def register_generated_media(path: str, title: str, extra: dict) -> dict:
+    media_id = "vid_" + secrets.token_hex(10)
+    os.makedirs(MEDIA_DIR, exist_ok=True)
+    final = os.path.join(MEDIA_DIR, media_id + ".mp4")
+    shutil.move(path, final)
+    exp = int(now()) + 7 * 24 * 3600
+    sig = keyed_hash(f"media:{media_id}.{exp}")[:32]
+    return {"id": media_id, "kind": "video", "url": f"/api/media/{media_id}.mp4?exp={exp}&sig={sig}",
+            "player_url": f"/player/{media_id}?exp={exp}&sig={sig}", "title": title,
+            "size": os.path.getsize(final), "review": "pending", **extra}
+
+
+def video_generation_gate(text: str, lang: str) -> Optional[str]:
+    """None when a real generated video can be made (or slides were explicitly asked for); else the plain not-connected message."""
+    if SLIDES_RE.search(text or ""):
+        return None
+    caps = madar_gen.capabilities() if madar_gen else {"ready": False, "needs": [{"variable": "madar_gen module", "for": "generation", "where": "deploy"}]}
+    if caps["ready"]:
+        return None
+    lines = "\n".join(f"- {n['variable']}: {n['for']} ({n['where']})" for n in caps["needs"])
+    if lang == "ar":
+        return ("مش هعمل لك فيديو كرتون متحرك دلوقتي، لأن خدمة التوليد الحقيقية مش متوصلة بالسيرفر. مش هسلّمك شرائح نصوص وأسميها فيديو مُولَّد، ولا صوت روبوتي.\n"
+                "المطلوب علشان أشتغل فعلًا (يتضاف كمتغيرات بيئة على السيرفر من Railway، مش في الشات):\n" + lines +
+                "\nأول ما يتضافوا، ابعتلي نفس الطلب وأنفذه كامل: سيناريو، مشاهد كرتون متحركة، تعليق مصري طبيعي، ومونتاج، وتراجعه بنفسك قبل أي نشر. "
+                "ولو عايز دلوقتي فيديو شرائح بنصوص (من غير ما أسميه مُولَّد) قول «شرائح».")
+    return ("I will not make the animated cartoon video now: the real generation services are not connected to the server. "
+            "I will not deliver text slides and call them generated video, nor a robotic voice.\nNeeded (server environment variables on Railway, never in chat):\n"
+            + lines + "\nOnce added, send the same request and I will produce it fully. If you want a text-slides video now (not called generated), say 'slides'.")
+
+
+VIDEO_GEN_SCRIPT_SYSTEM = (
+    "You are a cartoon video director. Reply ONLY JSON: {\"title\": \"...\", \"style\": \"one line describing the cartoon look and the main character, reused in every scene\", "
+    "\"scenes\": [{\"visual\": \"English description of what is drawn and how it moves, same character\", \"narration\": \"1-2 spoken sentences in the requested dialect (Egyptian Arabic if the user writes Egyptian)\"}]}. "
+    "4 to 6 scenes, scene 1 a hook, last scene a clear call to action. No invented numbers or claims.")
 
 VIDEO_SCRIPT_SYSTEM = (
     "You are a video director. From the request and its specs write a short video script. Reply ONLY JSON: "
@@ -4907,7 +4956,30 @@ async def make_video_for_request(ctx: "TurnContext", request: str) -> dict:
     spec = parse_video_spec(request)
     target = max(12, min(60, spec["duration"] or 30))
     vertical = True if spec["vertical"] is None else spec["vertical"]
-    voice = spec["voice"] is not False
+    voice = False  # the robotic espeak voice is never used as a delivered voice
+    if not SLIDES_RE.search(request):
+        gate = video_generation_gate(request, lang)
+        if gate:
+            raise ProviderError("video_generation", "generation services are not connected", "FAL_KEY and AZURE_SPEECH_KEY/AZURE_SPEECH_REGION on the server")
+        msg = await llm_call(
+            [{"role": "system", "content": VIDEO_GEN_SCRIPT_SYSTEM},
+             {"role": "user", "content": f"Request and specs:\n{request}\nTarget duration: {target}s."}],
+            max_tokens=2500, temperature=0.6, json_mode=True)
+        data = parse_json_object(msg.get("content") or "") or {}
+        gscenes = [x for x in data.get("scenes", []) if isinstance(x, dict) and x.get("visual") and x.get("narration")][:6]
+        if len(gscenes) < 3:
+            raise ProviderError("video_script", "the script came back too short to produce", "a retry")
+        out_tmp = os.path.join(tempfile.gettempdir(), "gen_" + secrets.token_hex(6) + ".mp4")
+        info = await asyncio.to_thread(madar_gen.assemble, gscenes, out_tmp, str(data.get("style") or "2D cartoon, bright colors"),
+                                       "male" if re.search(r"صوت (راجل|رجالي)|male", request, re.I) else "female",
+                                       *((540, 960) if vertical else (960, 540)))
+        media = register_generated_media(out_tmp, str(data.get("title") or request[:60]), {
+            "duration": info["duration"], "width": info["width"], "height": info["height"], "scenes": info["scenes"],
+            "voice": True, "voice_engine": info["voice_engine"], "music": None, "audio": True,
+            "audio_mean_db": info["audio_mean_db"], "production": "generated_cartoon", "frames_checked": True})
+        ctx.media = media
+        ctx.record("create_video", True, f"generated cartoon video {media['duration']}s, {media['scenes']} scenes", proves="video_created")
+        return media
     scenes: list = []
     title = request[:80]
     try:
@@ -5044,12 +5116,19 @@ async def run_work_task(task: dict) -> None:
         except ProviderError as exc:
             fail_or_retry(task, {**exc.as_dict(), "lang": lang})
             return
+        if media.get("production") == "generated_cartoon":
+            summary = (f"الفيديو الكرتون جاهز: {media['duration']} ثانية، {media['scenes']} مشاهد متحركة اتولّدت بخدمة توليد حقيقية، وتعليق صوتي مصري طبيعي. اتفحص: الصوت مسموع (متوسط {media.get('audio_mean_db')} dB). "
+                       "افتحه بملء الشاشة وراجعه. مش هنشره غير بعد موافقتك الصريحة."
+                       if lang == "ar" else
+                       f"Your cartoon video is ready: {media['duration']}s, {media['scenes']} animated generated scenes with a natural Egyptian voice. Audio checked (mean {media.get('audio_mean_db')} dB). Open it full-screen and review; nothing is published without your explicit approval.")
+            finish_task(task, "done", {"summary": summary, "lang": lang, "sources": [], "media": media}, None)
+            return
         voice_ar = "تعليق صوتي اصطناعي (espeak-ng)" if media.get("voice") else "بدون تعليق صوتي"
         voice_en = "synthetic voice-over (espeak-ng)" if media.get("voice") else "no voice-over"
         summary = (f"الفيديو جاهز: {media['duration']} ثانية، {media['width']}×{media['height']}، "
-                   f"{media.get('scenes', '?')} مشاهد متحركة، {voice_ar} وموسيقى مولّدة. "
+                   f"{media.get('scenes', '?')} شرائح، {voice_ar} وموسيقى مولّدة. "
                    f"اتفحص: الصوت مسموع (متوسط {media.get('audio_mean_db')} dB) والصورة مش فاضية. "
-                   "بصراحة: ده motion graphics مش لقطات حقيقية، والصوت اصطناعي مش صوت استوديو."
+                   "ده فيديو شرائح بنصوص (motion graphics) وبدون تعليق صوتي، مش فيديو كرتون مُولَّد."
                    if lang == "ar" else
                    f"Your video is ready: {media['duration']}s, {media['width']}x{media['height']}, "
                    f"{media.get('scenes', '?')} animated scenes, {voice_en} and generated music. "
@@ -6104,7 +6183,7 @@ async def browser_action_result(body: BrowserActionResultIn,
 
 
 @app.get("/api/media/{media_id}.mp4")
-async def get_media(media_id: str, exp: int = 0, sig: str = ""):
+async def get_media(media_id: str, exp: int = 0, sig: str = "", download: int = 0):
     if not re.fullmatch(r"vid_[A-Za-z0-9]+", media_id):
         raise HTTPException(status_code=404, detail="not found")
     expected = keyed_hash(f"media:{media_id}.{exp}")[:32]
@@ -6114,8 +6193,89 @@ async def get_media(media_id: str, exp: int = 0, sig: str = ""):
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="not found")
     from fastapi.responses import FileResponse
-    return FileResponse(path, media_type="video/mp4",
-                        filename="madar-video.mp4")
+    # Inline by default so a player can stream and seek (Range is served by FileResponse);
+    # ?download=1 sends it as an attachment.
+    if download:
+        return FileResponse(path, media_type="video/mp4", filename="madar-video.mp4")
+    return FileResponse(path, media_type="video/mp4", headers={"Content-Disposition": "inline", "Accept-Ranges": "bytes"})
+
+
+PLAYER_HTML = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>مراجعة الفيديو</title><style>
+html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,sans-serif}
+video{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+.bar{position:fixed;left:0;right:0;top:0;display:flex;gap:8px;justify-content:space-between;padding:calc(env(safe-area-inset-top) + 10px) 12px 10px;background:linear-gradient(#000a,#0000)}
+button{background:#ffffff22;color:#fff;border:0;border-radius:10px;padding:10px 14px;font-size:15px}
+#toast{position:fixed;bottom:90px;left:50%;transform:translateX(-50%);background:#1b8a4b;padding:10px 16px;border-radius:12px;display:none}
+.rev{position:fixed;bottom:0;left:0;right:0;display:flex;gap:8px;padding:10px 12px calc(env(safe-area-inset-bottom) + 10px);background:linear-gradient(#0000,#000c)}
+.rev button{flex:1}.ok{background:#1b8a4b}.no{background:#a33}
+</style></head><body>
+<video id="v" src="__SRC__" controls playsinline autoplay></video>
+<div class="bar"><button id="close">إغلاق ✕</button><button id="dl">تنزيل على الهاتف</button></div>
+<div class="rev"><button class="ok" id="ok">اعتمد الفيديو</button><button class="no" id="no">مش مناسب</button></div>
+<div id="toast"></div>
+<script>
+const msg=(t)=>{const e=document.getElementById('toast');e.textContent=t;e.style.display='block';setTimeout(()=>e.style.display='none',4000)};
+const post=(o)=>{const s=JSON.stringify(o);if(window.ReactNativeWebView)window.ReactNativeWebView.postMessage(s);else if(window.Android&&Android.postMessage)Android.postMessage(s);else if(parent!==window)parent.postMessage(o,'*')};
+document.getElementById('close').onclick=()=>{post({type:'madar-player-close'});if(history.length>1)history.back();else window.close()};
+document.getElementById('dl').onclick=async()=>{try{const r=await fetch('__DL__');if(!r.ok)throw 0;const b=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='madar-video.mp4';document.body.appendChild(a);a.click();a.remove();msg('تم التنزيل ('+Math.round(b.size/1024)+' KB)');post({type:'madar-player-downloaded',bytes:b.size})}catch(e){msg('فشل التنزيل، حاول تاني')}};
+const review=async(d)=>{const r=await fetch('__REV__',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({decision:d})});msg(r.ok?(d==='approve'?'اتسجلت موافقتك على الفيديو. النشر لسه محتاج موافقة منفصلة.':'اتسجل إنه مش مناسب'):'تعذر تسجيل القرار');post({type:'madar-review',decision:d,ok:r.ok})};
+document.getElementById('ok').onclick=()=>review('approve');document.getElementById('no').onclick=()=>review('reject');
+</script></body></html>"""
+
+
+@app.get("/player/{media_id}")
+async def player_page(media_id: str, exp: int = 0, sig: str = ""):
+    from fastapi.responses import HTMLResponse
+    if not re.fullmatch(r"vid_[A-Za-z0-9]+", media_id):
+        raise HTTPException(status_code=404, detail="not found")
+    expected = keyed_hash(f"media:{media_id}.{exp}")[:32]
+    if exp < now() or not hmac.compare_digest(sig, expected):
+        raise HTTPException(status_code=403, detail="link expired")
+    q = f"exp={exp}&sig={sig}"
+    html = (PLAYER_HTML.replace("__SRC__", f"/api/media/{media_id}.mp4?{q}")
+            .replace("__DL__", f"/api/media/{media_id}.mp4?{q}&download=1")
+            .replace("__REV__", f"/api/media/{media_id}/review?{q}"))
+    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+
+class ReviewIn(BaseModel):
+    decision: str = Field(pattern="^(approve|reject)$")
+
+
+@app.post("/api/media/{media_id}/review")
+async def media_review(media_id: str, body: ReviewIn, exp: int = 0, sig: str = ""):
+    if not re.fullmatch(r"vid_[A-Za-z0-9]+", media_id):
+        raise HTTPException(status_code=404, detail="not found")
+    if exp < now() or not hmac.compare_digest(sig, keyed_hash(f"media:{media_id}.{exp}")[:32]):
+        raise HTTPException(status_code=403, detail="link expired")
+    path = os.path.join(MEDIA_DIR, media_id + ".json")
+    with open(path, "w") as f:
+        json.dump({"review": "approved" if body.decision == "approve" else "rejected", "at": now()}, f)
+    return {"ok": True, "review": "approved" if body.decision == "approve" else "rejected", "published": False}
+
+
+@app.get("/api/capabilities")
+async def capabilities_view():
+    caps = madar_gen.capabilities() if madar_gen else {"ready": False, "needs": []}
+    return {"video_generation": caps, "server_browser": bool(_mb and LIVE_BROWSER),
+            "publishing": {"connected": False, "why": "no official TikTok/YouTube API credentials are connected; publishing is refused until they are and the video is approved"}}
+
+
+class PublishIn(BaseModel):
+    platform: str = Field(max_length=30)
+
+
+@app.post("/api/media/{media_id}/publish")
+async def media_publish(media_id: str, body: PublishIn, user: dict = Depends(current_user)):
+    if not re.fullmatch(r"vid_[A-Za-z0-9]+", media_id):
+        raise HTTPException(status_code=404, detail="not found")
+    rv = os.path.join(MEDIA_DIR, media_id + ".json")
+    approved = os.path.exists(rv) and json.load(open(rv)).get("review") == "approved"
+    if not approved:
+        return JSONResponse(status_code=409, content={"ok": False, "why": "the video was not reviewed and approved by you yet", "needs": "open it full-screen and approve it"})
+    return JSONResponse(status_code=501, content={"ok": False, "why": f"publishing to {body.platform} is not connected: no official API credentials or proven logged-in session",
+                                                  "needs": "connect the platform's official API or log in through the live browser; a post is only reported after it is verified visible"})
 
 
 class VideoCreateIn(BaseModel):
@@ -6454,6 +6614,118 @@ async def browser_step(body: BrowserStepIn, user: dict = Depends(current_user)):
                          previous_evidence=why_prev)}
 
 
+# ----------------------- Live server-side browser ----------------------------
+try:
+    import madar_browser as _mb
+    LIVE_BROWSER = os.environ.get("MADAR_SERVER_BROWSER", "1") != "0"
+except Exception:  # playwright not installed
+    _mb = None
+    LIVE_BROWSER = False
+LIVE_SESSIONS: dict[str, Any] = {}
+
+
+def is_private_url(url: str) -> bool:
+    import ipaddress, socket
+    from urllib.parse import urlparse
+    host = urlparse(url).hostname or ""
+    if not host or host in ("localhost",) or host.endswith((".local", ".internal", ".localhost")):
+        return True
+    try:
+        for info in socket.getaddrinfo(host, None):
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def live_session(user_id: str):
+    sess = LIVE_SESSIONS.get(user_id)
+    if not sess:
+        os.makedirs(os.path.join(DATA_DIR, "browser"), exist_ok=True)
+        sess = _mb.Session(user_id, os.path.join(DATA_DIR, "browser"))
+        LIVE_SESSIONS[user_id] = sess
+    return sess
+
+
+async def start_live_browser(user: dict, conv_id: str, goal: str, url: str) -> dict:
+    if not (_mb and LIVE_BROWSER):
+        return {"ok": False, "why": "the server browser is not installed on this deployment"}
+    sess = live_session(user["id"])
+    if sess.task and not sess.task.done():
+        return {"ok": False, "why": "a browser task is already running in your one live session; stop it first or wait"}
+    sess.events.clear()
+
+    async def step_fn(body: dict) -> dict:
+        res = await browser_step(BrowserStepIn(**body), user)
+        if isinstance(res, JSONResponse):
+            return {"status": "error", "reason": (json.loads(res.body or b"{}").get("why") or "provider error")}
+        return res
+
+    def approval_getter() -> Optional[str]:
+        row = db.one("SELECT status FROM approvals WHERE user_id=? AND action='browser_final' ORDER BY created_at DESC LIMIT 1", (user["id"],))
+        return row["status"] if row else None
+
+    sess.resume.set()
+    sess.task = asyncio.create_task(_mb.run_goal(sess, step_fn, goal, url, conv_id, approval_getter))
+    return {"ok": True}
+
+
+class LiveOpenIn(BaseModel):
+    conversation_id: str = Field(max_length=64)
+    goal: str = Field(max_length=1000)
+    url: str = Field(default="https://www.google.com", max_length=500)
+
+
+@app.post("/api/browser/live/open")
+async def live_open(body: LiveOpenIn, user: dict = Depends(current_user)):
+    if not db.one("SELECT id FROM conversations WHERE id=? AND user_id=?", (body.conversation_id, user["id"])):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    if check_harm(body.goal) or not re.match(r"https?://", body.url) or is_private_url(body.url):
+        raise HTTPException(status_code=400, detail="that address or request is not allowed")
+    res = await start_live_browser(user, body.conversation_id, body.goal, body.url)
+    if not res["ok"]:
+        return JSONResponse(status_code=409, content=res)
+    return {"ok": True, "status_url": "/api/browser/live"}
+
+
+@app.get("/api/browser/live")
+async def live_view(user: dict = Depends(current_user)):
+    sess = LIVE_SESSIONS.get(user["id"])
+    if not sess:
+        return {"session_open": False, "status": "idle", "events": []}
+    return await sess.view()
+
+
+@app.get("/api/browser/live/screenshot")
+async def live_shot(user: dict = Depends(current_user)):
+    from fastapi.responses import Response
+    sess = LIVE_SESSIONS.get(user["id"])
+    data = await sess.screenshot() if sess else None
+    if not data:
+        raise HTTPException(status_code=404, detail="no browser page is open")
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/browser/live/{cmd}")
+async def live_control(cmd: str, user: dict = Depends(current_user)):
+    sess = LIVE_SESSIONS.get(user["id"])
+    if not sess:
+        raise HTTPException(status_code=404, detail="no browser session")
+    if cmd == "pause":
+        sess.resume.clear(); sess.status = "paused"; sess.log("pause", "paused by the user")
+    elif cmd == "resume":
+        sess.resume.set(); sess.status = "running"; sess.log("resume", "resumed; the page will be re-read before the next step")
+    elif cmd == "stop":
+        sess.stop_flag = True; sess.resume.set()
+    elif cmd == "close":
+        await sess.close()
+    else:
+        raise HTTPException(status_code=404, detail="unknown command")
+    return await sess.view()
+
+
 # ----------------------------- Chat ----------------------------------------
 
 
@@ -6569,6 +6841,12 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
         return build_response(ctx, message_id, reply)
 
     # Video specs: the user answered the spec question -> render the combined request.
+    if text and not raw_image and is_video_request(text):
+        gate_msg = video_generation_gate(text, ctx.lang)
+        if gate_msg:
+            ctx.record("video_generation", False, "generation services not connected", proves="not_connected")
+            message_id, reply = finalize_reply(ctx, gate_msg)
+            return build_response(ctx, message_id, reply)
     pending_req = pending_video_request(conv_id, user["id"]) if (text and not raw_image) else None
     if pending_req and not is_video_request(text):
         merged = pending_req + "\nUser's chosen specs: " + text
@@ -6587,6 +6865,24 @@ async def chat(body: ChatIn, user: dict = Depends(current_user)):
     link_target = resolve_link_target(text) if (text and LINK_INTENT_RE.search(text)) else None
     link_platform_key = link_target["platform"] if link_target and link_target.get("platform") else None
     browser_spec = parse_browser_request(text) if text and not raw_image and not is_video_request(text) else None
+    if browser_spec and not link_target and _mb and LIVE_BROWSER:
+        start_url = browser_spec["url"]
+        engine_note = ""
+        if "google.com" in start_url:
+            start_url = "https://duckduckgo.com/"
+            engine_note = " (استخدمت DuckDuckGo بدل جوجل لأن جوجل بيعرض اختبار «أنت روبوت» للمتصفحات الآلية)" if ctx.lang == "ar" else " (I use DuckDuckGo because Google shows robot checks to automated browsers)"
+        started = await start_live_browser(user, conv_id, text, start_url)
+        ctx.record("open_browser", started["ok"], ("live server browser started on " + start_url) if started["ok"] else started["why"], proves="live_browser_started" if started["ok"] else "")
+        if started["ok"]:
+            reply = (f"بدأت جلسة المتصفح على {start_url.split('//')[1].strip('/')}{engine_note}. بتنفذ الخطوات واحدة واحدة وبتتحقق من كل خطوة من الصفحة نفسها، وحالتها الحقيقية في شاشة المتابعة. هبعتلك النتيجة هنا أول ما تتأكد."
+                     if ctx.lang == "ar" else
+                     f"Browser session started on {start_url.split('//')[1].strip('/')}{engine_note}. It runs step by step and verifies each step against the page itself; the live status is on the follow screen. I will post the result here once it is verified.")
+        else:
+            reply = ("ما قدرتش أفتح جلسة المتصفح: " + started["why"]) if ctx.lang == "ar" else ("I could not open the browser session: " + started["why"])
+        message_id, reply = finalize_reply(ctx, reply)
+        resp = build_response(ctx, message_id, reply)
+        resp["live_browser"] = {"status_url": "/api/browser/live", "screenshot_url": "/api/browser/live/screenshot", "started": started["ok"]}
+        return resp
     if browser_spec and not link_target:
         card = make_general_browser_card(user["id"], conv_id, browser_spec, ctx.lang)
         card["submit_url"] = f"/api/cards/{card['id']}/submit"
