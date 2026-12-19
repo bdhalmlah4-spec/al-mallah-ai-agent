@@ -47,3 +47,9 @@ Run against the local server (same code as deployed) with `tests/`. Model: deeps
 - Browser fix: repeated "could not choose a safe step" no longer loops silently; failed-list is reset after 3 and the task stops honestly after 6.
 - `/api/agent/lessons` now returns improvement proposals (status "proposal"); nothing is applied automatically.
 - NOT done (blocked, not failing): real video generation and Egyptian voice (owner declined the key form twice), TikTok login/publish (needs the owner's own login via the viewer and an approved posting path), in-chat embedding (app not in this repo).
+
+## Round 5: TikTok official connector (MOCK-ONLY)
+- `madar_tiktok.py`: Login Kit OAuth, Content Posting API (creator_info, FILE_UPLOAD init + upload, status fetch), visibility check against `/v2/video/list/`. Endpoints: `/api/tiktok/status|connect|callback`, `/api/media/{id}/publish/confirm|verify`.
+- `tests/test_tiktok_mock.py` (11 checks pass) runs against `tests/mock_tiktok.py`. This proves our request flow and gates only: video approval is separate from publish confirmation, default privacy SELF_ONLY, "submitted" is never reported as published, "verified" only if the post id is in the account's own video list.
+- NOT TESTED: real TikTok OAuth, upload, publish, visibility. Needs TIKTOK_CLIENT_KEY/SECRET from an approved TikTok app (Content Posting API; unaudited apps can only post private) and the owner's own login. Without keys the endpoints answer 501 with the exact needs.
+- Owner declined the key form a 4th time; real video/voice remain untested too.

@@ -11,6 +11,7 @@ Run:  uvicorn server:app --host 0.0.0.0 --port 8000 --workers 1
 """
 from __future__ import annotations
 
+import html
 import asyncio
 import base64
 import hashlib
@@ -37,7 +38,7 @@ from urllib.parse import quote, unquote, urlencode, urlparse
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------------------
@@ -6258,11 +6259,59 @@ async def media_review(media_id: str, body: ReviewIn, exp: int = 0, sig: str = "
     return {"ok": True, "review": "approved" if body.decision == "approve" else "rejected", "published": False}
 
 
+try:
+    import madar_tiktok
+except Exception:  # pragma: no cover
+    madar_tiktok = None
+
+
+def _tt_redirect() -> str:
+    base = os.environ.get("MADAR_PUBLIC_URL") or ("https://" + os.environ.get("RAILWAY_PUBLIC_DOMAIN", "localhost"))
+    return base.rstrip("/") + "/api/tiktok/callback"
+
+
+@app.get("/api/tiktok/status")
+async def tiktok_status(user: dict = Depends(current_user)):
+    st = madar_tiktok.status() if madar_tiktok else {"configured": False}
+    out = {**st, "connected": False, "verified_publishing": False}
+    if st.get("configured"):
+        tok = await madar_tiktok.access_token(DATA_DIR, user["id"])
+        if tok:
+            info = await madar_tiktok.user_info(tok)
+            out.update(connected=True, account=info.get("display_name") or info.get("username"))
+    return out
+
+
+@app.post("/api/tiktok/connect")
+async def tiktok_connect(user: dict = Depends(current_user)):
+    if not (madar_tiktok and madar_tiktok.configured()):
+        return JSONResponse(status_code=501, content={"ok": False, **(madar_tiktok.status() if madar_tiktok else {})})
+    state = secrets.token_urlsafe(24)
+    db.execute("DELETE FROM oauth_pending WHERE expires_at < ?", (now(),))
+    db.execute("INSERT OR REPLACE INTO oauth_pending (state_hash, provider, user_id, created_at, expires_at) VALUES (?,?,?,?,?)",
+               (keyed_hash("oauth_state:" + state), "tiktok", user["id"], now(), now() + 600))
+    return {"ok": True, "url": madar_tiktok.authorize_url(state, _tt_redirect()), "note": "open this in the browser and approve on tiktok.com yourself"}
+
+
+@app.get("/api/tiktok/callback")
+async def tiktok_callback(code: str = "", state: str = "", error: str = ""):
+    pending = db.one("SELECT * FROM oauth_pending WHERE state_hash=? AND provider='tiktok'", (keyed_hash("oauth_state:" + state),))
+    if error or not code or not pending or pending["expires_at"] < now():
+        return HTMLResponse("<h3>TikTok connection failed or expired. Try again from the app.</h3>", status_code=400)
+    try:
+        tok = await madar_tiktok.exchange_code(code, _tt_redirect())
+    except Exception as e:
+        return HTMLResponse(f"<h3>TikTok connection failed: {html.escape(str(e))}</h3>", status_code=400)
+    db.execute("DELETE FROM oauth_pending WHERE state_hash=?", (pending["state_hash"],))
+    madar_tiktok.save_tokens(DATA_DIR, pending["user_id"], tok)
+    return HTMLResponse("<h3>TikTok connected. You can return to MADAR.</h3>")
+
+
 @app.get("/api/capabilities")
 async def capabilities_view():
     caps = madar_gen.capabilities() if madar_gen else {"ready": False, "needs": []}
     return {"video_generation": caps, "server_browser": bool(_mb and LIVE_BROWSER),
-            "publishing": {"connected": False, "why": "no official TikTok/YouTube API credentials are connected; publishing is refused until they are and the video is approved"}}
+            "publishing": {"connected": False, "tiktok": (madar_tiktok.status() if madar_tiktok else {"configured": False}), "why": "publishing is refused until the official API is connected, the video is approved, and the post is verified visible"}}
 
 
 class PublishIn(BaseModel):
@@ -6277,8 +6326,55 @@ async def media_publish(media_id: str, body: PublishIn, user: dict = Depends(cur
     approved = os.path.exists(rv) and json.load(open(rv)).get("review") == "approved"
     if not approved:
         return JSONResponse(status_code=409, content={"ok": False, "why": "the video was not reviewed and approved by you yet", "needs": "open it full-screen and approve it"})
+    if body.platform.lower() == "tiktok" and madar_tiktok and madar_tiktok.configured():
+        tok = await madar_tiktok.access_token(DATA_DIR, user["id"])
+        if not tok:
+            return JSONResponse(status_code=428, content={"ok": False, "why": "TikTok account not connected", "needs": "POST /api/tiktok/connect and approve on tiktok.com yourself"})
+        meta = json.load(open(rv))
+        if not meta.get("publish_approved"):
+            return JSONResponse(status_code=409, content={"ok": False, "why": "approving the video is not approving publishing; confirm with confirm_publish", "needs": "POST /api/media/{id}/publish/confirm"})
+        info = await madar_tiktok.creator_info(tok)
+        privacy = "SELF_ONLY" if "SELF_ONLY" in (info.get("privacy_level_options") or []) else (info.get("privacy_level_options") or ["SELF_ONLY"])[0]
+        try:
+            res = await madar_tiktok.post_video(tok, os.path.join(MEDIA_DIR, media_id + ".mp4"), meta.get("title", "MADAR"), privacy)
+        except Exception as e:
+            return JSONResponse(status_code=502, content={"ok": False, "why": str(e)})
+        meta.update(publish_id=res["publish_id"], publish_state="submitted")
+        json.dump(meta, open(rv, "w"))
+        return {"ok": True, "state": "submitted", "publish_id": res["publish_id"], "privacy": privacy,
+                "note": "submitted is not published: call GET /api/media/{id}/publish/verify until it is verified visible"}
     return JSONResponse(status_code=501, content={"ok": False, "why": f"publishing to {body.platform} is not connected: no official API credentials or proven logged-in session",
                                                   "needs": "connect the platform's official API or log in through the live browser; a post is only reported after it is verified visible"})
+
+
+@app.post("/api/media/{media_id}/publish/confirm")
+async def media_publish_confirm(media_id: str, user: dict = Depends(current_user)):
+    """The owner's explicit approval to post publicly on his account (separate from approving the video itself)."""
+    if not re.fullmatch(r"vid_[A-Za-z0-9]+", media_id):
+        raise HTTPException(status_code=404, detail="not found")
+    rv = os.path.join(MEDIA_DIR, media_id + ".json")
+    if not os.path.exists(rv) or json.load(open(rv)).get("review") != "approved":
+        return JSONResponse(status_code=409, content={"ok": False, "why": "review and approve the video first"})
+    meta = json.load(open(rv)); meta["publish_approved"] = True; json.dump(meta, open(rv, "w"))
+    return {"ok": True}
+
+
+@app.get("/api/media/{media_id}/publish/verify")
+async def media_publish_verify(media_id: str, user: dict = Depends(current_user)):
+    if not re.fullmatch(r"vid_[A-Za-z0-9]+", media_id):
+        raise HTTPException(status_code=404, detail="not found")
+    rv = os.path.join(MEDIA_DIR, media_id + ".json")
+    meta = json.load(open(rv)) if os.path.exists(rv) else {}
+    if not meta.get("publish_id"):
+        return {"ok": False, "verified": False, "why": "nothing was submitted"}
+    tok = await madar_tiktok.access_token(DATA_DIR, user["id"])
+    st = await madar_tiktok.publish_status(tok, meta["publish_id"])
+    ids = st.get("publicaly_available_post_id") or st.get("publicly_available_post_id") or []
+    found = await madar_tiktok.find_in_account(tok, ids) if ids else None
+    if found:
+        meta.update(publish_state="verified_visible", share_url=found.get("share_url")); json.dump(meta, open(rv, "w"))
+    return {"ok": True, "api_status": st.get("status"), "verified": bool(found), "share_url": (found or {}).get("share_url"),
+            "note": "verified only when the post appears in the account's own video list"}
 
 
 class VideoCreateIn(BaseModel):
