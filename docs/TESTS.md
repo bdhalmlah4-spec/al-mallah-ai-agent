@@ -26,3 +26,8 @@ Run against the local server (same code as deployed) with `tests/`. Model: deeps
 - Generation pipeline (`madar_gen.py`): proven ONLY against mock fal/Azure servers (`tests/test_gen_mock.py`): scene clip + voice fitted, concatenated, probed (9.9 s, 540x960, audio present). Real generation quality: NOT TESTED, the owner did not provide keys.
 - Player: `/player/{id}` full-screen page with controls, close, download with a visible confirmation, approve/reject; HTTP Range (206) works; download is an attachment; publish is refused before approval (409) and refused after approval because no platform is connected (501). The app must open `player_url` full-screen; the app is not in this repo.
 - Live browser: one server-side Chromium session per user (`madar_browser.py`, `/api/browser/live*`). Test on real ar.wikipedia.org: 2 acted steps, answer quoted from the page (10,331,624), screenshot served. Account state is reported only from page evidence (unknown when nothing proves it). TikTok login/publish: NOT TESTED.
+
+### Production results (commit 72f798b9, Railway)
+- Browser on ar.wikipedia.org in the server's own Chromium: done, answer quoted from the page. Weakness seen: one typing step was not verified and the agent spent 8 "wait" re-reads before navigating to the search URL; it then completed correctly.
+- Video request with no keys: honest not-connected reply, no task, no media. "Slides" request: delivered, labelled slides, no voice. Player page, Range 206, attachment download, review gate (409 before approval), publish 501 after approval: all as designed.
+- Background task finished while the client was disconnected for 120 s; listed in /api/notifications.
