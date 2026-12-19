@@ -6549,9 +6549,20 @@ async def browser_step(body: BrowserStepIn, user: dict = Depends(current_user)):
         break
     if not decision:
         state["attempts"] += 1
+        state["no_decision"] = state.get("no_decision", 0) + 1
+        if state["no_decision"] == 3:
+            state["failed"] = []  # every proposal matched an old failure: allow a fresh approach (e.g. navigate by URL)
+        if state["no_decision"] >= 6:
+            state["status"] = "stopped"
+            report = ("وقفت: ما لقيتش خطوة جديدة آمنة بعد عدة محاولات لقراءة الصفحة. الصفحة الحالية: " + str(snap.get("title") or snap.get("url"))
+                      if lang == "ar" else "Stopped: no new safe step after several re-reads. Current page: " + str(snap.get("title") or snap.get("url")))
+            _save_goal_state(user["id"], conv_id, state)
+            _post_assistant(user["id"], conv_id, report, [{"name": "browser_task", "ok": False, "detail": "no safe step"}])
+            return {"status": "stopped", **_step_view(state, snap, reason=report)}
         _save_goal_state(user["id"], conv_id, state)
         return {"status": "act", "action": {"action_id": new_id("act"), "action": "wait", "arg": "", "expect": ""},
                 **_step_view(state, snap, reason="could not choose a safe new action; re-reading the page")}
+    state["no_decision"] = 0
     action = str(decision["action"])
     arg = str(decision.get("arg", ""))[:200]
 
@@ -6772,6 +6783,35 @@ async def live_input(body: LiveInputIn, user: dict = Depends(current_user)):
     return res if res["ok"] else JSONResponse(status_code=409, content=res)
 
 
+SKILL_REGISTRY = [
+    {"name": "browser", "description": "Read pages, click, type, scroll, navigate, verify each action, detect login state and CAPTCHA",
+     "tools": ["madar_browser", "/api/browser/step"], "inputs": "goal + start url", "outputs": "answer quoted from the page + evidence",
+     "permissions": "final actions need approval; secrets typed only by the user", "selftest": "browser"},
+    {"name": "video_honesty", "description": "Refuse to call slides generated video; list exactly which services are missing",
+     "tools": ["madar_gen"], "inputs": "video request", "outputs": "video or plain not-connected message", "permissions": "no publishing", "selftest": "video_honesty"},
+    {"name": "approvals", "description": "Gate send/publish/buy/delete behind explicit approval",
+     "tools": ["approvals table"], "inputs": "action text", "outputs": "needs_approval", "permissions": "owner decides", "selftest": "approvals"},
+]
+
+
+@app.post("/api/agent/skills/selftest")
+async def skills_selftest(user: dict = Depends(current_user)):
+    import madar_selftest as st
+    if not _mb:
+        raise HTTPException(status_code=503, detail="playwright not installed")
+    results = [await st.browser_skill(verify_browser_action, page_signature, lambda d: _clean_snapshot(BrowserSnapshotIn(**d))), st.gate_skill(__import__("sys").modules[__name__]),
+               st.approval_skill(__import__("sys").modules[__name__])]
+    return st.save(DATA_DIR, results)
+
+
+@app.get("/api/agent/skills")
+async def skills_list(user: dict = Depends(current_user)):
+    path = os.path.join(DATA_DIR, "selftest.json")
+    last = json.load(open(path)) if os.path.exists(path) else None
+    return {"skills": SKILL_REGISTRY, "last_selftest": last,
+            "policy": "a failing self-test blocks proposing that skill as ready; changes to production code need your approval"}
+
+
 @app.get("/api/agent/lessons")
 async def agent_lessons(user: dict = Depends(current_user)):
     """Failure log summary. Suggestions only; nothing changes production code without the owner's approval."""
@@ -6782,7 +6822,15 @@ async def agent_lessons(user: dict = Depends(current_user)):
     by: dict[str, int] = {}
     for r in rows:
         by[r.get("reason", "")[:80]] = by.get(r.get("reason", "")[:80], 0) + 1
-    return {"failures": len(rows), "top_reasons": sorted(by.items(), key=lambda x: -x[1])[:5], "recent": rows[-5:],
+    suggestions = []
+    for reason, n in sorted(by.items(), key=lambda x: -x[1])[:5]:
+        if re.search(r"captcha|human", reason, re.I):
+            suggestions.append({"for": reason, "count": n, "proposal": "keep CAPTCHA hand-off; consider the site's official API for this task", "status": "proposal"})
+        elif re.search(r"no safe|re-read|limit", reason, re.I):
+            suggestions.append({"for": reason, "count": n, "proposal": "add a site-specific search URL pattern or a skill for this site, then re-run skill self-tests", "status": "proposal"})
+        else:
+            suggestions.append({"for": reason, "count": n, "proposal": "investigate the recorded step, add a regression check to the skill self-tests", "status": "proposal"})
+    return {"failures": len(rows), "top_reasons": sorted(by.items(), key=lambda x: -x[1])[:5], "recent": rows[-5:], "suggestions": suggestions,
             "policy": "suggestions only: changes need tests, a backup and the owner's approval"}
 
 

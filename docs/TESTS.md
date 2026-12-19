@@ -40,3 +40,10 @@ Run against the local server (same code as deployed) with `tests/`. Model: deeps
 
 ### Round 3 production (commit 97f61ea7)
 - en.wikipedia.org/wiki/Cairo: pause, takeover, real scroll input, hand-back, then the agent re-read the page, acted and verified, and finished with the answer (9,801,536, from the infobox). Viewer page and lessons endpoint return 200; email login still 200.
+
+## Round 4: skills registry, self-tests, learning loop
+- `madar_selftest.py` + `POST /api/agent/skills/selftest`, `GET /api/agent/skills`: 16 deterministic checks (no LLM): read page (title, headings, fields, buttons, links, popups), click, type, scroll, navigate, missing element is a failure, unchanged page is not success, login state from evidence, CAPTCHA detection, video honesty gate, approval wording. All pass locally.
+- A self-test bug was found and fixed in the test itself (snapshots must be cleaned like production before verification).
+- Browser fix: repeated "could not choose a safe step" no longer loops silently; failed-list is reset after 3 and the task stops honestly after 6.
+- `/api/agent/lessons` now returns improvement proposals (status "proposal"); nothing is applied automatically.
+- NOT done (blocked, not failing): real video generation and Egyptian voice (owner declined the key form twice), TikTok login/publish (needs the owner's own login via the viewer and an approved posting path), in-chat embedding (app not in this repo).
