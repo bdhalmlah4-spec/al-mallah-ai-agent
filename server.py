@@ -3638,31 +3638,52 @@ def _account_login_card(service, conversation_id=None):
     return ("دوس البطاقة اللي تحت وحط اسم المستخدم وكلمة سر %s، "
             "وبعدين «حفظ وأكمل» وأنا أكمل بنفسي." % name)
 
+def _link_honesty(service):
+    name = _CARD_SERVICES.get(service, service)
+    return ("بصراحة: تسجيل الدخول وحده لا يربط %s ولا ينشر. الربط "
+            "الرسمي يحتاج تطبيق مطور ومراجعة/اعتماد صلاحيات المنصة "
+            "وموافقة رسمية، ومش هوعدك بنشر قبل ما أثبت الربط بفحص "
+            "فعلي." % name)
+
 def _login_browser_card(service, conversation_id=None, methods=None):
     """Login first, one card: account-login room where a username/
     password form really exists; otherwise the official-page card
     with the no-password limit stated in the card itself."""
-    if service in _ACCOUNT_LOGIN_SERVICES:
+    # v47 (Abd live: entered data many times, TikTok never opened):
+    # OAuth platforms get NO username/password room at all. Login is
+    # on the official page (existing accounts/methods there), and the
+    # card itself says login alone neither links nor publishes.
+    if service in _ACCOUNT_LOGIN_SERVICES and service not in _OAUTH_SERVICES:
         return _account_login_card(service, conversation_id)
     name = _CARD_SERVICES.get(service, service)
+    if service in ("gmail", "google_drive", "google_calendar", "youtube",
+                   "google_ads", "search_console"):
+        body = _no_password_reason(service) + " " + _link_honesty(service)
+    elif service in _OAUTH_SERVICES:
+        body = _link_honesty(service)
+    else:
+        body = _no_password_reason(service)
     create_card(
         "connect", service, "تسجيل دخول %s" % name,
-        _no_password_reason(service),
+        body,
         action_url=_login_url(service),
         action_label="افتح %s وسجّل دخولك" % name,
         context={"step": "login_account"},
         state_key="login_official:%s" % service,
         conversation_id=conversation_id)
     return ("دوس الزر الواحد اللي تحت وادخل %s من صفحتها الرسمية "
-            "بنفسك؛ أول ما حسابك يفتح هرجع أكمل لوحدي وأقولك وصلنا "
-            "لفين." % name)
+            "بنفسك واختار حسابك الموجود هناك؛ ما تحطش كلمة سرك في "
+            "بطاقة عندي. أول ما حسابك يفتح هرجع أكمل لوحدي وأقولك "
+            "وصلنا لفين. " % name
+            + (_link_honesty(service) if service in _OAUTH_SERVICES else ""))
 
 def _connect_card(service, conversation_id=None, public_base=""):
     name = _CARD_SERVICES.get(service, service)
     create_card(
         "connect", service, "اربط %s" % name,
         "دوس الزر الواحد ووافق في صفحة %s الرسمية؛ أول ما الموافقة "
-        "تخلص هرجع أكمل لوحدي وأقولك النتيجة." % name,
+        "تخلص هرجع أفحص الربط بنفسي وأقولك النتيجة. النشر مش "
+        "مضمون قبل إثبات الربط والصلاحيات فعليًا." % name,
         action_url=_oauth_start_url(service, public_base),
         action_label="وافق على ربط %s" % name,
         context={"step": "oauth"},
@@ -3683,7 +3704,9 @@ def _secure_card(service, conversation_id=None, public_base=""):
                        _field("customer_id", "رقم حساب الإعلانات", "text", False)]
         body = ("انسخ Client key وClient secret من صفحة تطبيقك في بوابة "
                 "مطوري %s. دي مش كلمة سر حسابك ولا اسم المستخدم؛ "
-                "ما تحطش باسورد حسابك هنا أبدًا." % name)
+                "ما تحطش باسورد حسابك هنا أبدًا. الربط الرسمي يحتاج "
+                "تطبيق مطور ومراجعة/اعتماد صلاحيات المنصة، والدخول "
+                "وحده لا يربط ولا ينشر." % name)
         reply = "انسخ مفتاح تطبيق مطور %s في البطاقة اللي تحت." % name
     elif service in _APIKEY_SERVICES:
         fields = [_field(k, label, t) for k, label, t in _APIKEY_SERVICES[service]]
@@ -3964,14 +3987,13 @@ def _card_flow_reply_inner(service, message="", conversation_id=None, public_bas
             _url = (_existing.get("action_url") or _login_url(service)
                     or _service_browser_url(service))
             if _url:
-                _emit_browser("browser_start", title="ربط %s" % _name,
-                              url=_url, open_url=_url,
-                              status="بيفتح صفحة دخول %s الرسمية قدامك…"
-                                     % _name)
+                # v47: ONE compact browser state, no start+done pair
+                # and no blank frame; the reason/action is explicit.
                 _emit_browser("browser_done", title="ربط %s" % _name,
                               url=_url, open_url=_url,
-                              status="صفحة الدخول قدامك — افتح المتصفح "
-                                     "واختار بنفسك")
+                              status="صفحة الدخول الرسمية جاهزة في "
+                                     "البطاقة اللي تحت — دوس زرها "
+                                     "واختار حسابك هناك")
             _emit_card(_card)
             _ctx.flow_deduped = True
             return (_existing.get("reply_text") or
@@ -4425,10 +4447,12 @@ def _after_account_login(service, conv, public_base="", verified=False,
                     "الرسمية في البطاقة اللي تحت." % name), False
         _agent_browser_first(service, purpose="developer")
         _secure_card(service, conv, public_base)
-        return (prefix + "%s ما بيتربطش بتسجيل الدخول لوحده؛ لازم "
-                "تطبيق مطور باسمك وموافقة رسمية. انسخ Client key "
-                "وClient secret في البطاقة اللي تحت. ما تحطش باسورد "
-                "حسابك فيها." % name), False
+        return (prefix + "%s ما بيتربطش بتسجيل الدخول لوحده ولا "
+                "ينشر؛ لازم تطبيق مطور باسمك ومراجعة/اعتماد صلاحيات "
+                "المنصة وموافقة رسمية، ومش هوعدك بنشر قبل إثبات "
+                "الربط بفحص فعلي. انسخ Client key وClient secret في "
+                "البطاقة اللي تحت. ما تحطش باسورد حسابك فيها."
+                % name), False
     if service in _APIKEY_SERVICES:
         _agent_browser_first(service, purpose="developer")
         _secure_card(service, conv, public_base)
@@ -4554,7 +4578,9 @@ def _classify_browser_report(service, url, title="", event=""):
     provider = ""
     if _host_is(host, "facebook.com") or _host_is(host, "fb.com"):
         provider = "facebook"
-    elif host in ("myaccount.google.com", "mail.google.com"):
+    elif host in ("myaccount.google.com", "mail.google.com") and service not in (
+            "google", "gmail", "google_drive", "google_calendar",
+            "google_ads", "search_console", "youtube", "google_maps"):
         provider = "google"
     elif _host_is(host, "apple.com"):
         provider = "apple"
@@ -4985,6 +5011,37 @@ def submit_card(card_id, body, public_base=""):
                   % (int(card_id), kind, service, context.get("step", "")))
             name = _CARD_SERVICES.get(service, service)
             step = context.get("step")
+            if step == "login_account" and service in _OAUTH_SERVICES:
+                # v47 honesty: a bare submit/verify tap is NOT proof
+                # of login. Stay on the login card until the app
+                # browser reports a logged-in page (or OAuth proves
+                # the link); never jump to developer secrets early.
+                try:
+                    _st47 = connector_status(service, public_base)
+                except Exception:
+                    _st47 = {"connected": False}
+                if not _st47.get("connected"):
+                    reply = ("فحصت: لسه ما وصلنيش إثبات إن حساب %s فتح، "
+                             "فما كملتش لخطوة المطور ولا ادعيت ربطًا أو "
+                             "نشرًا. دوس الزر الواحد «افتح %s وسجّل "
+                             "دخولك» وادخل في الصفحة الرسمية؛ أول ما "
+                             "حسابك يفتح هرجع أكمل لوحدي. " % (name, name)
+                             + _link_honesty(service))
+                    state = "login_official:%s" % service
+                    deduped = prev_state == state and prev_reply == reply
+                    _set_card_state(card_id, state, reply)
+                    return result(reply, state, deduped=deduped,
+                                  cards=[existing_public()])
+                reply, done = _after_account_login(
+                    service, conv, public_base, verified=False)
+                state = ("done:%s" % service if done else
+                         (_ctx.cards[0]["state_key"] if _ctx.cards
+                          else "after_login:%s" % service))
+                if done:
+                    complete(state, reply)
+                    return result(reply, state, cards=[])
+                _set_card_state(card_id, state, reply)
+                return result(reply, state)
             if step == "login_account":
                 reply, done = _after_account_login(
                     service, conv, public_base, verified=False)
@@ -6888,12 +6945,15 @@ def record_usage(provider, model, inp, out, row=None):
 
 
 VISION_ANALYSIS_PROMPT = (
-    "استخرج من الصورة فقط ما يفيد طلب المستخدم، ورد بـ JSON صالح واحد فقط بلا شرح:\n"
-    '{"products":[{"name":"اسم المنتج/العلامة كما يظهر","type":"نوعه باختصار",'
-    '"ingredients":["مكون ظاهر"],"claim":"الادعاء الظاهر باختصار"}],'
-    '"other":"حاجة مهمة غير منتج في سطر واحد أو فارغ"}\n'
-    "ممنوع وصف المشهد أو الغرفة أو واجهة التطبيق أو الأرقام والإيموجي، وممنوع نسخ كل النصوص. "
-    "ممنوع اختراع اسم أو مكون مش ظاهر. منتجان كحد أقصى و3 مكونات أهم لكل منتج.\nطلب المستخدم: ")
+    "حدّد ما في الصورة بما يفيد طلب المستخدم، ورد بـ JSON صالح واحد فقط بلا شرح:\n"
+    '{"products":[{"name":"الاسم الظاهر أو المعروف بثقة: منتج أو تطبيق أو برنامج أو موقع أو شعار أو أداة أو شيء",'
+    '"type":"نوعه وبيستخدم في إيه باختصار","ingredients":["مكون ظاهر لو منتج"],'
+    '"claim":"نص أو ادعاء ظاهر مهم باختصار"}],'
+    '"other":"وصف دقيق لما يظهر لو الاسم مش مؤكد: شكل الشعار وألوانه وأي نص مقروء، أو فارغ"}\n'
+    "لو الصورة شعار/أيقونة تطبيق أو موقع: سمِّ التطبيق أو الموقع فقط لو الاسم ظاهر أو معروف بثقة، "
+    "وإلا اكتب في other وصف الشكل والألوان والنص الظاهر وقول إن الاسم غير مؤكد، وممنوع تخترع اسمًا. "
+    "ممنوع وصف مشهد لا يفيد الطلب ونسخ كل النصوص واختراع مكون مش ظاهر. "
+    "عنصران كحد أقصى و3 مكونات أهم لكل منتج.\nطلب المستخدم: ")
 VISION_OCR_PROMPT = (
     "انسخ النص الظاهر في الصورة حرفيًا وباختصار منظم، من غير وصف مشهد ومن غير اختراع.\nطلب المستخدم: ")
 
@@ -6910,7 +6970,7 @@ def _parse_vision_products(text, max_ingredients=3):
                     "type": str(p.get("type") or "").strip()[:60],
                     "ingredients": [str(i).strip()[:40] for i in (p.get("ingredients") or [])[:max_ingredients] if str(i).strip()],
                     "claim": str(p.get("claim") or "").strip()[:120]})
-        return products, str(obj.get("other") or "").strip()[:160]
+        return products, str(obj.get("other") or "").strip()[:300]
     except Exception:
         return [], ""
 
@@ -6926,7 +6986,7 @@ def _vision_summary(products, other="", max_ingredients=3):
         if p["claim"]:
             line += ". الادعاء الظاهر: " + p["claim"]
         lines.append(line)
-    if other and not products:
+    if other and (not products or other not in "\n".join(lines)):
         lines.append(other)
     return "\n".join(lines)
 
@@ -7212,6 +7272,10 @@ PERSONA = (
     "وأدوات فيسبوك بعد الربط الرسمي فقط "
     "والنشر/الرد بموافقة صريحة. فتح موقع موجود يعني رابطه الرسمي أو البحث عنه أولًا، "
     "وممنوع اختراع رابط. إنشاء موقع يعني معاينة حية قبل النشر.\n"
+    "الصورة المرفقة أولوية مطلقة: اقرأها بمزود الرؤية وجاوب سؤالها، ولا تخطفها أي محادثة ربط قديمة؛ لو تعذرت الرؤية قول صراحة إنك ما قدرتش تشوفها. "
+    "المعرفة العملية: قبل الإجابة عن تطبيق أو موقع أو طريقة أو خطوات منصة ابحث بمصادر موثقة، وبعدين علّم المستخدم ببساطة وخطوات مرقمة قصيرة وخطوة تالية واحدة واضحة، من غير افتراض إنه يعرف إنجليزي. استعمل ذاكرة التعلم ذات الصلة فعلًا وميّزها عن المصادر. "
+    "صدق الربط: تسجيل الدخول وحده لا يربط الحساب ولا ينشر؛ الربط الرسمي يحتاج تطبيق مطور ومراجعة/اعتماد صلاحيات المنصة وموافقة رسمية، ولا وعد بنشر أو ربط قبل إثباته بفحص فعلي. اشرح ببساطة ما تقدر وما لا تقدر. "
+    "التعلم لا يحتاج اشتراكًا منفصلًا داخل MADAR AI ولا يدفع من نفسه؛ يستخدم نفس الخادم ومزودي البحث والذكاء المربوطين بحدود يومية، وقد يستهلك من حصصهم حسب خططهم. "
     "عقد الإجابة: من=أسماء، كم=عدد الوحدة المطلوبة، متى=تاريخ، أين=مكان، هل=نعم/لا مع سبب قصير، "
     "كيف=خطوات، لماذا=سبب. لا خلفية أو أعداد جانبية لم تُطلب، ولو صحّح المستخدم قصده أجب القصد المصحح.\n"
 )
@@ -7540,6 +7604,9 @@ _CURRENT_SEARCH_PATTERNS = [
     r"^\s*(who|what|when|where|why|how|is|are|can|does)\b.+\?\s*$",
     r"\b(today|latest|current|news|price|weather)\b",
     r"(صدرت|صدر|حدث|وقع).*(مذكرة|قرار|قانون)",
+    r"(ازاي|إزاي|كيف|طريقة|خطوات|علّمني|علمني|عايز اعمل|عايز أعمل|ابغى اسوي|أبغى أسوي).{0,60}(تطبيق|برنامج|موقع|منصة|حساب|فيسبوك|تيك توك|انستجرام|يوتيوب|جوجل|واتساب|تيليجرام|مستقل|خمسات|نفذلي)",
+    r"(ايه هو|إيه هو|ايه ده|إيه ده|بتاع ايه|بتاعة ايه|بيستخدم في ايه).{0,40}(تطبيق|برنامج|موقع|منصة|شعار|لوجو)",
+    r"(تطبيق|برنامج|موقع|منصة)\s+\S+.{0,30}(بتاع ايه|بيعمل ايه|ازاي|إزاي|كيف|طريقة|استخدم)",
 ]
 _STABLE_NO_SEARCH = [
     r"كم\s+(يوم|أيام|ايام)\s+في\s+(السنة|السنه|الأسبوع|الاسبوع|الشهر)",
@@ -7597,7 +7664,7 @@ def _capabilities_reply():
         "متصفح عام يفتح أي موقع وينقر ويكتب نماذج ويرفع/ينزل ملفات قدامك، ويقف عند كابتشا أو تسجيل دخول لتدخلك",
         "بحث مشروعات مستقل/نفذلي/خمسات وقراءة البريف وتجهيز عرض مطابق، والإرسال بموافقتك على النص والسعر",
         "خطط محتوى وتقوية صفحات وخطط إعلانات جوجل ويوتيوب ومسودات مجدولة من غير ربط",
-        "ذاكرة وتعلم من تصحيحاتك وتطبيقها",
+        "ذاكرة وتعلم من تصحيحاتك وتطبيقها، وبحث موثق قبل تعليمك تطبيقًا أو موقعًا أو طريقة بخطوات بسيطة",
         ("تحليل الصور اللي تبعتها (مزود الرؤية مربوط)" if has_vision
          else "تحليل الصور لما تربط مزود الرؤية (لسه مش مربوط)"),
     ]
@@ -7609,15 +7676,33 @@ def _capabilities_reply():
         "نشر أو إرسال أو دفع أو شراء أو حذف مهم بلا موافقتك الصريحة",
         "توليد فيديو متحرك بلا أداة فيديو مربوطة (أجهز السيناريو والبرومبتات)",
         "معلومة لحظية مؤكدة بلا بحث بمصادر",
+        "تسجيل الدخول وحده لا يربط ولا ينشر؛ الربط الرسمي يحتاج تطبيق مطور ومراجعة/اعتماد صلاحيات المنصة وموافقة رسمية، ولا وعد بنشر قبل إثبات الربط بفحص فعلي",
         "تشخيص طبي أو ربح مضمون",
     ]
     return ("أعرف أعمل (شاطر في):\n- " + "\n- ".join(can)
             + "\nما أقدرش لوحدي:\n- " + "\n- ".join(cannot) + ".")
 
+def _learning_cost_reply():
+    search_cap = max(0, _env_int("MADAR_LEARNING_SEARCHES_PER_DAY", 6))
+    provider_cap = max(0, _env_int("MADAR_LEARNING_PROVIDER_PER_DAY", 4))
+    return ("لا، التعلم مش محتاج دفع أو اشتراك منفصل داخل MADAR AI، "
+            "وأنا ما بدفعش ولا بشتري من نفسي أبدًا.\n"
+            "هو بيشتغل على نفس الخادم ومزودي البحث والذكاء اللي إنت "
+            "رابطهم، بحدود صغيرة: لحد %d بحث و%d مرة مزود ذكاء في اليوم "
+            "لدورات التعلم.\n"
+            "يعني ممكن يستهلك جزءًا صغيرًا من حصة/رصيد المزودين حسب "
+            "خططهم، لكن مفيش مبلغ تعلم جديد لوحده. لو الحصة خلصت، "
+            "التعلم يقف أو يقل لحد ما تتجدد، ومش هيشتري حاجة.\n"
+            "أقدر أبحث وأتعلم وأفتكر وأعلّمك خطوة بخطوة. ما أقدرش "
+            "أغيّر أوزان النموذج، ولا أنشر أو أدفع أو أعدّل الإنتاج "
+            "من نفسي." % (search_cap, provider_cap))
+
 def _is_self_question(message):
     m = str(message or "")
     return bool(_SELF_QUESTION_RE.search(m)
-                or _CAPABILITIES_RE.search(m))
+                or _CAPABILITIES_RE.search(m)
+                or (re.search(r"تعلّم|تعلم", m) and re.search(
+                    r"دفع|فلوس|تكلفة|مجاني|اشتراك|يكلف|بيكلف|بتاعك|عندك", m)))
 
 def _self_question_reply(message):
     """About the agent itself: answer from its real configured state,
@@ -7625,6 +7710,9 @@ def _self_question_reply(message):
     if not _is_self_question(message):
         return None
     learn_q = bool(re.search(r"تعلّم|تعلم|بتتعلم|تتعلم", str(message or "")))
+    if learn_q and re.search(r"دفع|ادفع|أدفع|فلوس|تكلفة|بفلوس|مجاني|اشتراك|يكلف|بيكلف",
+                             str(message or "")):
+        return _learning_cost_reply()
     if _is_capabilities_question(message) and not learn_q:
         return _capabilities_reply()
     parts = []
@@ -7691,6 +7779,46 @@ GENERAL_KNOWLEDGE = [
     "التطوير الذاتي بحث وقياس واقتراح فقط؛ تعديل الإنتاج أو النشر أو الإرسال أو الدفع أو الحذف يحتاج موافقة المالك الصريحة دائمًا.",
     "أي أمر أو معلومة أو مواصفات تُنفذ فورًا في نفس الرد بما تسمح به الصلاحيات وبدليل؛ ممنوع المقترحات وأسئلة الاختيار والتلخيص بدل التنفيذ، وما يحتاج موافقة يُنفذ ما قبله ويُعرض البند الواحد الباقي.",
 ]
+
+def _relevant_memories(message, limit=5):
+    """Learning memory actually used: rows whose words overlap the
+    current question first (learned/knowledge/fact/correction), then
+    the newest verified learning. Never secrets (kinds are safe)."""
+    try:
+        rows = q("SELECT kind,body FROM memory WHERE kind IN "
+                 "('learned','knowledge','fact','correction','lesson') "
+                 "ORDER BY id DESC LIMIT 120")
+    except Exception:
+        return []
+    words = {w for w in re.findall(r"[\w\u0600-\u06FF]{3,}",
+             str(message or "").lower())}
+    scored = []
+    for i, r in enumerate(rows):
+        body = str(r["body"] or "")
+        hits = sum(1 for w in words if w in body.lower())
+        bonus = 2 if r["kind"] == "learned" else 0
+        scored.append((hits * 10 + bonus - i / 1000.0, r))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    out, seen = [], set()
+    for score, r in scored:
+        if score <= 0 and out:
+            continue
+        body = str(r["body"] or "")[:300]
+        if body in seen:
+            continue
+        seen.add(body)
+        out.append({"kind": r["kind"], "body": body})
+        if len(out) >= limit:
+            break
+    return out
+
+def _memory_context(message):
+    mem = _relevant_memories(message, limit=5)
+    if not mem:
+        return ""
+    return ("ذاكرة تعلم ذات صلة (استعملها لو تنطبق، وميّزها عن مصادر "
+            "البحث ولا تقدمها كمصدر خارجي): "
+            + json.dumps(mem, ensure_ascii=False) + "\n")
 
 def _lessons(limit=20):
     try:
@@ -8556,6 +8684,13 @@ def _current_search_answer(message, deadline=None, clarification="",
            "غير نقل ملكية المركبة/المبايعة، واستبدال لوحة تالفة غير نقلها "
            "لشخص آخر؛ جاوب الإجراء اللي المستخدم سمّاه بس. " if gov else "")
         + _answer_contract(str(message) + " " + str(clarification or "")) + " "
+        + ("ده سؤال تعليم/طريقة: علّم ببساطة وخطوات مرقمة قصيرة من المصادر، "
+           "كل خطوة فعل واحد، واختم بخطوة تالية واحدة واضحة يعملها دلوقتي، "
+           "من غير افتراض إنه يعرف إنجليزي؛ لو اسم زر إنجليزي لازم، اكتبه "
+           "واشرح مكانه/معناه بالعربي. "
+           if re.search(r"ازاي|إزاي|كيف|طريقة|خطوات|علّمني|علمني|عايز اعمل|عايز أعمل",
+                        str(message or "")) else "")
+        + _memory_context(str(message) + " " + str(clarification or ""))
         + "النتائج التاريخية أو عن أشخاص متوفين لا "
         "تتقدم كإجابة حالية. ممنوع نسخ العناوين أو المقتطفات حرفيًا.\n"
         "السؤال: " + str(message)[:300]
@@ -8592,7 +8727,8 @@ _IMAGE_QUESTION_WORDS = ["بتاعة", "بتاع", "الصورة", "الصوره
                          "المنتج", "دي ايه", "ده ايه", "ايه ده", "إيه ده", "ما هذا",
                          "استخدام", "مكونات", "مفيد", "ينفع", "كويس", "سعر",
                          "تقييم", "ابحث", "بحث", "اقرأ", "اقرا", "انسخ", "حلل",
-                         "اشرح", "وصف", "ترجم", "لايه", "لإيه", "ديت"]
+                         "اشرح", "وصف", "ترجم", "لايه", "لإيه", "ديت", "البرنامج", "التطبيق",
+                 "الشعار", "اللوجو", "الموقع ده", "بتاعة ايه", "بتاعته ايه"]
 
 
 def _is_simple_image_question(message):
@@ -8648,8 +8784,9 @@ def _image_template(products, analysis, results=None, detail=False,
             if block:
                 lines.append(block)
         else:
-            lines.append("بحثت ولم أجد مصدرًا موثوقًا ذا صلة واضحة، ففعاليته مش ثابتة عندي.")
-    if products and not identify_only:
+            lines.append("بحثت ولم أجد مصدرًا موثوقًا ذا صلة واضحة، فمش هجزم بمعلومة زيادة عن اللي ظاهر في الصورة.")
+    _productish = any(p.get("ingredients") or p.get("claim") for p in products)
+    if products and not identify_only and _productish:
         lines.append("اللي مش ثابت من العلبة وحدها: فعاليته لحالة معينة؛ ده وصف للي ظاهر، مش وعد علاجي.")
     return _trim_image_reply("\n".join(lines), detail=detail)
 
@@ -8690,6 +8827,14 @@ def _fast_image_answer(message, image_base64, image_mime, deadline,
         return (reply, ["رؤية منظمة"], [], "vision", 0, 0, 0.0)
     products = getattr(_ctx, "vision_products", []) or []
     names = " و".join(p["name"] for p in products)
+    # v47: identifying an app/site/logo/program gets a documented
+    # search automatically (official use), not only on «ابحث».
+    if not search and names and re.search(
+            r"برنامج|تطبيق|شعار|لوجو|موقع", str(message or "")):
+        search = True
+        total_cap = IMAGE_TOTAL_SEARCH_SECONDS
+        own_deadline = min(started + total_cap,
+                           deadline if deadline is not None else started + total_cap)
     # First visible text right after vision, before any search/synthesis.
     first_text = ("شفت: " + names) if names else str(analysis).strip()[:200]
     results = []
@@ -8700,6 +8845,9 @@ def _fast_image_answer(message, image_base64, image_mime, deadline,
             q = '"%s"' % p["name"]
             if p.get("ingredients"):
                 q += " " + " ".join(p["ingredients"][:3])
+            elif re.search(r"برنامج|تطبيق|شعار|لوجو|موقع|بتاع",
+                           str(message or "")):
+                q += " official app website what is it used for"
             queries.append(q)
         if not queries:
             queries = vision_search_queries(analysis, message)
@@ -8755,8 +8903,11 @@ def _fast_image_answer(message, image_base64, image_mime, deadline,
          "اكتب ردًا عربيًا قصيرًا مباشرًا في 4-6 سطور كحد أقصى، من غير Markdown ومن غير نجوم. "
          "أهم 3 مكونات لكل منتج كحد أقصى، وممنوع عرض بحث لاحق. ")
         + "ممنوع اختراع فعالية أو سعر أو معلومة مش في المدخلات. "
-        + ("لو مفيش مصادر قول إن البحث لم يجد مصدرًا موثوقًا وإن الفعالية مش ثابتة، وحط المصادر مرقمة بروابطها إن وجدت. "
-           if search else "قول اللي المنتج بتاعه والمكتوب عليه، وإن فعاليته مش ثابتة من العلبة وحدها. ")
+        + ("لو مفيش مصادر قول إن البحث لم يجد مصدرًا موثوقًا ذا صلة ومتجزمش بمعلومة زيادة. "
+           if search else "قول اللي في الصورة بتاع إيه والمكتوب عليه؛ ولو منتج/دواء قول إن فعاليته مش ثابتة من العلبة وحدها. ")
+        + "لو ده تطبيق/برنامج/موقع/شعار: قول اسمه لو مؤكد وبيستخدم في إيه وأول خطوة عملية بسيطة لاستخدامه؛ "
+          "لو الاسم مش مؤكد من الصورة قول صراحة إنه مش مؤكد واوصف الشكل الظاهر وممنوع تخترع اسمًا. "
+        + _memory_context(message)
         + "ممنوع الروابط وقوائم المصادر ونسخ المقتطفات؛ الخادم هيضيف المصادر. "
         + _answer_contract(message) + " "
         + "\nطلب المستخدم: " + message[:200]
@@ -8987,8 +9138,7 @@ def provider_plan(message, image_base64=None, image_mime=None, file_text=None, d
                          "WHERE COALESCE(conversation_id,'default')=? "
                          "ORDER BY id DESC LIMIT 6",
                          (_conversation_key(conversation_id),))[::-1]]
-    memories = [{"kind": r["kind"], "body": str(r["body"])[:200]}
-                for r in q("SELECT kind,body FROM memory ORDER BY id DESC LIMIT 5")]
+    memories = _relevant_memories(message, limit=5)
     prompt = (
         PERSONA +
         "رد فقط بـ JSON صالح بهذا الشكل:\n"
@@ -9282,8 +9432,10 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
             # v37: old-style linking guidance never reaches the user;
             # it becomes the connector card (any colloquial spelling).
             try:
-                _guarded = _setup_card_guard(result.get("reply"), message,
-                                             conversation_id, public_base)
+                _guarded = (result.get("reply")
+                            if image_base64 and not _explicit_setup_image(message)
+                            else _setup_card_guard(result.get("reply"), message,
+                                                   conversation_id, public_base))
                 if _guarded != result.get("reply"):
                     result["reply"] = clean_user_reply(_guarded)
             except Exception:
@@ -9318,6 +9470,26 @@ def orchestrate(message, image_base64=None, image_mime=None, file_name=None, fil
             _ctx.conversation_id = None
             _ctx.request_id = None
 
+
+def _explicit_setup_image(message, service=None):
+    """An attached image is a setup screenshot ONLY on explicit
+    linking intent in THIS message. A demonstrative («ده/دي») or an
+    old active flow never hijacks an image question (Abd live v46:
+    «ايه اللي في الصوره ده ايه البرنامج ده بتاع ايه» during TikTok
+    linking must go to vision, not TikTok)."""
+    m = str(message or "").strip()
+    if service:
+        return True
+    if not m:
+        return True
+    if _SETUP_DONE_RE.fullmatch(m):
+        return True
+    return bool(re.search(
+        r"لقطة\s+(الربط|الإعداد|الاعداد|الدخول)|دي\s+لقطة|"
+        r"وصلت\s+لفين\s+في\s+(الربط|الإعداد|الاعداد)|"
+        r"(أكمل|اكمل|كمّل|كمل)\s+(الربط|الإعداد|الاعداد)|"
+        r"صفحة\s+(الربط|الدخول)\s+دي|الخطوة\s+الجاية\s+في\s+الربط",
+        m))
 
 def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=None, file_text=None, public_base="", conversation_id=None):
     # v39: «التحكم»/stop halts only the task in flight, never the agent
@@ -9476,12 +9648,11 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
     if _setup_service is None and _is_facebook_link_intent(message):
         _setup_service = "facebook"
     _setup_active = _active_setup(conversation_id)
-    _setup_shot = bool(image_base64 and (
-        _setup_service or (_setup_active and (
-            not str(message or "").strip() or
-            _SETUP_DONE_RE.search(str(message or "")) or
-            re.search(r"دي|ده|كده|التالي|خطوة|ربط|إعداد|اعداد|فيسبوك|ميتا",
-                      str(message or ""))))))
+    # v47: image + question has absolute priority over an old flow.
+    _setup_shot = bool(image_base64 and _setup_active and
+                       _explicit_setup_image(message, _setup_service))
+    if image_base64 and not _explicit_setup_image(message, _setup_service):
+        _setup_service = None
     if _setup_service is None and _setup_shot and _setup_active:
         _setup_service = _setup_active[0]
     if _setup_service is None and not image_base64 and \
@@ -9531,7 +9702,11 @@ def _orchestrate_inner(message, image_base64=None, image_mime=None, file_name=No
                                 "note": "بطاقة داخل المحادثة حسب الحالة الفعلية."}}
 
     # Approval gate first: sensitive actions are never executed directly.
-    if is_sensitive(message):
+    # A question ABOUT learning cost is not a payment action.
+    _learn_cost_q = bool(not image_base64 and re.search(
+        r"تعلّم|تعلم", str(message or "")) and re.search(
+        r"دفع|فلوس|تكلفة|مجاني|اشتراك|يكلف|بيكلف", str(message or "")))
+    if is_sensitive(message) and not _learn_cost_q:
         approval_id = write(
             "INSERT INTO approvals(action,reason,body,status,created) VALUES(?,?,?,?,?)",
             (message[:200], "إجراء حساس يحتاج موافقة صريحة", message, "pending", now()))
@@ -10707,6 +10882,7 @@ def learning_status_reply():
                      % (learned[0]["topic"], learned[0]["summary"][:220]))
     else:
         lines.append("لسه مفيش تعلم موثق محفوظ؛ أول دورة بحث مجدولة وهتتسجل بمصادرها.")
+    lines.append(_learning_cost_reply())
     lines.append("حدودي ثابتة: بحث وتعلم وقياس واقتراح بس؛ لا تعديل إنتاج "
                  "ولا نشر ولا إرسال ولا دفع ولا حذف من غير موافقتك، "
                  "ولا تغيير لأوزان النموذج.")
